@@ -1,0 +1,248 @@
+//! PostgreSQL v3 framing. This module does no I/O.
+/// Linux errors retain their negative errno. Query and frame offsets start at zero.
+#[derive(Drop)]
+pub enum Error {
+    Io(isize),
+    Eof(usize),
+    Protocol(usize),
+    TooLarge(u32),
+    InvalidQuery(usize),
+    Database([u8; 5]),
+    UnsupportedAuth(u32),
+    NotReady,
+}
+
+fn word(buf: &mut [u8; 512], i: usize, x: u32)
+    requires { i ≤ 508 }
+{
+    buf[i] = (x >> 24) as u8;
+    buf[i + 1] = ((x >> 16) & 255) as u8;
+    buf[i + 2] = ((x >> 8) & 255) as u8;
+    buf[i + 3] = (x & 255) as u8;
+}
+
+fn copy<const N: usize>(buf: &mut [u8; 512], at: usize, bytes: &[u8; N])
+    requires { at + N ≤ 512 }
+{
+    let mut i = 0usize;
+    while i < N {
+        buf[at + i] = bytes[i];
+        i += 1;
+    }
+}
+
+/// One int4 parameter and one binary result column. No text interpolation.
+pub fn encode<const N: usize>(buf: &mut [u8; 512], sql: &[u8; N], value: i32) -> Result<usize, Error> {
+    if N == 0 { return Err(Error::InvalidQuery(0)); }
+    if N > 448 { return Err(Error::InvalidQuery(448)); }
+    let mut i = 0usize;
+    while i < N {
+        if sql[i] == 0 { return Err(Error::InvalidQuery(i)); }
+        i += 1;
+    }
+    // Parse the unnamed statement with one explicitly typed int4 (OID 23).
+    buf[0] = b'P';
+    word(buf, 1, 12 + N as u32);
+    buf[5] = 0;
+    copy(buf, 6, sql);
+    copy(buf, 6 + N, b"\0\0\x01\0\0\0\x17");
+    // Bind unnamed portal and statement, one binary parameter, one binary result.
+    let b = 13 + N;
+    copy(buf, b, b"B\0\0\0\x18\0\0\0\x01\0\x01\0\x01\0\0\0\x04");
+    let raw = if value < 0 { (4294967296i64 + value as i64) as u32 } else { value as u32 };
+    word(buf, b + 17, raw);
+    copy(buf, b + 21, b"\0\x01\0\x01");
+    // Describe portal, Execute with no row limit, then Sync.
+    copy(buf, b + 25, b"D\0\0\0\x06P\0E\0\0\0\x09\0\0\0\0\0S\0\0\0\x04");
+    Ok(b + 47)
+}
+
+fn integer(bytes: &[u8; 4096], i: usize) -> u32
+    requires { i ≤ 4092 }
+{
+    (bytes[i] as u32) * 16777216 + (bytes[i + 1] as u32) * 65536
+        + (bytes[i + 2] as u32) * 256 + bytes[i + 3] as u32
+}
+
+fn signed(raw: u32) -> i32 {
+    if raw <= 2147483647 { raw as i32 }
+    else { (raw as i64 - 4294967296i64) as i32 }
+}
+
+/// Pull just SQLSTATE out of the tagged, NUL-terminated ErrorResponse fields.
+/// The server's localized human-readable text is never used to classify errors.
+fn sqlstate(bytes: &[u8; 4096], end: usize) -> Result<[u8; 5], Error>
+    requires { end ≤ 4096 }
+{
+    let mut i = 5usize;
+    while i < end && bytes[i] != 0 {
+        let tag = bytes[i];
+        let start = i + 1;
+        i = start;
+        while i < end && bytes[i] != 0 { i += 1; }
+        if i == end { return Err(Error::Protocol(i)); }
+        if tag == b'C' && i - start == 5 {
+            let mut code = [0u8; 5];
+            let mut j = 0usize;
+            while j < 5 {
+                code[j] = bytes[start + j];
+                j += 1;
+            }
+            return Ok(code);
+        }
+        i += 1;
+    }
+    Err(Error::Protocol(i))
+}
+
+#[derive(Drop)]
+enum Phase { Auth, Startup, Parse, Bind, Describe, Row, Command, Sync, Failed, Done }
+
+/// Incremental decoder for one startup or one extended-query exchange.
+/// Consume the exchange only after feed reports ReadyForQuery.
+#[derive(Drop)]
+pub struct Decoder {
+    frame: [u8; 4096],
+    used: usize,
+    target: usize,
+    phase: Phase,
+    result: u32,
+    failed: bool,
+    code: [u8; 5],
+}
+
+impl Decoder {
+    fn begin(phase: Phase) -> Decoder {
+        Decoder {
+            frame: [0u8; 4096], used: 0, target: 5, phase,
+            result: 0, failed: false, code: [0u8; 5],
+        }
+    }
+
+    pub fn startup() -> Decoder { Decoder::begin(Phase::Auth) }
+    pub fn query() -> Decoder { Decoder::begin(Phase::Parse) }
+
+    /// A chunk may hold half a header or several complete messages.
+    /// This single-flight decoder does not accept data past ReadyForQuery.
+    pub fn feed<const N: usize>(&mut self, bytes: &[u8; N], len: usize) -> Result<bool, Error> {
+        if len > N { return Err(Error::Protocol(N)); }
+        let mut i = 0usize;
+        while i < len {
+            match self.push(bytes[i]) {
+                Ok(ready) => if ready {
+                    if i + 1 != len { return Err(Error::Protocol(0)); }
+                    return Ok(true);
+                },
+                Err(error) => return Err(error),
+            }
+            i += 1;
+        }
+        Ok(false)
+    }
+
+    fn push(&mut self, byte: u8) -> Result<bool, Error> {
+        if let Phase::Done = self.phase { return Err(Error::Protocol(0)); }
+        if self.used >= self.target { return Err(Error::Protocol(0)); }
+        self.frame[self.used] = byte;
+        self.used += 1;
+        if self.used == 5 {
+            // The big-endian length includes its four bytes but excludes the tag.
+            let length = integer(&self.frame, 1);
+            if length < 4 { return Err(Error::Protocol(1)); }
+            if length > 4095 { return Err(Error::TooLarge(length)); }
+            self.target = length as usize + 1;
+        }
+        if self.used < self.target { return Ok(false); }
+        let outcome = self.frame_complete();
+        self.used = 0;
+        self.target = 5;
+        outcome
+    }
+
+    fn frame_complete(&mut self) -> Result<bool, Error> {
+        let tag = self.frame[0];
+        let size = self.used;
+        // NoticeResponse and ParameterStatus may arrive between query messages.
+        if tag == b'N' || tag == b'S' { return Ok(false); }
+        if tag == b'E' {
+            let state = match sqlstate(&self.frame, size) {
+                Ok(code) => code,
+                Err(error) => return Err(error),
+            };
+            if let Phase::Auth = self.phase { return Err(Error::Database(state)); }
+            if let Phase::Startup = self.phase { return Err(Error::Database(state)); }
+            self.failed = true;
+            self.code = state;
+            self.phase = Phase::Failed;
+            return Ok(false);
+        }
+        if tag == b'Z' {
+            if size != 6 { return Err(Error::Protocol(1)); }
+            if self.frame[5] != b'I' { return Err(Error::Protocol(5)); }
+            match &self.phase {
+                Phase::Startup => {}
+                Phase::Sync => {}
+                Phase::Failed => {}
+                _ => return Err(Error::Protocol(0)),
+            }
+            self.phase = Phase::Done;
+            return Ok(true);
+        }
+        match &self.phase {
+            Phase::Auth => {
+                if tag != b'R' || size < 9 { return Err(Error::Protocol(0)); }
+                let auth = integer(&self.frame, 5);
+                if auth != 0 { return Err(Error::UnsupportedAuth(auth)); }
+                if size != 9 { return Err(Error::Protocol(1)); }
+                self.phase = Phase::Startup;
+            }
+            Phase::Startup => {
+                if tag != b'K' { return Err(Error::Protocol(0)); }
+            }
+            Phase::Parse => {
+                if tag != b'1' || size != 5 { return Err(Error::Protocol(0)); }
+                self.phase = Phase::Bind;
+            }
+            Phase::Bind => {
+                if tag != b'2' || size != 5 { return Err(Error::Protocol(0)); }
+                self.phase = Phase::Describe;
+            }
+            Phase::Describe => {
+                if tag != b'T' || size < 26 || self.frame[5] != 0 || self.frame[6] != 1 {
+                    return Err(Error::Protocol(0));
+                }
+                // The final 18 bytes follow the column name. Require binary int4.
+                let mut i = 7usize;
+                while i < size - 19 {
+                    if self.frame[i] == 0 { return Err(Error::Protocol(i)); }
+                    i += 1;
+                }
+                if self.frame[i] != 0 { return Err(Error::Protocol(i)); }
+                if integer(&self.frame, size - 12) != 23 { return Err(Error::Protocol(size - 12)); }
+                if self.frame[size - 8] != 0 || self.frame[size - 7] != 4 { return Err(Error::Protocol(size - 8)); }
+                if self.frame[size - 2] != 0 || self.frame[size - 1] != 1 { return Err(Error::Protocol(size - 2)); }
+                self.phase = Phase::Row;
+            }
+            Phase::Row => {
+                if tag != b'D' || size != 15 || self.frame[5] != 0 || self.frame[6] != 1
+                    || integer(&self.frame, 7) != 4 { return Err(Error::Protocol(0)); }
+                self.result = integer(&self.frame, 11);
+                self.phase = Phase::Command;
+            }
+            Phase::Command => {
+                if tag != b'C' || size < 6 || self.frame[size - 1] != 0 { return Err(Error::Protocol(0)); }
+                self.phase = Phase::Sync;
+            }
+            _ => return Err(Error::Protocol(0)),
+        }
+        Ok(false)
+    }
+
+    pub fn finish(self) -> Result<i32, Error> {
+        if let Phase::Done = self.phase {
+            if self.failed { return Err(Error::Database(self.code)); }
+            return Ok(signed(self.result));
+        }
+        Err(Error::Eof(self.used))
+    }
+}
