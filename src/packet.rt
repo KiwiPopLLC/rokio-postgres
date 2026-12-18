@@ -1,0 +1,108 @@
+//! Frontend messages. All buffers are bounded before copying caller bytes.
+use crate::{Error, Params};
+
+#[derive(Drop)]
+pub struct Packet {
+    pub(crate) bytes: [u8; 4096],
+    pub(crate) used: usize,
+}
+
+impl Packet {
+    pub(crate) fn new() -> Packet { Packet { bytes: [0u8; 4096], used: 0 } }
+
+    fn byte(&mut self, b: u8) {
+        self.bytes[self.used] = b;
+        self.used += 1;
+    }
+
+    fn short(&mut self, n: usize) {
+        self.byte((n >> 8) as u8);
+        self.byte((n & 255) as u8);
+    }
+
+    fn int(&mut self, n: u32) {
+        self.byte((n >> 24) as u8);
+        self.byte(((n >> 16) & 255) as u8);
+        self.byte(((n >> 8) & 255) as u8);
+        self.byte((n & 255) as u8);
+    }
+
+    fn raw<const N: usize>(&mut self, input: &[u8; N], len: usize)
+        requires { len ≤ N }
+        requires { self.used + len ≤ 4096 }
+    {
+        let mut i = 0usize;
+        while i < len {
+            self.byte(input[i]);
+            i += 1;
+        }
+    }
+
+    fn sql<const N: usize>(&mut self, sql: &[u8; N]) -> Result<(), Error> {
+        if N == 0 { return Err(Error::InvalidQuery(0)); }
+        if N > 1536 { return Err(Error::InvalidQuery(1536)); }
+        let mut i = 0usize;
+        while i < N {
+            if sql[i] == 0 { return Err(Error::InvalidQuery(i)); }
+            self.byte(sql[i]);
+            i += 1;
+        }
+        self.byte(0);
+        Ok(())
+    }
+
+    pub fn simple<const N: usize>(sql: &[u8; N]) -> Result<Packet, Error> {
+        let mut p = Packet::new();
+        if N > 1536 { return Err(Error::InvalidQuery(1536)); }
+        p.byte(b'Q');
+        p.int(5 + N as u32);
+        if let Err(e) = p.sql(sql) { return Err(e); }
+        Ok(p)
+    }
+
+    pub fn query<const N: usize>(sql: &[u8; N], params: &Params) -> Result<Packet, Error> {
+        if N > 1536 { return Err(Error::InvalidQuery(1536)); }
+        let mut p = Packet::new();
+        let count = params.len();
+        // Unnamed statement. Four length bytes, name, query, count and type OIDs.
+        p.byte(b'P');
+        p.int((8 + N + 4 * count) as u32);
+        p.byte(0);
+        if let Err(e) = p.sql(sql) { return Err(e); }
+        let mut i = 0usize;
+        p.short(count);
+        while i < count { p.int(params.types[i]); i += 1; }
+        // One binary format code covers every input. Request binary results.
+        p.byte(b'B');
+        p.int((16 + params.used) as u32);
+        p.short(0);
+        p.short(1);
+        p.short(1);
+        p.short(count);
+        p.raw(&params.bytes, params.used);
+        p.short(1);
+        p.short(1);
+        p.raw(b"D\0\0\0\x06P\0E\0\0\0\x09\0\0\0\0\0S\0\0\0\x04", 22);
+        Ok(p)
+    }
+}
+
+impl Packet {
+    pub(crate) fn startup(config: &crate::Config) -> Packet {
+        let mut p = Packet::new();
+        p.int(0);
+        p.int(196608);
+        p.raw(b"user\0", 5);
+        p.raw(&config.user.bytes, config.user.len);
+        p.raw(b"\0database\0", 10);
+        p.raw(&config.dbname.bytes, config.dbname.len);
+        if config.application_name.len > 0 {
+            p.raw(b"\0application_name\0", 18);
+            p.raw(&config.application_name.bytes, config.application_name.len);
+        }
+        p.short(0);
+        // Three names of at most 63 bytes plus fixed fields fit in 255 bytes.
+        p.bytes[3] = p.used as u8;
+        p
+    }
+}

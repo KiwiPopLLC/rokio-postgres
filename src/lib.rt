@@ -1,63 +1,147 @@
-//! One in-flight extended PostgreSQL query per exclusively borrowed stream.
+//! One in-flight PostgreSQL exchange per exclusively borrowed stream.
+pub mod config;
+pub mod row;
+pub mod types;
 pub mod wire;
+pub mod transaction;
+mod packet;
+pub use config::Config;
+pub use row::{Row, Rows, MaybeRow};
+pub use types::Params;
 pub use wire::Error;
+pub use transaction::Transaction;
+use packet::Packet;
 use wire::Decoder;
 use rokio::net::TcpStream;
 
 #[derive(Drop)]
 pub struct Client {
     stream: TcpStream,
+    // Store large buffers once per connection. Stage 0 reserves stack for
+    // the sum of every await site in a future, even for sequential calls.
+    outbox: Packet,
+    decoder: Decoder,
     ready: bool,
+    status: u8,
+    // A transaction guard owns the active transaction. If the guard goes
+    // away without closing it, the next Client operation first rolls back.
+    guarded: bool,
+}
+
+/// Open a loopback connection. The client owns and polls the socket directly.
+pub async fn connect(config: &Config) -> Result<Client, Error> {
+    let stream = match TcpStream::connect(config.get_port()).await {
+        Ok(s) => s,
+        Err(code) => return Err(Error::Io(code)),
+    };
+    let mut client = Client {
+        stream, outbox: Packet::startup(config), decoder: Decoder::startup(),
+        ready: true, status: 0, guarded: false,
+    };
+    match client.request(false).await {
+        Ok(_) => Ok(client),
+        Err(e) => Err(e),
+    }
 }
 
 impl Client {
     /// For disposable local clusters with trusted loopback authentication.
     pub async fn connect_loopback(port: u16) -> Result<Client, Error> {
-        let mut stream = match TcpStream::connect_loopback(port).await {
-            Ok(s) => s,
-            Err(code) => return Err(Error::Io(code)),
-        };
-        let startup = b"\0\0\0\x29\0\x03\0\0user\0postgres\0database\0postgres\0\0";
-        if let Err(code) = stream.write_all(startup, 41).await { return Err(Error::Io(code)); }
-        let mut client = Client { stream, ready: false };
-        match client.receive(Decoder::startup()).await {
-            Ok(_) => Ok(client),
-            Err(error) => Err(error),
-        }
+        let mut config = Config::new();
+        config.port(port);
+        connect(&config).await
     }
 
-    /// Expect exactly one non-null binary int4 from one int4 parameter.
+    pub fn is_closed(&self) -> bool { !self.ready }
+    pub fn in_transaction(&self) -> bool { self.status == b'T' || self.status == b'E' }
+
+    /// Compatibility helper. Require exactly one non-null binary int4.
     pub async fn query_int4<const N: usize>(&mut self, sql: &[u8; N], value: i32) -> Result<i32, Error> {
         if !self.ready { return Err(Error::NotReady); }
-        let mut packet = [0u8; 512];
-        let len = match wire::encode(&mut packet, sql, value) {
-            Ok(n) => n,
-            Err(error) => return Err(error),
-        };
-        // A canceled or truncated exchange cannot silently reuse a dirty stream.
-        self.ready = false;
-        if let Err(code) = self.stream.write_all(&packet, len).await {
-            return Err(Error::Io(code));
-        }
-        self.receive(Decoder::query()).await
+        if N > 448 { return Err(Error::InvalidQuery(448)); }
+        let mut params = Params::new();
+        if let Err(e) = params.int4(value) { return Err(e); }
+        let row = match self.query_one(sql, &params).await { Ok(r) => r, Err(e) => return Err(e) };
+        if row.len() != 1 { return Err(Error::Column(1)); }
+        row.int4(0)
     }
 
-    async fn receive(&mut self, mut decoder: Decoder) -> Result<i32, Error> {
+    pub async fn query<const N: usize>(&mut self, sql: &[u8; N], params: &Params) -> Result<Rows, Error> {
+        if let Err(e) = self.queue(Packet::query(sql, params)) { return Err(e); }
+        self.exchange(false, false).await
+    }
+
+    pub async fn query_one<const N: usize>(&mut self, sql: &[u8; N], params: &Params) -> Result<Row, Error> {
+        match self.query(sql, params).await { Ok(rows) => rows.one(), Err(e) => Err(e) }
+    }
+
+    pub async fn query_opt<const N: usize>(&mut self, sql: &[u8; N], params: &Params) -> Result<MaybeRow, Error> {
+        match self.query(sql, params).await { Ok(rows) => rows.optional(), Err(e) => Err(e) }
+    }
+
+    pub async fn execute<const N: usize>(&mut self, sql: &[u8; N], params: &Params) -> Result<u64, Error> {
+        match self.query(sql, params).await { Ok(rows) => Ok(rows.rows_affected()), Err(e) => Err(e) }
+    }
+
+    /// Simple-query protocol. Use only trusted, static SQL. Discards rows.
+    pub async fn batch_execute<const N: usize>(&mut self, sql: &[u8; N]) -> Result<(), Error> {
+        if let Err(e) = self.queue(Packet::simple(sql)) { return Err(e); }
+        match self.exchange(true, false).await { Ok(_) => Ok(()), Err(e) => Err(e) }
+    }
+
+    pub async fn transaction(&mut self) -> Result<Transaction<'_>, Error> {
+        if self.in_transaction() && !self.guarded { return Err(Error::TransactionAborted); }
+        if let Err(e) = self.batch_execute(b"BEGIN").await { return Err(e); }
+        if self.status != b'T' { return Err(Error::TransactionAborted); }
+        self.guarded = true;
+        Ok(Transaction::new(self))
+    }
+
+    fn queue(&mut self, encoded: Result<Packet, Error>) -> Result<(), Error> {
+        match encoded {
+            Ok(p) => { self.outbox = p; Ok(()) }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn exchange(&mut self, simple: bool, guarded: bool) -> Result<Rows, Error> {
+        if !self.ready { return Err(Error::NotReady); }
+        if guarded && !self.guarded { return Err(Error::TransactionAborted); }
+        if !guarded && self.guarded {
+            self.decoder = Decoder::simple();
+            if let Err(e) = self.request(true).await { return Err(e); }
+            if self.guarded { return Err(Error::TransactionAborted); }
+        }
+        self.decoder = if simple { Decoder::simple() } else { Decoder::query() };
+        self.request(false).await
+    }
+
+    async fn request(&mut self, rollback: bool) -> Result<Rows, Error> {
+        // A canceled or truncated exchange cannot silently reuse a dirty stream.
+        self.ready = false;
+        let written = if rollback {
+            // Keep the caller's queued request intact while cleaning up.
+            self.stream.write_all(b"Q\0\0\0\x0dROLLBACK\0", 14).await
+        } else {
+            self.stream.write_all(&self.outbox.bytes, self.outbox.used).await
+        };
+        if let Err(code) = written { return Err(Error::Io(code)); }
         let mut buf = [0u8; 128];
         loop {
             let n = match self.stream.read(&mut buf).await {
                 Ok(n) => n,
                 Err(code) => return Err(Error::Io(code)),
             };
-            if n == 0 { return decoder.finish(); }
-            match decoder.feed(&buf, n) {
+            if n == 0 { return self.decoder.finish_rows(); }
+            match self.decoder.feed(&buf, n) {
                 Ok(ready) => if ready {
+                    self.status = self.decoder.status();
+                    if self.status == b'I' { self.guarded = false; }
                     self.ready = true;
-                    return decoder.finish();
+                    return self.decoder.finish_rows();
                 },
-                Err(error) => return Err(error),
+                Err(e) => return Err(e),
             }
-            // Bound work per poll even if the socket stays readable.
             rokio::task::yield_now().await;
         }
     }

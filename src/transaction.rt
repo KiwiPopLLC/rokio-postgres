@@ -1,0 +1,47 @@
+//! Exclusive transaction guard. Commit and rollback consume the guard.
+use crate::{Client, Error, Params, Row, Rows, MaybeRow};
+use crate::packet::Packet;
+
+#[derive(Drop)]
+pub struct Transaction<'a> {
+    client: &'a mut Client,
+}
+
+impl<'a> Transaction<'a> {
+    pub(crate) fn new(client: &'a mut Client) -> Transaction<'a> { Transaction { client } }
+
+    pub async fn query<const N: usize>(&mut self, sql: &[u8; N], params: &Params) -> Result<Rows, Error> {
+        if let Err(e) = self.client.queue(Packet::query(sql, params)) { return Err(e); }
+        self.client.exchange(false, true).await
+    }
+
+    pub async fn query_one<const N: usize>(&mut self, sql: &[u8; N], params: &Params) -> Result<Row, Error> {
+        match self.query(sql, params).await { Ok(rows) => rows.one(), Err(e) => Err(e) }
+    }
+
+    pub async fn query_opt<const N: usize>(&mut self, sql: &[u8; N], params: &Params) -> Result<MaybeRow, Error> {
+        match self.query(sql, params).await { Ok(rows) => rows.optional(), Err(e) => Err(e) }
+    }
+
+    pub async fn execute<const N: usize>(&mut self, sql: &[u8; N], params: &Params) -> Result<u64, Error> {
+        match self.query(sql, params).await { Ok(rows) => Ok(rows.rows_affected()), Err(e) => Err(e) }
+    }
+
+    pub async fn batch_execute<const N: usize>(&mut self, sql: &[u8; N]) -> Result<(), Error> {
+        if let Err(e) = self.client.queue(Packet::simple(sql)) { return Err(e); }
+        match self.client.exchange(true, true).await { Ok(_) => Ok(()), Err(e) => Err(e) }
+    }
+
+    pub async fn commit(mut self) -> Result<(), Error> {
+        // PostgreSQL silently converts COMMIT to ROLLBACK in a failed transaction.
+        if self.client.status == b'E' {
+            if let Err(e) = self.batch_execute(b"ROLLBACK").await { return Err(e); }
+            return Err(Error::TransactionAborted);
+        }
+        self.batch_execute(b"COMMIT").await
+    }
+
+    pub async fn rollback(mut self) -> Result<(), Error> {
+        self.batch_execute(b"ROLLBACK").await
+    }
+}

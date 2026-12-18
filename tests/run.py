@@ -24,6 +24,8 @@ def test(port):
         return
     if proc.stdout != b"QTD":
         raise SystemExit(f"timer did not run while query awaited PostgreSQL: {proc.stdout!r}")
+    print("PASS Config, typed values, NULL, cardinality, affected counts and overflow recovery")
+    print("PASS commit, explicit and deferred rollback, aborted transaction recovery")
     print("PASS binary int4, SQLSTATE 22012, Sync and connection reuse")
     print("PASS concurrent timer and cancellation safety")
 

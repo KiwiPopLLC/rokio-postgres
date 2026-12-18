@@ -1,0 +1,128 @@
+use rokio_postgres::{Client, Config, Error, MaybeRow, Params, types};
+
+async fn typed(client: &mut Client) -> u8 {
+    let mut p = Params::new();
+    let negative = -2147483647i32 - 1;
+    if let Err(_) = p.push(&negative) { return 50; }
+    if let Err(_) = p.text(b"a'b") { return 51; }
+    if let Err(_) = p.boolean(true) { return 52; }
+    if let Err(_) = p.bytea(b"x\0y") { return 53; }
+    if let Err(_) = p.int8(-9223372036854775807i64 - 1) { return 54; }
+    if let Err(_) = p.int2(-32767i16 - 1) { return 55; }
+    if let Err(_) = p.null(types::INT4) { return 56; }
+    let row = match client.query_one(b"SELECT $1 AS id, $2, $3, $4, $5, $6, $7", &p).await {
+        Ok(row) => row, Err(_) => return 57,
+    };
+    if row.len() != 7 { return 58; }
+    match row.column_index(b"id") { Ok(0) => {} _ => return 59, }
+    match row.column_index(b"missing") { Err(Error::UnknownColumn) => {} _ => return 60, }
+    match row.try_get::<i32>(0) { Ok(n) => if n != negative { return 61; }, Err(_) => return 62, }
+    let mut text = [0u8; 3];
+    match row.bytes(1, &mut text) { Ok(3) => {} _ => return 63, }
+    if text[0] != b'a' || text[1] != 39 || text[2] != b'b' { return 64; }
+    match row.boolean(2) { Ok(true) => {} _ => return 65, }
+    match row.bytes(3, &mut text) { Ok(3) => {} _ => return 66, }
+    if text[0] != b'x' || text[1] != 0 || text[2] != b'y' { return 67; }
+    match row.int8(4) {
+        Ok(n) => if n != -9223372036854775807i64 - 1 { return 68; },
+        Err(_) => return 69,
+    }
+    match row.int2(5) {
+        Ok(n) => if n != -32767i16 - 1 { return 70; }, Err(_) => return 71,
+    }
+    match row.is_null(6) { Ok(true) => {} _ => return 72, }
+    match row.int4(6) { Err(Error::Null(6)) => {} _ => return 73, }
+    match row.int4(2) { Err(Error::WrongType(16)) => {} _ => return 74, }
+    match row.int8(7) { Err(Error::Column(7)) => {} _ => return 75, }
+    0
+}
+
+async fn cardinality(client: &mut Client) -> u8 {
+    let p = Params::new();
+    let rows = match client.query(b"SELECT generate_series(1, 3)", &p).await {
+        Ok(rows) => rows, Err(_) => return 76,
+    };
+    if rows.len() != 3 || rows.rows_affected() != 3 { return 77; }
+    let row = match rows.get(2) { Ok(r) => r, Err(_) => return 78 };
+    match row.int4(0) { Ok(3) => {} _ => return 79, }
+    match client.query_opt(b"SELECT 1 WHERE false", &p).await {
+        Ok(MaybeRow::None) => {} _ => return 80,
+    }
+    match client.query_one(b"SELECT 1 WHERE false", &p).await {
+        Err(Error::RowCount(0)) => {} _ => return 81,
+    }
+    match client.query_opt(b"SELECT generate_series(1, 3)", &p).await {
+        Err(Error::RowCount(3)) => {} _ => return 82,
+    }
+    match client.query(b"SELECT generate_series(1, 65)", &p).await {
+        Err(Error::Capacity(64)) => {} _ => return 83,
+    }
+    // A bounded result overflow still drains through Sync.
+    match client.query_opt(b"SELECT 1", &p).await {
+        Ok(MaybeRow::Some(_)) => {} _ => return 84,
+    }
+    0
+}
+
+async fn dropped(client: &mut Client) -> u8 {
+    let mut tx = match client.transaction().await { Ok(tx) => tx, Err(_) => return 85 };
+    if let Err(_) = tx.batch_execute(b"DELETE FROM records").await { return 86; }
+    0
+}
+
+async fn commit_and_rollback(client: &mut Client) -> u8 {
+    if let Err(_) = client.batch_execute(b"CREATE TEMP TABLE records (id int); SELECT 1").await {
+        return 87;
+    }
+    let mut p = Params::new();
+    if let Err(_) = p.int4(41) { return 88; }
+    let mut tx = match client.transaction().await { Ok(tx) => tx, Err(_) => return 89 };
+    match tx.execute(b"INSERT INTO records VALUES ($1), ($1 + 1)", &p).await {
+        Ok(2) => {} _ => return 90,
+    }
+    if let Err(_) = tx.commit().await { return 91; }
+    p.clear();
+    let mut tx = match client.transaction().await { Ok(tx) => tx, Err(_) => return 92 };
+    match tx.execute(b"DELETE FROM records", &p).await { Ok(2) => {} _ => return 93, }
+    if let Err(_) = tx.rollback().await { return 94; }
+    0
+}
+
+async fn aborted(client: &mut Client) -> u8 {
+    let p = Params::new();
+    match client.execute(b"UPDATE records SET id = id + 1", &p).await {
+        Ok(2) => {} _ => return 95,
+    }
+    let mut tx = match client.transaction().await { Ok(tx) => tx, Err(_) => return 96 };
+    match tx.query_one(b"SELECT 1 / 0", &p).await {
+        Err(e) => if let Err(_) = e.code() { return 97; },
+        _ => return 98,
+    }
+    match tx.commit().await { Err(Error::TransactionAborted) => {} _ => return 99, }
+    if client.is_closed() || client.in_transaction() { return 100; }
+    match client.execute(b"DELETE FROM records", &p).await { Ok(2) => 0, _ => 101 }
+}
+
+pub fn run(port: u16) -> u8 {
+    let mut config = Config::new();
+    config.port(port);
+    if let Err(_) = config.user(b"postgres") { return 102; }
+    if let Err(_) = config.dbname(b"postgres") { return 103; }
+    if let Err(_) = config.application_name(b"rokio-check") { return 104; }
+    let mut client = match rokio::block_on(config.connect()) { Ok(Ok(c)) => c, _ => return 105 };
+    match rokio::block_on(application_name(&mut client)) { Ok(0) => {} Ok(n) => return n, _ => return 108, }
+    match rokio::block_on(typed(&mut client)) { Ok(0) => {} Ok(n) => return n, _ => return 108, }
+    match rokio::block_on(cardinality(&mut client)) { Ok(0) => {} Ok(n) => return n, _ => return 108, }
+    match rokio::block_on(commit_and_rollback(&mut client)) { Ok(0) => {} Ok(n) => return n, _ => return 108, }
+    match rokio::block_on(dropped(&mut client)) { Ok(0) => {} Ok(n) => return n, _ => return 108, }
+    match rokio::block_on(aborted(&mut client)) { Ok(n) => n, _ => 108 }
+}
+
+async fn application_name(client: &mut Client) -> u8 {
+    let p = Params::new();
+    let row = match client.query_one(b"SELECT current_setting('application_name') = 'rokio-check'", &p).await {
+        Ok(row) => row, Err(_) => return 106,
+    };
+    match row.boolean(0) { Ok(true) => {} _ => return 107, }
+    0
+}
