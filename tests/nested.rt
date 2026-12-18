@@ -1,0 +1,50 @@
+use rokio_postgres::{Client, Params, Transaction, IsolationLevel, Error};
+
+async fn options(client: &mut Client) -> u8 {
+    let builder = client.build_transaction().isolation_level(IsolationLevel::Serializable)
+        .read_only(true).deferrable(true);
+    let mut tx = match builder.start().await { Ok(t) => t, Err(_) => return 151 };
+    let p = Params::new();
+    let sql = b"SELECT current_setting('transaction_read_only')='on' AND current_setting('transaction_deferrable')='on' AND current_setting('transaction_isolation')='serializable'";
+    let row = match tx.query_one(sql, &p).await { Ok(r) => r, Err(_) => return 152 };
+    match row.boolean(0) { Ok(true) => {} _ => return 153, }
+    if let Err(_) = tx.rollback().await { return 154; }
+    0
+}
+
+async fn abandoned(parent: &mut Transaction<'_>) -> u8 {
+    let mut tx = match parent.savepoint(b"abandoned").await { Ok(t) => t, Err(_) => return 155 };
+    if let Err(_) = tx.batch_execute(b"DELETE FROM counters").await { return 156; }
+    // A failed dropped child must not poison its parent.
+    match tx.batch_execute(b"SELECT 1 / 0").await { Err(Error::Database(_)) => 0, _ => 157 }
+}
+
+async fn nested(client: &mut Client) -> u8 {
+    if let Err(_) = client.batch_execute(b"CREATE TEMP TABLE counters(n int)").await { return 158; }
+    let mut outer = match client.transaction().await { Ok(t) => t, Err(_) => return 159 };
+    match outer.savepoint(b"x;COMMIT").await { Err(Error::InvalidConfig(1)) => {} _ => return 160, }
+    let mut inner = match outer.transaction().await { Ok(t) => t, Err(_) => return 161 };
+    if let Err(_) = inner.batch_execute(b"INSERT INTO counters VALUES(5)").await { return 162; }
+    if let Err(_) = inner.commit().await { return 163; }
+    let mut tx = match outer.savepoint(b"second").await { Ok(t) => t, Err(_) => return 164 };
+    if let Err(_) = tx.batch_execute(b"INSERT INTO counters VALUES(10)").await { return 165; }
+    if let Err(_) = tx.rollback().await { return 166; }
+    let code = abandoned(&mut outer).await;
+    if code != 0 { return code; }
+    if let Err(_) = outer.commit().await { return 167; }
+    let p = Params::new();
+    let row = match client.query_one(b"SELECT n FROM counters", &p).await {
+        Ok(r) => r, Err(_) => return 168,
+    };
+    match row.int4(0) { Ok(5) => 0, _ => 169 }
+}
+
+pub fn run(port: u16) -> u8 {
+    let mut client = match rokio::block_on(Client::connect_loopback(port)) {
+        Ok(Ok(c)) => c, _ => return 170,
+    };
+    match rokio::block_on(options(&mut client)) {
+        Ok(0) => {} Ok(n) => return n, _ => return 171,
+    }
+    match rokio::block_on(nested(&mut client)) { Ok(n) => n, _ => 172 }
+}

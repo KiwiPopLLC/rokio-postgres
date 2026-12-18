@@ -1,47 +1,143 @@
 //! Exclusive transaction guard. Commit and rollback consume the guard.
 use crate::{Client, Error, Params, Row, Rows, MaybeRow};
-use crate::packet::Packet;
+use crate::{Exchange, Statement, ToStatement};
+use crate::packet::{Packet, Savepoint};
 
 #[derive(Drop)]
 pub struct Transaction<'a> {
     client: &'a mut Client,
+    depth: usize,
 }
 
 impl<'a> Transaction<'a> {
-    pub(crate) fn new(client: &'a mut Client) -> Transaction<'a> { Transaction { client } }
-
-    pub async fn query<const N: usize>(&mut self, sql: &[u8; N], params: &Params) -> Result<Rows, Error> {
-        if let Err(e) = self.client.queue(Packet::query(sql, params)) { return Err(e); }
-        self.client.exchange(false, true).await
+    pub(crate) fn new(client: &'a mut Client, depth: usize) -> Transaction<'a> {
+        Transaction { client, depth }
     }
 
-    pub async fn query_one<const N: usize>(&mut self, sql: &[u8; N], params: &Params) -> Result<Row, Error> {
+    /// Ask PostgreSQL to infer the input types, then describe a named statement.
+    pub async fn prepare<const N: usize>(&mut self, sql: &[u8; N]) -> Result<Statement, Error> {
+        self.prepare_typed(sql, &[0u32; 0]).await
+    }
+
+    pub async fn prepare_typed<const N: usize, const T: usize>(&mut self, sql: &[u8; N], types: &[u32; T])
+        -> Result<Statement, Error> {
+        self.client.prepare_inner(sql, types, self.depth).await
+    }
+
+    /// Explicitly release server resources before ending the session.
+    pub async fn close_statement(&mut self, statement: Statement) -> Result<(), Error> {
+        self.client.close_inner(statement, self.depth).await
+    }
+
+    /// Text-format results from one or more trusted SQL statements.
+    pub async fn simple_query<const N: usize>(&mut self, sql: &[u8; N])
+        -> Result<crate::SimpleQueryMessages, Error> {
+        if let Err(e) = self.client.queue(Packet::simple(sql)) { return Err(e); }
+        if let Err(e) = self.client.exchange(Exchange::Text, self.depth).await { return Err(e); }
+        Ok(self.client.decoder.messages.snapshot())
+    }
+
+    pub async fn query<S: ToStatement>(&mut self, sql: &S, params: &Params) -> Result<Rows, Error> {
+        if let Err(e) = self.client.queue(sql.bind(params, self.client.backend)) { return Err(e); }
+        self.client.exchange(Exchange::Query, self.depth).await
+    }
+
+    pub async fn query_one<S: ToStatement>(&mut self, sql: &S, params: &Params) -> Result<Row, Error> {
         match self.query(sql, params).await { Ok(rows) => rows.one(), Err(e) => Err(e) }
     }
 
-    pub async fn query_opt<const N: usize>(&mut self, sql: &[u8; N], params: &Params) -> Result<MaybeRow, Error> {
+    pub async fn query_opt<S: ToStatement>(&mut self, sql: &S, params: &Params) -> Result<MaybeRow, Error> {
         match self.query(sql, params).await { Ok(rows) => rows.optional(), Err(e) => Err(e) }
     }
 
-    pub async fn execute<const N: usize>(&mut self, sql: &[u8; N], params: &Params) -> Result<u64, Error> {
+    pub async fn execute<S: ToStatement>(&mut self, sql: &S, params: &Params) -> Result<u64, Error> {
         match self.query(sql, params).await { Ok(rows) => Ok(rows.rows_affected()), Err(e) => Err(e) }
     }
 
     pub async fn batch_execute<const N: usize>(&mut self, sql: &[u8; N]) -> Result<(), Error> {
         if let Err(e) = self.client.queue(Packet::simple(sql)) { return Err(e); }
-        match self.client.exchange(true, true).await { Ok(_) => Ok(()), Err(e) => Err(e) }
+        match self.client.exchange(Exchange::Batch, self.depth).await { Ok(_) => Ok(()), Err(e) => Err(e) }
+    }
+
+    /// Nested transaction with a generated savepoint name.
+    pub async fn transaction(&mut self) -> Result<Transaction<'_>, Error> {
+        let name = [b'r', b'o', b'k', b'i', b'o', b'_', b'a' + self.depth as u8];
+        self.savepoint(&name).await
+    }
+
+    pub async fn savepoint<const N: usize>(&mut self, name: &[u8; N]) -> Result<Transaction<'_>, Error> {
+        if self.depth >= 16 { return Err(Error::Capacity(16)); }
+        if N == 0 || N > 63 { return Err(Error::InvalidConfig(N)); }
+        let mut i = 0usize;
+        while i < N {
+            let b = name[i];
+            let alpha = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z');
+            if !alpha && b != b'_' && !(b >= b'0' && b <= b'9') {
+                return Err(Error::InvalidConfig(i));
+            }
+            i += 1;
+        }
+        let mut j = 1usize;
+        while j < self.depth {
+            if self.client.lengths[j] == N {
+                i = 0;
+                while i < N && self.client.savepoints[j][i] == name[i] { i += 1; }
+                if i == N { return Err(Error::InvalidConfig(0)); }
+            }
+            j += 1;
+        }
+        // Recover abandoned children before overwriting their names.
+        if let Err(e) = self.client.restore(self.depth).await { return Err(e); }
+        i = 0;
+        while i < N { self.client.savepoints[self.depth][i] = name[i]; i += 1; }
+        self.client.lengths[self.depth] = N;
+        self.client.outbox = Packet::savepoint(Savepoint::Create, &self.client.savepoints[self.depth], N);
+        if let Err(e) = self.client.exchange(Exchange::Batch, self.depth).await { return Err(e); }
+        self.client.depth = self.depth + 1;
+        Ok(Transaction::new(self.client, self.depth + 1))
     }
 
     pub async fn commit(mut self) -> Result<(), Error> {
+        if let Err(e) = self.client.restore(self.depth).await { return Err(e); }
         // PostgreSQL silently converts COMMIT to ROLLBACK in a failed transaction.
         if self.client.status == b'E' {
-            if let Err(e) = self.batch_execute(b"ROLLBACK").await { return Err(e); }
+            if let Err(e) = self.rollback().await { return Err(e); }
             return Err(Error::TransactionAborted);
         }
-        self.batch_execute(b"COMMIT").await
+        if self.depth == 1 { return self.batch_execute(b"COMMIT").await; }
+        let index = self.depth - 1;
+        self.client.outbox = Packet::savepoint(Savepoint::Release,
+            &self.client.savepoints[index], self.client.lengths[index]);
+        if let Err(e) = self.client.exchange(Exchange::Batch, self.depth).await { return Err(e); }
+        self.client.depth = index;
+        Ok(())
     }
 
-    pub async fn rollback(mut self) -> Result<(), Error> {
-        self.batch_execute(b"ROLLBACK").await
+    pub async fn rollback(self) -> Result<(), Error> {
+        if self.client.depth < self.depth { return Err(Error::TransactionAborted); }
+        self.client.restore(self.depth - 1).await
+    }
+}
+
+impl<'a> Transaction<'a> {
+    // Params always carries OIDs, so each typed method uses the single-round-trip path.
+    pub async fn query_typed<const N: usize>(&mut self, sql: &[u8; N], params: &Params)
+        -> Result<Rows, Error> {
+        self.query(sql, params).await
+    }
+
+    pub async fn query_typed_one<const N: usize>(&mut self, sql: &[u8; N], params: &Params)
+        -> Result<Row, Error> {
+        self.query_one(sql, params).await
+    }
+
+    pub async fn query_typed_opt<const N: usize>(&mut self, sql: &[u8; N], params: &Params)
+        -> Result<MaybeRow, Error> {
+        self.query_opt(sql, params).await
+    }
+
+    pub async fn execute_typed<const N: usize>(&mut self, sql: &[u8; N], params: &Params)
+        -> Result<u64, Error> {
+        self.execute(sql, params).await
     }
 }

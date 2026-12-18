@@ -2,6 +2,9 @@ use rokio_postgres::{Client, Error};
 
 mod wire;
 mod advanced;
+mod prepared;
+mod nested;
+mod text;
 
 fn mark(b: u8) {
     // One live local byte for the duration of the syscall.
@@ -85,6 +88,12 @@ fn main() -> u8 {
     if unsafe { os::read(0, &raw mut bytes as *mut u8, 2) } != 2 { return 8; }
     let port = (bytes[0] as u16) * 256 + bytes[1] as u16;
     if port == 0 { return 0; }
+    let code = text::run(port);
+    if code != 0 { return code; }
+    let code = nested::run(port);
+    if code != 0 { return code; }
+    let code = prepared::run(port);
+    if code != 0 { return code; }
     let code = advanced::run(port);
     if code != 0 { return code; }
     match rokio::block_on(reuse(port)) {

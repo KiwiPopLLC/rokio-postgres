@@ -30,10 +30,26 @@ impl Rows {
 
     pub fn len(&self) -> usize { self.count }
     pub fn is_empty(&self) -> bool { self.count == 0 }
+    pub fn column_count(&self) -> usize { self.cols }
+    pub fn column_type(&self, column: usize) -> Result<u32, Error> {
+        if column >= self.cols { return Err(Error::Column(column)); }
+        Ok(self.oids[column])
+    }
+    pub fn column_name<const N: usize>(&self, column: usize, out: &mut [u8; N]) -> Result<usize, Error> {
+        if column >= self.cols { return Err(Error::Column(column)); }
+        let start = self.names[column];
+        let mut len = 0usize;
+        while self.bytes[start + len] != 0 { len += 1; }
+        if len > N { return Err(Error::Capacity(N)); }
+        let mut i = 0usize;
+        while i < len { out[i] = self.bytes[start + i]; i += 1; }
+        Ok(len)
+    }
+
     pub fn rows_affected(&self) -> u64 { self.affected }
 
     // Decode each variable-length column name followed by 18 metadata bytes.
-    pub(crate) fn describe(&mut self, frame: &[u8; 4096], end: usize) -> Result<(), Error>
+    pub(crate) fn describe(&mut self, frame: &[u8; 4096], end: usize, format: usize) -> Result<(), Error>
         requires { end ≤ 4096 }
     {
         if end < 7 { return Err(Error::Protocol(1)); }
@@ -52,7 +68,7 @@ impl Rows {
             self.used += 1;
             i += 1;
             self.oids[c] = integer(frame, i + 6);
-            if short(frame, i + 16) != 1 { return Err(Error::Protocol(i + 16)); }
+            if short(frame, i + 16) != format { return Err(Error::Protocol(i + 16)); }
             i += 18;
             c += 1;
         }

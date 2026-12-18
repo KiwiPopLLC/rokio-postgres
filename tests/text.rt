@@ -1,0 +1,51 @@
+use rokio_postgres::{Client, Error, SimpleQueryMessage, MaybeRow, Params};
+
+async fn simple(client: &mut Client) -> u8 {
+    let sql = b"SELECT 42 AS number, NULL AS blank; SELECT 'abc' AS label";
+    let messages = match client.simple_query(sql).await {
+        Ok(m) => m, Err(_) => return 173,
+    };
+    if messages.len() != 6 { return 174; }
+    match messages.get(0) {
+        Ok(SimpleQueryMessage::RowDescription(columns)) => if columns.column_count() != 2 { return 175; },
+        _ => return 176,
+    }
+    let row = match messages.get(1) { Ok(SimpleQueryMessage::Row(r)) => r, _ => return 177 };
+    match row.column_index(b"number") { Ok(0) => {} _ => return 178, }
+    match row.is_null(1) { Ok(true) => {} _ => return 179, }
+    let mut bytes = [0u8; 3];
+    match row.try_get(0, &mut bytes) { Ok(2) => {} _ => return 180, }
+    if bytes[0] != b'4' || bytes[1] != b'2' { return 181; }
+    match messages.get(2) { Ok(SimpleQueryMessage::CommandComplete(1)) => {} _ => return 182, }
+    let row = match messages.get(4) { Ok(SimpleQueryMessage::Row(r)) => r, _ => return 183 };
+    match row.column_index(b"label") { Ok(0) => {} _ => return 184, }
+    match row.try_get(0, &mut bytes) { Ok(3) => {} _ => return 185, }
+    if bytes[0] != b'a' || bytes[1] != b'b' || bytes[2] != b'c' { return 186; }
+    match client.simple_query(b"SELECT generate_series(1, 63)").await {
+        Err(Error::Capacity(64)) => {} _ => return 187,
+    }
+    let mut tx = match client.transaction().await { Ok(t) => t, Err(_) => return 188 };
+    match tx.simple_query(b"SELECT 'ok'").await { Ok(m) => if m.len() != 3 { return 189; }, _ => return 190, }
+    if let Err(_) = tx.rollback().await { return 191; }
+    0
+}
+
+async fn typed(client: &mut Client) -> u8 {
+    let mut p = Params::new();
+    if let Err(_) = p.int4(5) { return 192; }
+    match client.query_typed(b"SELECT $1", &p).await { Ok(r) => if r.len() != 1 { return 193; }, _ => return 194, }
+    let row = match client.query_typed_one(b"SELECT $1", &p).await { Ok(r) => r, _ => return 195 };
+    match row.int4(0) { Ok(5) => {} _ => return 196, }
+    match client.query_typed_opt(b"SELECT $1 WHERE false", &p).await { Ok(MaybeRow::None) => {} _ => return 197, }
+    match client.execute_typed(b"SELECT $1", &p).await { Ok(1) => 0, _ => 198 }
+}
+
+pub fn run(port: u16) -> u8 {
+    let mut client = match rokio::block_on(Client::connect_loopback(port)) {
+        Ok(Ok(c)) => c, _ => return 199,
+    };
+    match rokio::block_on(simple(&mut client)) {
+        Ok(0) => {} Ok(n) => return n, _ => return 200,
+    }
+    match rokio::block_on(typed(&mut client)) { Ok(n) => n, _ => 201 }
+}
