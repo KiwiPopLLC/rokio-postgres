@@ -86,7 +86,7 @@ fn sqlstate(bytes: &[u8; 4096], end: usize) -> Result<[u8; 5], Error>
 }
 
 #[derive(Drop)]
-enum Phase { Auth, Startup, Parse, Prepare, Params, Columns, Close, Bind, Describe, Row, Command, Simple, Sync, Failed, Done }
+enum Phase { Auth, Startup, Parse, Prepare, Params, Columns, Close, CopyIn, CopyOut, CopyData, Bind, BindPortal, Describe, Row, Command, Simple, Sync, Failed, Done }
 
 /// Incremental decoder for one startup or one extended-query exchange.
 /// Consume the exchange only after feed reports ReadyForQuery.
@@ -101,6 +101,10 @@ pub struct Decoder {
     pub(crate) messages: crate::SimpleQueryMessages,
     status: u8,
     pub(crate) backend: u32,
+    pub(crate) key: u32,
+    portal: bool,
+    copy_pending: bool,
+    copy_size: usize,
     pub(crate) params: [u32; 16],
     pub(crate) count: usize,
     startup: bool,
@@ -113,7 +117,8 @@ impl Decoder {
     fn begin(phase: Phase) -> Decoder {
         Decoder {
             frame: [0u8; 4096], used: 0, target: 5, phase,
-            backend: 0, count: 0, params: [0u32; 16],
+            copy_pending: false, copy_size: 0,
+            backend: 0, key: 0, portal: false, count: 0, params: [0u32; 16],
             messages: crate::SimpleQueryMessages::new(), capture: false,
             rows: Rows::new(), status: 0, startup: false, overflow: 0, failed: false, code: [0u8; 5],
         }
@@ -126,6 +131,12 @@ impl Decoder {
     }
     pub fn prepare() -> Decoder { Decoder::begin(Phase::Prepare) }
     pub fn close() -> Decoder { Decoder::begin(Phase::Close) }
+    pub fn bind_portal() -> Decoder { Decoder::begin(Phase::BindPortal) }
+    pub fn query_portal() -> Decoder {
+        let mut decoder = Decoder::begin(Phase::Describe);
+        decoder.portal = true;
+        decoder
+    }
     pub fn prepared() -> Decoder { Decoder::begin(Phase::Bind) }
     pub(crate) fn text() -> Decoder {
         let mut decoder = Decoder::simple();
@@ -155,7 +166,7 @@ impl Decoder {
         Ok(false)
     }
 
-    fn push(&mut self, byte: u8) -> Result<bool, Error> {
+    pub(crate) fn push(&mut self, byte: u8) -> Result<bool, Error> {
         if let Phase::Done = self.phase { return Err(Error::Protocol(0)); }
         if self.used >= self.target { return Err(Error::Protocol(0)); }
         self.frame[self.used] = byte;
@@ -220,6 +231,7 @@ impl Decoder {
             Phase::Startup => {
                 if tag != b'K' || size != 13 { return Err(Error::Protocol(0)); }
                 self.backend = integer(&self.frame, 5);
+                self.key = integer(&self.frame, 9);
             }
             Phase::Prepare => {
                 if tag != b'1' || size != 5 { return Err(Error::Protocol(0)); }
@@ -254,6 +266,32 @@ impl Decoder {
                 if tag != b'1' || size != 5 { return Err(Error::Protocol(0)); }
                 self.phase = Phase::Bind;
             }
+            Phase::CopyIn => {
+                if tag != b'G' { return Err(Error::Protocol(0)); }
+                if let Err(e) = self.copy_header(size) { return Err(e); }
+                self.copy_pending = true;
+                self.phase = Phase::Command;
+            }
+            Phase::CopyOut => {
+                if tag != b'H' { return Err(Error::Protocol(0)); }
+                if let Err(e) = self.copy_header(size) { return Err(e); }
+                self.copy_pending = true;
+                self.phase = Phase::CopyData;
+            }
+            Phase::CopyData => {
+                if tag == b'd' {
+                    self.copy_size = size - 5;
+                    self.copy_pending = true;
+                } else if tag == b'c' && size == 5 {
+                    self.phase = Phase::Command;
+                } else {
+                    return Err(Error::Protocol(0));
+                }
+            }
+            Phase::BindPortal => {
+                if tag != b'2' || size != 5 { return Err(Error::Protocol(0)); }
+                self.phase = Phase::Sync;
+            }
             Phase::Bind => {
                 if tag != b'2' || size != 5 { return Err(Error::Protocol(0)); }
                 self.phase = Phase::Describe;
@@ -275,6 +313,8 @@ impl Decoder {
                         Err(Error::Capacity(n)) => self.overflow = n,
                         Err(e) => return Err(e),
                     }
+                } else if tag == b's' && self.portal && size == 5 {
+                    self.phase = Phase::Sync;
                 } else if tag == b'C' {
                     if let Err(e) = self.rows.complete(&self.frame, size) { return Err(e); }
                     self.phase = Phase::Sync;
@@ -325,5 +365,41 @@ impl Decoder {
         let row = match rows.get(0) { Ok(r) => r, Err(e) => return Err(e) };
         if row.len() != 1 { return Err(Error::Column(1)); }
         row.int4(0)
+    }
+}
+
+impl Decoder {
+    pub(crate) fn copy(input: bool) -> Decoder {
+        if input { Decoder::begin(Phase::CopyIn) } else { Decoder::begin(Phase::CopyOut) }
+    }
+
+    pub(crate) fn copy_pending(&self) -> bool { self.copy_pending }
+    pub(crate) fn acknowledge_copy(&mut self) { self.copy_pending = false; }
+    pub(crate) fn partial_len(&self) -> usize { self.used }
+    pub(crate) fn affected(&self) -> u64 { self.rows.rows_affected() }
+
+    pub(crate) fn take_copy<const N: usize>(&mut self, out: &mut [u8; N]) -> Result<usize, Error> {
+        if !self.copy_pending { return Err(Error::NotReady); }
+        if self.copy_size > N { return Err(Error::Capacity(N)); }
+        let mut i = 0usize;
+        while i < self.copy_size { out[i] = self.frame[5 + i]; i += 1; }
+        self.copy_pending = false;
+        Ok(i)
+    }
+
+    fn copy_header(&self, size: usize) -> Result<(), Error>
+        requires { size ≤ 4096 }
+    {
+        if size < 8 || self.frame[5] > 1 { return Err(Error::Protocol(5)); }
+        let count = self.frame[6] as usize * 256 + self.frame[7] as usize;
+        if size != 8 + 2 * count { return Err(Error::Protocol(6)); }
+        let mut i = 8usize;
+        while i < size {
+            if self.frame[i] != 0 || self.frame[i + 1] > self.frame[5] {
+                return Err(Error::Protocol(i));
+            }
+            i += 2;
+        }
+        Ok(())
     }
 }

@@ -1,5 +1,11 @@
 //! One in-flight PostgreSQL exchange per exclusively borrowed stream.
 pub mod config;
+pub mod copy;
+pub use copy::{CopyInSink, CopyOutStream, CopyChunk};
+pub mod cancel_token;
+pub mod portal;
+pub use cancel_token::CancelToken;
+pub use portal::Portal;
 pub mod simple_query;
 pub use simple_query::{SimpleQueryMessage, SimpleQueryMessages, SimpleQueryRow};
 pub mod statement;
@@ -21,7 +27,7 @@ use wire::Decoder;
 use rokio::net::TcpStream;
 
 #[derive(Drop)]
-enum Exchange { Query, Prepare, Close, Batch, Text }
+enum Exchange { Query, Prepare, Close, Batch, Text, BindPortal, QueryPortal }
 
 #[derive(Drop)]
 pub struct Client {
@@ -32,7 +38,9 @@ pub struct Client {
     decoder: Decoder,
     ready: bool,
     status: u8,
+    port: u16,
     backend: u32,
+    key: u32,
     last_id: u32,
     // A transaction guard owns the active transaction. If the guard goes
     // away without closing it, the next Client operation first rolls back.
@@ -40,6 +48,9 @@ pub struct Client {
     savepoints: [[u8; 64]; 16],
     lengths: [usize; 16],
     cleanup: Packet,
+    copy_buf: [u8; 128],
+    copy_pos: usize,
+    copy_len: usize,
 }
 
 /// Open a loopback connection. The client owns and polls the socket directly.
@@ -49,12 +60,17 @@ pub async fn connect(config: &Config) -> Result<Client, Error> {
         Err(code) => return Err(Error::Io(code)),
     };
     let mut client = Client {
+        copy_buf: [0u8; 128], copy_pos: 0, copy_len: 0,
         stream, outbox: Packet::startup(config), decoder: Decoder::startup(),
         ready: true, status: 0, depth: 0, savepoints: [[0u8; 64]; 16],
-        lengths: [0usize; 16], cleanup: Packet::new(), backend: 0, last_id: 0,
+        lengths: [0usize; 16], cleanup: Packet::new(), port: config.get_port(), backend: 0, key: 0, last_id: 0,
     };
     match client.request(false).await {
-        Ok(_) => { client.backend = client.decoder.backend; Ok(client) }
+        Ok(_) => {
+            client.backend = client.decoder.backend;
+            client.key = client.decoder.key;
+            Ok(client)
+        }
         Err(e) => Err(e),
     }
 }
@@ -65,6 +81,34 @@ impl Client {
         let mut config = Config::new();
         config.port(port);
         connect(&config).await
+    }
+
+    fn owns(&self, backend: u32, key: u32, port: u16) -> bool {
+        self.backend != 0 && self.backend == backend && self.key == key && self.port == port
+    }
+
+    pub async fn copy_in<const N: usize>(&mut self, sql: &[u8; N])
+        -> Result<crate::CopyInSink<'_>, Error> {
+        if let Err(e) = self.queue(Packet::simple(sql)) { return Err(e); }
+        if let Err(e) = self.begin_copy(true, 0).await { return Err(e); }
+        Ok(crate::CopyInSink::new(self))
+    }
+
+    pub async fn copy_out<const N: usize>(&mut self, sql: &[u8; N])
+        -> Result<crate::CopyOutStream<'_>, Error> {
+        if let Err(e) = self.queue(Packet::simple(sql)) { return Err(e); }
+        if let Err(e) = self.begin_copy(false, 0).await { return Err(e); }
+        Ok(crate::CopyOutStream::new(self))
+    }
+
+    pub fn cancel_token(&self) -> CancelToken {
+        CancelToken { port: self.port, backend: self.backend, key: self.key }
+    }
+
+    /// Send an empty simple query and wait for synchronization.
+    pub async fn check_connection(&mut self) -> Result<(), Error> {
+        self.outbox = Packet::check_connection();
+        match self.exchange(Exchange::Batch, 0).await { Ok(_) => Ok(()), Err(e) => Err(e) }
     }
 
     pub fn is_closed(&self) -> bool { !self.ready }
@@ -105,7 +149,8 @@ impl Client {
     }
 
     pub async fn query<S: ToStatement>(&mut self, sql: &S, params: &Params) -> Result<Rows, Error> {
-        if let Err(e) = self.queue(sql.bind(params, self.backend)) { return Err(e); }
+        let encoded = sql.bind(params, self);
+        if let Err(e) = self.queue(encoded) { return Err(e); }
         self.exchange(Exchange::Query, 0).await
     }
 
@@ -142,14 +187,14 @@ impl Client {
         if let Err(e) = self.queue(Packet::prepare(sql, types, id)) { return Err(e); }
         self.last_id = id;
         match self.exchange(Exchange::Prepare, depth).await {
-            Ok(columns) => Ok(Statement { id, backend: self.backend, columns,
+            Ok(columns) => Ok(Statement { id, backend: self.backend, key: self.key, port: self.port, columns,
                 params: self.decoder.params, count: self.decoder.count }),
             Err(e) => Err(e),
         }
     }
 
     async fn close_inner(&mut self, statement: Statement, depth: usize) -> Result<(), Error> {
-        if statement.backend != self.backend { return Err(Error::WrongConnection); }
+        if !self.owns(statement.backend, statement.key, statement.port) { return Err(Error::WrongConnection); }
         self.outbox = Packet::close(statement.id);
         match self.exchange(Exchange::Close, depth).await { Ok(_) => Ok(()), Err(e) => Err(e) }
     }
@@ -184,6 +229,8 @@ impl Client {
     async fn exchange(&mut self, mode: Exchange, depth: usize) -> Result<Rows, Error> {
         if let Err(e) = self.restore(depth).await { return Err(e); }
         self.decoder = match mode {
+            Exchange::BindPortal => Decoder::bind_portal(),
+            Exchange::QueryPortal => Decoder::query_portal(),
             Exchange::Batch => Decoder::simple(),
             Exchange::Text => Decoder::text(),
             Exchange::Close => Decoder::close(),
@@ -193,6 +240,12 @@ impl Client {
             }
         };
         self.request(false).await
+    }
+
+    fn synchronized(&mut self) {
+        self.status = self.decoder.status();
+        if self.status == b'I' { self.depth = 0; }
+        self.ready = true;
     }
 
     async fn request(&mut self, rollback: bool) -> Result<Rows, Error> {
@@ -214,9 +267,7 @@ impl Client {
             if n == 0 { return self.decoder.finish_rows(); }
             match self.decoder.feed(&buf, n) {
                 Ok(ready) => if ready {
-                    self.status = self.decoder.status();
-                    if self.status == b'I' { self.depth = 0; }
-                    self.ready = true;
+                    self.synchronized();
                     return self.decoder.finish_rows();
                 },
                 Err(e) => return Err(e),

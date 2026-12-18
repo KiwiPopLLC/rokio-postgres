@@ -235,3 +235,89 @@ impl Packet {
         p
     }
 }
+
+impl Packet {
+    pub(crate) fn cancel(backend: u32, key: u32) -> Packet {
+        let mut p = Packet::new();
+        p.int(16);
+        p.int(80877102);
+        p.int(backend);
+        p.int(key);
+        p
+    }
+
+    pub(crate) fn check_connection() -> Packet {
+        let mut p = Packet::start_sql();
+        p.end_sql();
+        p
+    }
+
+    pub(crate) fn bind_portal(id: u32, statement: u32, params: &Params) -> Packet
+        requires { id > 0 }
+        requires { statement > 0 }
+    {
+        let mut p = Packet::new();
+        p.byte(b'B');
+        p.int((32 + params.used) as u32);
+        p.name(id);
+        p.name(statement);
+        p.short(1);
+        p.short(1);
+        p.short(params.len());
+        p.raw(&params.bytes, params.used);
+        p.short(1);
+        p.short(1);
+        p.literal(b"S\0\0\0\x04");
+        p
+    }
+
+    pub(crate) fn query_portal(id: u32, max_rows: u32) -> Packet
+        requires { id > 0 }
+    {
+        let mut p = Packet::new();
+        p.byte(b'D');
+        p.int(14);
+        p.byte(b'P');
+        p.name(id);
+        p.byte(b'E');
+        p.int(17);
+        p.name(id);
+        p.int(max_rows);
+        p.literal(b"S\0\0\0\x04");
+        p
+    }
+
+    pub(crate) fn close_portal(id: u32) -> Packet
+        requires { id > 0 }
+    {
+        let mut p = Packet::new();
+        p.byte(b'C');
+        p.int(14);
+        p.byte(b'P');
+        p.name(id);
+        p.literal(b"S\0\0\0\x04");
+        p
+    }
+}
+
+impl Packet {
+    pub(crate) fn copy_data<const N: usize>(bytes: &[u8; N], len: usize) -> Result<Packet, Error> {
+        if len > N { return Err(Error::Capacity(N)); }
+        if len > 4091 { return Err(Error::Capacity(4091)); }
+        let mut p = Packet::new();
+        p.byte(b'd');
+        p.int((len + 4) as u32);
+        p.raw(bytes, len);
+        Ok(p)
+    }
+
+    pub(crate) fn copy_end(abort: bool) -> Packet {
+        let mut p = Packet::new();
+        if abort {
+            p.literal(b"f\0\0\0\x0cstopped\0");
+        } else {
+            p.literal(b"c\0\0\0\x04");
+        }
+        p
+    }
+}

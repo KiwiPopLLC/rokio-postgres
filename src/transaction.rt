@@ -1,5 +1,5 @@
 //! Exclusive transaction guard. Commit and rollback consume the guard.
-use crate::{Client, Error, Params, Row, Rows, MaybeRow};
+use crate::{CancelToken, Portal, Client, Error, Params, Row, Rows, MaybeRow};
 use crate::{Exchange, Statement, ToStatement};
 use crate::packet::{Packet, Savepoint};
 
@@ -12,6 +12,49 @@ pub struct Transaction<'a> {
 impl<'a> Transaction<'a> {
     pub(crate) fn new(client: &'a mut Client, depth: usize) -> Transaction<'a> {
         Transaction { client, depth }
+    }
+
+    pub async fn copy_in<const N: usize>(&mut self, sql: &[u8; N])
+        -> Result<crate::CopyInSink<'_>, Error> {
+        if let Err(e) = self.client.queue(Packet::simple(sql)) { return Err(e); }
+        if let Err(e) = self.client.begin_copy(true, self.depth).await { return Err(e); }
+        Ok(crate::CopyInSink::new(self.client))
+    }
+
+    pub async fn copy_out<const N: usize>(&mut self, sql: &[u8; N])
+        -> Result<crate::CopyOutStream<'_>, Error> {
+        if let Err(e) = self.client.queue(Packet::simple(sql)) { return Err(e); }
+        if let Err(e) = self.client.begin_copy(false, self.depth).await { return Err(e); }
+        Ok(crate::CopyOutStream::new(self.client))
+    }
+
+    pub fn cancel_token(&self) -> CancelToken { self.client.cancel_token() }
+
+    /// Bind a named statement once and fetch bounded pages within this transaction.
+    pub async fn bind(&mut self, statement: &Statement, params: &Params) -> Result<Portal, Error> {
+        if let Err(e) = statement.validate(params, self.client) { return Err(e); }
+        if self.client.last_id == 4294967295 { return Err(Error::WrongConnection); }
+        self.client.last_id += 1;
+        let id = self.client.last_id;
+        self.client.outbox = Packet::bind_portal(id, statement.id, params);
+        if let Err(e) = self.client.exchange(Exchange::BindPortal, self.depth).await { return Err(e); }
+        Ok(Portal { id, backend: self.client.backend, key: self.client.key, port: self.client.port })
+    }
+
+    pub async fn query_portal(&mut self, portal: &Portal, max_rows: u32) -> Result<Rows, Error> {
+        if !self.client.owns(portal.backend, portal.key, portal.port) { return Err(Error::WrongConnection); }
+        if max_rows > 64 { return Err(Error::Capacity(64)); }
+        self.client.outbox = Packet::query_portal(portal.id, max_rows);
+        self.client.exchange(Exchange::QueryPortal, self.depth).await
+    }
+
+    pub async fn close_portal(&mut self, portal: Portal) -> Result<(), Error> {
+        if !self.client.owns(portal.backend, portal.key, portal.port) { return Err(Error::WrongConnection); }
+        self.client.outbox = Packet::close_portal(portal.id);
+        match self.client.exchange(Exchange::Close, self.depth).await {
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Ask PostgreSQL to infer the input types, then describe a named statement.
@@ -38,7 +81,8 @@ impl<'a> Transaction<'a> {
     }
 
     pub async fn query<S: ToStatement>(&mut self, sql: &S, params: &Params) -> Result<Rows, Error> {
-        if let Err(e) = self.client.queue(sql.bind(params, self.client.backend)) { return Err(e); }
+        let encoded = sql.bind(params, self.client);
+        if let Err(e) = self.client.queue(encoded) { return Err(e); }
         self.client.exchange(Exchange::Query, self.depth).await
     }
 

@@ -1,0 +1,133 @@
+//! Incremental COPY streams. A dropped, unfinished stream leaves its client closed.
+use crate::{Client, Error, Packet, Decoder};
+
+#[derive(Drop)]
+pub struct CopyInSink<'a> { client: &'a mut Client, writable: bool }
+
+impl<'a> CopyInSink<'a> {
+    pub(crate) fn new(client: &'a mut Client) -> CopyInSink<'a> {
+        CopyInSink { client, writable: true }
+    }
+
+    /// Send one CopyData message. Data can span application or database rows.
+    pub async fn send<const N: usize>(&mut self, bytes: &[u8; N], len: usize) -> Result<(), Error> {
+        if !self.writable { return Err(Error::NotReady); }
+        if let Err(e) = self.client.queue(Packet::copy_data(bytes, len)) { return Err(e); }
+        // A partial or canceled write cannot safely be retried.
+        self.writable = false;
+        if let Err(e) = self.client.write_copy().await { return Err(e); }
+        self.writable = true;
+        Ok(())
+    }
+
+    /// Send CopyDone and drain CommandComplete and ReadyForQuery.
+    pub async fn finish(self) -> Result<u64, Error> {
+        if !self.writable { return Err(Error::NotReady); }
+        self.client.outbox = Packet::copy_end(false);
+        if let Err(e) = self.client.write_copy().await { return Err(e); }
+        match self.client.copy_event().await {
+            Ok(false) => Ok(self.client.decoder.affected()),
+            Ok(true) => Err(Error::Protocol(0)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Send CopyFail. PostgreSQL reports the failed command as a database error.
+    pub async fn abort(self) -> Result<(), Error> {
+        if !self.writable { return Err(Error::NotReady); }
+        self.client.outbox = Packet::copy_end(true);
+        if let Err(e) = self.client.write_copy().await { return Err(e); }
+        match self.client.copy_event().await {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(Error::Protocol(0)),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+#[derive(Drop)]
+pub enum CopyChunk { Data(usize), Done(u64) }
+
+#[derive(Drop)]
+pub struct CopyOutStream<'a> { client: &'a mut Client, done: bool }
+
+impl<'a> CopyOutStream<'a> {
+    pub(crate) fn new(client: &'a mut Client) -> CopyOutStream<'a> {
+        CopyOutStream { client, done: false }
+    }
+
+    /// One exact CopyData message. A short output buffer leaves the same
+    /// message pending for the caller to retry with a larger buffer.
+    pub async fn next<const N: usize>(&mut self, out: &mut [u8; N]) -> Result<CopyChunk, Error> {
+        if self.done { return Err(Error::NotReady); }
+        if !self.client.decoder.copy_pending() {
+            match self.client.copy_event().await {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.done = true;
+                    return Ok(CopyChunk::Done(self.client.decoder.affected()));
+                }
+                Err(e) => { self.done = true; return Err(e); }
+            }
+        }
+        match self.client.decoder.take_copy(out) {
+            Ok(n) => Ok(CopyChunk::Data(n)),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl Client {
+    pub(crate) async fn begin_copy(&mut self, input: bool, depth: usize) -> Result<(), Error> {
+        if let Err(e) = self.restore(depth).await { return Err(e); }
+        self.ready = false;
+        self.copy_pos = 0;
+        self.copy_len = 0;
+        self.decoder = Decoder::copy(input);
+        if let Err(e) = self.write_copy().await { return Err(e); }
+        match self.copy_event().await {
+            Ok(true) => { self.decoder.acknowledge_copy(); Ok(()) }
+            Ok(false) => Err(Error::Protocol(0)),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn write_copy(&mut self) -> Result<(), Error> {
+        match self.stream.write_all(&self.outbox.bytes, self.outbox.used).await {
+            Ok(()) => Ok(()),
+            Err(code) => Err(Error::Io(code)),
+        }
+    }
+
+    // Stop at each CopyData boundary. The unread tail stays with the client.
+    async fn copy_event(&mut self) -> Result<bool, Error> {
+        loop {
+            if self.copy_pos == self.copy_len {
+                let n = match self.stream.read(&mut self.copy_buf).await {
+                    Ok(n) => n,
+                    Err(code) => return Err(Error::Io(code)),
+                };
+                if n == 0 { return Err(Error::Eof(self.decoder.partial_len())); }
+                self.copy_pos = 0;
+                self.copy_len = n;
+            }
+            while self.copy_pos < self.copy_len {
+                let byte = self.copy_buf[self.copy_pos];
+                self.copy_pos += 1;
+                match self.decoder.push(byte) {
+                    Ok(true) => {
+                        if self.copy_pos != self.copy_len { return Err(Error::Protocol(0)); }
+                        self.synchronized();
+                        return match self.decoder.finish_rows() {
+                            Ok(_) => Ok(false),
+                            Err(e) => Err(e),
+                        };
+                    }
+                    Ok(false) => if self.decoder.copy_pending() { return Ok(true); },
+                    Err(e) => return Err(e),
+                }
+            }
+            rokio::task::yield_now().await;
+        }
+    }
+}
