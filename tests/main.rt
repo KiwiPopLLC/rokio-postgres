@@ -1,0 +1,92 @@
+use rokio_postgres::{Client, Error};
+
+mod wire;
+
+fn mark(b: u8) {
+    // One live local byte for the duration of the syscall.
+    unsafe { os::write(1, &raw const b, 1); }
+}
+
+async fn tick() {
+    rokio::time::sleep(10).await;
+    mark(b'T');
+}
+
+async fn delayed(client: &mut Client) -> u8 {
+    mark(b'Q');
+    match client.query_int4(b"SELECT $1::int4 FROM pg_sleep(0.1)", -2147483647 - 1).await {
+        Ok(n) => if n != -2147483647 - 1 { return 10; },
+        Err(_) => return 11,
+    }
+    mark(b'D');
+    0
+}
+
+async fn pending(client: &mut Client) {
+    client.query_int4(b"SELECT $1::int4 FROM pg_sleep(0.1)", 1).await;
+}
+
+async fn canceled(client: &mut Client) -> u8 {
+    match client.query_int4(b"SELECT $1::int4", 2).await {
+        Err(Error::NotReady) => 0,
+        _ => 15,
+    }
+}
+
+fn run(port: u16) -> u8 {
+    let mut client = match rokio::block_on(Client::connect_loopback(port)) {
+        Ok(Ok(c)) => c,
+        _ => return 12,
+    };
+    match rokio::Runtime::new().spawn(tick()).block_on(delayed(&mut client)) {
+        Ok(0) => {}
+        Ok(code) => return code,
+        Err(_) => return 13,
+    }
+    if let Err(_) = rokio::Runtime::new().spawn(pending(&mut client)).block_on(rokio::time::sleep(1)) {
+        return 14;
+    }
+    match rokio::block_on(canceled(&mut client)) {
+        Ok(code) => code,
+        Err(_) => 16,
+    }
+}
+
+async fn reuse(port: u16) -> u8 {
+    let mut client = match Client::connect_loopback(port).await {
+        Ok(c) => c,
+        Err(_) => return 1,
+    };
+    match client.query_int4(b"SELECT $1::int4", -123456).await {
+        Ok(n) => if n != -123456 { return 2; },
+        Err(_) => return 3,
+    }
+    match client.query_int4(b"SELECT 42 / $1::int4", 0).await {
+        Err(Error::Database(code)) => {
+            if code[0] != b'2' || code[1] != b'2' || code[2] != b'0' || code[3] != b'1' || code[4] != b'2' {
+                return 4;
+            }
+        }
+        _ => return 5,
+    }
+    match client.query_int4(b"SELECT $1::int4", 2147483647).await {
+        Ok(n) => if n != 2147483647 { return 6; },
+        Err(_) => return 7,
+    }
+    0
+}
+
+fn main() -> u8 {
+    let code = wire::check();
+    if code != 0 { return code; }
+    // Two bytes of network-order port number into the two-byte local.
+    let mut bytes = [0u8; 2];
+    if unsafe { os::read(0, &raw mut bytes as *mut u8, 2) } != 2 { return 8; }
+    let port = (bytes[0] as u16) * 256 + bytes[1] as u16;
+    if port == 0 { return 0; }
+    match rokio::block_on(reuse(port)) {
+        Ok(0) => run(port),
+        Ok(code) => code,
+        Err(_) => 9,
+    }
+}

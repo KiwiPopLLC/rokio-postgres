@@ -1,0 +1,78 @@
+// Codec tests run without sockets, before the integration tests.
+use rokio_postgres::wire::{Decoder, Error, encode};
+
+fn packets() -> u8 {
+    let mut first = [0u8; 512];
+    let mut second = [0u8; 512];
+    match encode(&mut first, b"SELECT $1::int4", -1) {
+        Ok(75) => {}
+        _ => return 21,
+    }
+    match encode(&mut second, b"SELECT $1::int4", 0) {
+        Ok(75) => {}
+        _ => return 22,
+    }
+    let mut i = 0usize;
+    while i < 75 {
+        if i >= 45 && i < 49 {
+            if first[i] != 255 || second[i] != 0 { return 23; }
+        } else if first[i] != second[i] { return 24; }
+        i += 1;
+    }
+    if first[0] != b'P' || first[28] != b'B' || first[53] != b'D'
+        || first[60] != b'E' || first[70] != b'S' { return 25; }
+    match encode(&mut first, b"foo\0bar", 1) {
+        Err(Error::InvalidQuery(3)) => {}
+        _ => return 26,
+    }
+    match encode(&mut first, &[b'x'; 448], 1) {
+        Ok(508) => {}
+        _ => return 27,
+    }
+    match encode(&mut first, &[b'x'; 449], 1) {
+        Err(Error::InvalidQuery(448)) => {}
+        _ => return 28,
+    }
+    0
+}
+
+fn fragmented() -> u8 {
+    // Split both a message length and a body, then coalesce the
+    // remainder with the start of the next frame.
+    let mut d = Decoder::query();
+    match d.feed(b"E\0", 2) { Ok(false) => {} _ => return 30, }
+    match d.feed(b"\0\0\x0cC220", 7) { Ok(false) => {} _ => return 31, }
+    match d.feed(b"12\0\0Z\0\0", 7) { Ok(false) => {} _ => return 32, }
+    match d.feed(b"\0\x05I", 3) { Ok(true) => {} _ => return 33, }
+    match d.finish() {
+        Err(Error::Database(code)) => if code[4] != b'2' { return 34; },
+        _ => return 35,
+    }
+    0
+}
+
+fn failures() -> u8 {
+    let mut short = Decoder::startup();
+    match short.feed(b"R\0\0\0\x08\0", 6) { Ok(false) => {} _ => return 40, }
+    match short.finish() { Err(Error::Eof(6)) => {} _ => return 41, }
+    let mut bad = Decoder::query();
+    match bad.feed(b"1\0\0\0\x03", 5) { Err(Error::Protocol(1)) => {} _ => return 42, }
+    let mut big = Decoder::query();
+    match big.feed(b"D\0\0\x10\0", 5) { Err(Error::TooLarge(4096)) => {} _ => return 43, }
+    let mut auth = Decoder::startup();
+    match auth.feed(b"R\0\0\0\x08\0\0\0\x0a", 9) {
+        Err(Error::UnsupportedAuth(10)) => {}
+        _ => return 44,
+    }
+    let mut early = Decoder::query();
+    match early.feed(b"Z\0\0\0\x05I", 6) { Err(Error::Protocol(_)) => {} _ => return 45, }
+    0
+}
+
+pub fn check() -> u8 {
+    let code = packets();
+    if code != 0 { return code; }
+    let code = fragmented();
+    if code != 0 { return code; }
+    failures()
+}

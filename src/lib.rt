@@ -1,0 +1,64 @@
+//! One in-flight extended PostgreSQL query per exclusively borrowed stream.
+pub mod wire;
+pub use wire::Error;
+use wire::Decoder;
+use rokio::net::TcpStream;
+
+#[derive(Drop)]
+pub struct Client {
+    stream: TcpStream,
+    ready: bool,
+}
+
+impl Client {
+    /// For disposable local clusters with trusted loopback authentication.
+    pub async fn connect_loopback(port: u16) -> Result<Client, Error> {
+        let mut stream = match TcpStream::connect_loopback(port).await {
+            Ok(s) => s,
+            Err(code) => return Err(Error::Io(code)),
+        };
+        let startup = b"\0\0\0\x29\0\x03\0\0user\0postgres\0database\0postgres\0\0";
+        if let Err(code) = stream.write_all(startup, 41).await { return Err(Error::Io(code)); }
+        let mut client = Client { stream, ready: false };
+        match client.receive(Decoder::startup()).await {
+            Ok(_) => Ok(client),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Expect exactly one non-null binary int4 from one int4 parameter.
+    pub async fn query_int4<const N: usize>(&mut self, sql: &[u8; N], value: i32) -> Result<i32, Error> {
+        if !self.ready { return Err(Error::NotReady); }
+        let mut packet = [0u8; 512];
+        let len = match wire::encode(&mut packet, sql, value) {
+            Ok(n) => n,
+            Err(error) => return Err(error),
+        };
+        // A canceled or truncated exchange cannot silently reuse a dirty stream.
+        self.ready = false;
+        if let Err(code) = self.stream.write_all(&packet, len).await {
+            return Err(Error::Io(code));
+        }
+        self.receive(Decoder::query()).await
+    }
+
+    async fn receive(&mut self, mut decoder: Decoder) -> Result<i32, Error> {
+        let mut buf = [0u8; 128];
+        loop {
+            let n = match self.stream.read(&mut buf).await {
+                Ok(n) => n,
+                Err(code) => return Err(Error::Io(code)),
+            };
+            if n == 0 { return decoder.finish(); }
+            match decoder.feed(&buf, n) {
+                Ok(ready) => if ready {
+                    self.ready = true;
+                    return decoder.finish();
+                },
+                Err(error) => return Err(error),
+            }
+            // Bound work per poll even if the socket stays readable.
+            rokio::task::yield_now().await;
+        }
+    }
+}
