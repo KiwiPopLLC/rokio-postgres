@@ -1,0 +1,122 @@
+use core::Option::{Some, None};
+use rokio_postgres::{Client, Error, Params, Rows};
+use rokio::time::timeout;
+
+fn single(rows: &Rows, want: i32) -> bool {
+    if rows.len() != 1 { return false; }
+    let row = match rows.get(0) { Ok(row) => row, _ => return false };
+    match row.try_get::<i32>(0) { Ok(n) => n == want, _ => false }
+}
+
+async fn ordered(client: &mut Client) -> u8 {
+    let stmt = match client.prepare(b"SELECT $1::int4 + 1").await { Ok(s) => s, _ => return 1 };
+    let p = Params::new();
+    let mut values = Params::new();
+    if let Err(_) = values.int4(41) { return 2; }
+    {
+        let mut pipe = client.pipeline();
+        if let Err(_) = pipe.query(b"SELECT $1::int4", &values) { return 3; }
+        match pipe.query(&stmt, &p) { Err(Error::ParameterCount(1)) => {}, _ => return 4 }
+        if let Err(_) = pipe.query(b"SELECT 1 / 0", &p) { return 5; }
+        if let Err(_) = pipe.query(&stmt, &values) { return 6; }
+        if let Err(_) = pipe.query(b"SELECT generate_series(1, 80)", &p) { return 7; }
+        if let Err(_) = pipe.query(b"SELECT 43", &p) { return 8; }
+        if pipe.len() != 5 { return 9; }
+        let mut replies = match pipe.send().await { Ok(r) => r, _ => return 10 };
+        match replies.next().await { Some(Ok(rows)) => if !single(&rows, 41) { return 11; }, _ => return 12 }
+        match replies.next().await {
+            Some(Err(Error::Database(code))) => {
+                if code[0] != 50 || code[1] != 50 || code[2] != 48 || code[3] != 49 || code[4] != 50 { return 13; }
+            }
+            _ => return 14,
+        }
+        if replies.remaining() != 3 { return 15; }
+        match replies.next().await { Some(Ok(rows)) => if !single(&rows, 42) { return 16; }, _ => return 17 }
+        match replies.next().await { Some(Err(Error::Capacity(_))) => {}, _ => return 18 }
+        match replies.next().await { Some(Ok(rows)) => if !single(&rows, 43) { return 19; }, _ => return 20 }
+        match replies.next().await { None => {}, _ => return 21 }
+    }
+    if let Err(_) = client.close_statement(stmt).await { return 22; }
+    0
+}
+
+async fn bounds(client: &mut Client) -> u8 {
+    let empty = match client.pipeline().send().await { Ok(r) => r, _ => return 23 };
+    if let Err(_) = empty.finish().await { return 24; }
+    let p = Params::new();
+    {
+        let mut pipe = client.pipeline();
+        let mut i = 0usize;
+        while i < 16 {
+            if let Err(_) = pipe.query(b"SELECT 1", &p) { return 25; }
+            i += 1;
+        }
+        match pipe.query(b"SELECT 1", &p) { Err(Error::Capacity(16)) => {}, _ => return 26 }
+        let replies = match pipe.send().await { Ok(r) => r, _ => return 27 };
+        if let Err(_) = replies.finish().await { return 28; }
+    }
+    {
+        let mut large = Params::new();
+        if let Err(_) = large.bytea(&[1u8; 2040]) { return 29; }
+        let mut pipe = client.pipeline();
+        if let Err(_) = pipe.query(b"SELECT length($1::bytea)", &large) { return 30; }
+        match pipe.query(b"SELECT length($1::bytea)", &large) { Err(Error::Capacity(4096)) => {}, _ => return 31 }
+        if pipe.len() != 1 { return 32; }
+        let mut replies = match pipe.send().await { Ok(r) => r, _ => return 33 };
+        match replies.next().await { Some(Ok(rows)) => if !single(&rows, 2040) { return 34; }, _ => return 35 }
+    }
+    {
+        let mut pipe = client.pipeline();
+        if let Err(_) = pipe.query(b"SELECT broken_column", &p) { return 36; }
+        if let Err(_) = pipe.query(b"SELECT 1", &p) { return 37; }
+        let replies = match pipe.send().await { Ok(r) => r, _ => return 38 };
+        match replies.finish().await { Err(Error::Database(_)) => {}, _ => return 39 }
+    }
+    if let Err(_) = client.check_connection().await { return 40; }
+    0
+}
+
+async fn transaction(client: &mut Client) -> u8 {
+    let p = Params::new();
+    if let Err(_) = client.batch_execute(b"CREATE TEMP TABLE numbers (n int)").await { return 41; }
+    let mut tx = match client.transaction().await { Ok(t) => t, _ => return 42 };
+    {
+        let mut pipe = tx.pipeline();
+        if let Err(_) = pipe.query(b"INSERT INTO numbers VALUES (3), (5)", &p) { return 43; }
+        if let Err(_) = pipe.query(b"SELECT sum(n)::int4 FROM numbers", &p) { return 44; }
+        let mut replies = match pipe.send().await { Ok(r) => r, _ => return 45 };
+        match replies.next().await { Some(Ok(rows)) => if rows.rows_affected() != 2 { return 46; }, _ => return 47 }
+        match replies.next().await { Some(Ok(rows)) => if !single(&rows, 8) { return 48; }, _ => return 49 }
+    }
+    if let Err(_) = tx.rollback().await { return 50; }
+    match client.query(b"SELECT count(*)::int4 FROM numbers", &p).await {
+        Ok(rows) => if !single(&rows, 0) { return 51; },
+        _ => return 52,
+    }
+    0
+}
+
+async fn interrupted(client: &mut Client) -> u8 {
+    let p = Params::new();
+    {
+        let mut pipe = client.pipeline();
+        if let Err(_) = pipe.query(b"SELECT 7 FROM pg_sleep(0.1)", &p) { return 53; }
+        if let Err(_) = pipe.query(b"SELECT 8", &p) { return 54; }
+        let mut replies = match pipe.send().await { Ok(r) => r, _ => return 55 };
+        if let Ok(_) = timeout(1, replies.next()).await { return 56; }
+        if replies.remaining() != 2 { return 57; }
+        match replies.next().await { Some(Ok(rows)) => if !single(&rows, 7) { return 58; }, _ => return 59 }
+        // The second result is still unread even if it shares a socket read.
+    }
+    match client.check_connection().await { Err(Error::NotReady) => 0, _ => 60 }
+}
+
+pub fn run(port: u16) -> u8 {
+    let mut client = match rokio::block_on(Client::connect_loopback(port)) {
+        Ok(Ok(c)) => c, _ => return 61,
+    };
+    match rokio::block_on(ordered(&mut client)) { Ok(0) => {}, Ok(n) => return n, _ => return 62 }
+    match rokio::block_on(bounds(&mut client)) { Ok(0) => {}, Ok(n) => return n, _ => return 63 }
+    match rokio::block_on(transaction(&mut client)) { Ok(0) => {}, Ok(n) => return n, _ => return 64 }
+    match rokio::block_on(interrupted(&mut client)) { Ok(n) => n, _ => 65 }
+}

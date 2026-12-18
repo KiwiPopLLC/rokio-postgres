@@ -1,0 +1,119 @@
+//! Queue complete extended exchanges in the client's existing write buffer.
+//! Each query ends in Sync and has exactly one ordered response.
+use crate::{Client, Error, Params, Rows, ToStatement};
+use crate::wire::Decoder;
+use core::Option;
+use core::Option::{Some, None};
+
+#[derive(Drop)]
+pub struct Pipeline<'a> {
+    client: &'a mut Client,
+    depth: usize,
+    prepared: [bool; 16],
+    count: usize,
+}
+
+impl<'a> Pipeline<'a> {
+    pub(crate) fn new(client: &'a mut Client, depth: usize) -> Pipeline<'a> {
+        client.outbox.used = 0;
+        Pipeline { client, depth, prepared: [false; 16], count: 0 }
+    }
+
+    pub fn len(&self) -> usize { self.count }
+    pub fn is_empty(&self) -> bool { self.count == 0 }
+
+    /// Encoding and validation finish before the queue is modified.
+    pub fn query<S: ToStatement>(&mut self, sql: &S, params: &Params) -> Result<(), Error> {
+        if !self.client.ready { return Err(Error::NotReady); }
+        if self.count == 16 { return Err(Error::Capacity(16)); }
+        let packet = match sql.bind(params, self.client) { Ok(p) => p, Err(e) => return Err(e) };
+        let prepared = packet.bytes[0] == b'B';
+        if !prepared && packet.bytes[0] != b'P' { return Err(Error::Protocol(0)); }
+        let out = &mut self.client.outbox;
+        if packet.used > 4096 - out.used { return Err(Error::Capacity(4096)); }
+        let mut i = 0usize;
+        while i < packet.used {
+            out.bytes[out.used + i] = packet.bytes[i];
+            i += 1;
+        }
+        out.used += packet.used;
+        self.prepared[self.count] = prepared;
+        self.count += 1;
+        Ok(())
+    }
+
+    /// Send all queued requests before waiting for any response.
+    pub async fn send(self) -> Result<PipelineResponses<'a>, Error> {
+        if self.count > 0 {
+            if let Err(e) = self.client.restore(self.depth).await { return Err(e); }
+            self.client.ready = false;
+            if let Err(e) = self.client.write_queued().await { return Err(e); }
+        }
+        Ok(PipelineResponses {
+            client: self.client, prepared: self.prepared, count: self.count,
+            index: 0, reading: false,
+        })
+    }
+}
+
+#[derive(Drop)]
+pub struct PipelineResponses<'a> {
+    client: &'a mut Client,
+    prepared: [bool; 16],
+    count: usize,
+    index: usize,
+    reading: bool,
+}
+
+impl<'a> PipelineResponses<'a> {
+    pub fn remaining(&self) -> usize
+        requires { self.index ≤ self.count }
+        ensures { result ≡ self.count - self.index }
+    { self.count - self.index }
+
+    /// A canceled read leaves its decoder and buffered tail intact for retry.
+    /// The client itself stays unavailable until the last ReadyForQuery.
+    pub async fn next(&mut self) -> Option<Result<Rows, Error>> {
+        if self.index == self.count { return None; }
+        if !self.reading {
+            self.client.decoder = if self.prepared[self.index] {
+                Decoder::prepared()
+            } else {
+                Decoder::query()
+            };
+            self.reading = true;
+        }
+        let more = self.index + 1 < self.count;
+        let event = self.client.read_response(more).await;
+        self.reading = false;
+        // Only ReadyForQuery sets ready. SQL and collected-row overflow
+        // errors can be synchronized. I/O and framing failures are terminal.
+        if self.client.ready {
+            self.index += 1;
+            self.client.ready = !more;
+        } else {
+            self.index = self.count;
+        }
+        match event {
+            Ok(false) => Some(self.client.decoder.finish_rows()),
+            Ok(true) => Some(Err(Error::Protocol(0))),
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    /// Drain the unread suffix. Report its first synchronized error unless
+    /// a transport or framing failure prevented synchronization.
+    pub async fn finish(mut self) -> Result<(), Error> {
+        let mut first = Ok(());
+        loop {
+            match self.next().await {
+                Some(Ok(_)) => {}
+                Some(Err(e)) => {
+                    if self.remaining() == 0 && !self.client.ready { return Err(e); }
+                    if let Ok(()) = &first { first = Err(e); }
+                }
+                None => return first,
+            }
+        }
+    }
+}

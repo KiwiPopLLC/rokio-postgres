@@ -1,6 +1,7 @@
 use rokio_postgres::{Client, Error};
 
 mod wire;
+mod pipeline;
 mod advanced;
 mod prepared;
 mod nested;
@@ -107,6 +108,8 @@ fn main() -> u8 {
         digits += 1;
     }
     if port == 0 { return 0; }
+    let code = pipeline::run(port);
+    if code != 0 { mark(b'P'); return code; }
     let code = notify::run(port);
     if code != 0 { mark(b'N'); return code; }
     let code = streaming::run(port);

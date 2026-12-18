@@ -1,4 +1,6 @@
-//! One in-flight PostgreSQL exchange per exclusively borrowed stream.
+//! Single exchanges and ordered pipelines on exclusively borrowed streams.
+pub mod pipeline;
+pub use pipeline::{Pipeline, PipelineResponses};
 pub mod config;
 pub mod notification;
 pub use notification::Notification;
@@ -109,6 +111,8 @@ impl Client {
         if let Err(e) = self.begin_copy(false, 0).await { return Err(e); }
         Ok(crate::CopyOutStream::new(self))
     }
+
+    pub fn pipeline(&mut self) -> Pipeline<'_> { Pipeline::new(self, 0) }
 
     pub fn cancel_token(&self) -> CancelToken {
         CancelToken { port: self.port, backend: self.backend, key: self.key }
@@ -334,6 +338,10 @@ impl Client {
 
     // Stop at a complete streamed message. The unread tail stays with the client.
     pub(crate) async fn read_event(&mut self) -> Result<bool, Error> {
+        self.read_response(false).await
+    }
+
+    async fn read_response(&mut self, more: bool) -> Result<bool, Error> {
         loop {
             if self.read_pos == self.read_len {
                 let n = match self.stream.read(&mut self.read_buf).await {
@@ -349,8 +357,9 @@ impl Client {
                 self.read_pos += 1;
                 match self.decoder.push(byte) {
                     Ok(true) => {
-                        // Retain an asynchronous frame that shares a read with ReadyForQuery.
-                        if self.read_pos != self.read_len {
+                        // A later pipelined response may already be in read_buf.
+                        // After the final Sync, only asynchronous tags are valid.
+                        if !more && self.read_pos != self.read_len {
                             let tag = self.read_buf[self.read_pos];
                             if tag != b'A' && tag != b'N' && tag != b'S' { return Err(Error::Protocol(0)); }
                         }
