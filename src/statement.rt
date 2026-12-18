@@ -3,11 +3,11 @@ use crate::{Error, Params, Rows};
 use crate::wire::Packet;
 
 pub trait ToStatement {
-    fn bind(&self, params: &Params, backend: u32) -> Result<Packet, Error>;
+    fn bind(&self, params: &Params, client: &crate::Client) -> Result<Packet, Error>;
 }
 
 impl<const N: usize> ToStatement for [u8; N] {
-    fn bind(&self, params: &Params, backend: u32) -> Result<Packet, Error> {
+    fn bind(&self, params: &Params, client: &crate::Client) -> Result<Packet, Error> {
         Packet::query(self, params)
     }
 }
@@ -16,6 +16,8 @@ impl<const N: usize> ToStatement for [u8; N] {
 pub struct Statement {
     pub(crate) id: u32,
     pub(crate) backend: u32,
+    pub(crate) key: u32,
+    pub(crate) port: u16,
     pub(crate) params: [u32; 16],
     pub(crate) count: usize,
     pub(crate) columns: Rows,
@@ -35,15 +37,22 @@ impl Statement {
     }
 }
 
-impl ToStatement for Statement {
-    fn bind(&self, params: &Params, backend: u32) -> Result<Packet, Error> {
-        if backend == 0 || self.backend != backend { return Err(Error::WrongConnection); }
+impl Statement {
+    pub(crate) fn validate(&self, params: &Params, client: &crate::Client) -> Result<(), Error> {
+        if !client.owns(self.backend, self.key, self.port) { return Err(Error::WrongConnection); }
         if self.count != params.len() { return Err(Error::ParameterCount(self.count)); }
         let mut i = 0usize;
         while i < self.count {
             if params.types[i] != self.params[i] { return Err(Error::WrongType(self.params[i])); }
             i += 1;
         }
+        Ok(())
+    }
+}
+
+impl ToStatement for Statement {
+    fn bind(&self, params: &Params, client: &crate::Client) -> Result<Packet, Error> {
+        if let Err(e) = self.validate(params, client) { return Err(e); }
         Ok(Packet::prepared(self.id, params))
     }
 }

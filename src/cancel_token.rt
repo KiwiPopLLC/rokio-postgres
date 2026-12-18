@@ -1,0 +1,32 @@
+//! PostgreSQL protocol 3.0 out-of-band query cancellation.
+use crate::{Error, packet::Packet};
+use rokio::net::TcpStream;
+
+#[derive(Drop)]
+pub struct CancelToken {
+    pub(crate) port: u16,
+    pub(crate) backend: u32,
+    pub(crate) key: u32,
+}
+
+impl CancelToken {
+    /// Wait for the cancellation socket to close. The query's SQLSTATE is
+    /// the only indication of whether cancellation won the race.
+    pub async fn cancel_query(&self) -> Result<(), Error> {
+        if self.backend == 0 { return Err(Error::WrongConnection); }
+        let mut stream = match TcpStream::connect(self.port).await {
+            Ok(s) => s,
+            Err(code) => return Err(Error::Io(code)),
+        };
+        let packet = Packet::cancel(self.backend, self.key);
+        if let Err(code) = stream.write_all(&packet.bytes, packet.used).await {
+            return Err(Error::Io(code));
+        }
+        let mut byte = [0u8; 1];
+        match stream.read(&mut byte).await {
+            Ok(0) => Ok(()),
+            Ok(_) => Err(Error::Protocol(0)),
+            Err(code) => Err(Error::Io(code)),
+        }
+    }
+}

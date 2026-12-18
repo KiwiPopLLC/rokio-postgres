@@ -1,0 +1,8 @@
+//! Server-side cursors live until closed or until the transaction ends.
+#[derive(Drop)]
+pub struct Portal {
+    pub(crate) id: u32,
+    pub(crate) backend: u32,
+    pub(crate) key: u32,
+    pub(crate) port: u16,
+}

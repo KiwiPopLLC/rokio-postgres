@@ -1,0 +1,68 @@
+use rokio_postgres::{Client, CancelToken, Error, Params, Rows};
+
+fn check_page(rows: &Rows, expected: usize, start: i32) -> bool {
+    if rows.len() != expected { return false; }
+    let mut i = 0usize;
+    while i < rows.len() {
+        let row = match rows.get(i) { Ok(r) => r, Err(_) => return false };
+        match row.int4(0) {
+            Ok(n) => if n != start + i as i32 { return false; },
+            Err(_) => return false,
+        }
+        i += 1;
+    }
+    true
+}
+
+async fn pages(client: &mut Client) -> u8 {
+    let stmt = match client.prepare(b"SELECT generate_series(1, $1::int4)").await {
+        Ok(s) => s, _ => return 202,
+    };
+    let mut tx = match client.transaction().await { Ok(t) => t, _ => return 203 };
+    let mut p = Params::new();
+    if let Err(_) = p.int4(135) { return 204; }
+    let cursor = match tx.bind(&stmt, &p).await { Ok(c) => c, _ => return 205 };
+    match tx.query_portal(&cursor, 65).await { Err(Error::Capacity(64)) => {} _ => return 206, }
+    let mut i = 0usize;
+    while i < 3 {
+        let rows = match tx.query_portal(&cursor, 64).await { Ok(r) => r, _ => return 207 };
+        let expected = if i == 2 { 7usize } else { 64usize };
+        if !check_page(&rows, expected, (i * 64 + 1) as i32) { return 208; }
+        i += 1;
+    }
+    if let Err(_) = tx.close_portal(cursor).await { return 209; }
+    if let Err(_) = tx.close_statement(stmt).await { return 210; }
+    if let Err(_) = tx.commit().await { return 211; }
+    0
+}
+
+async fn after_delay(token: CancelToken) {
+    rokio::time::sleep(40).await;
+    token.cancel_query().await;
+}
+
+async fn slow(client: &mut Client) -> u8 {
+    let p = Params::new();
+    match client.query(b"SELECT 1 FROM pg_sleep(0.5)", &p).await {
+        Err(Error::Database(code)) => {
+            if code[0] != b'5' || code[1] != b'7' || code[2] != b'0' || code[3] != b'1' || code[4] != b'4' {
+                return 212;
+            }
+        }
+        _ => return 213,
+    }
+    match client.check_connection().await { Ok(()) => 0, Err(_) => 214 }
+}
+
+pub fn run(port: u16) -> u8 {
+    let mut client = match rokio::block_on(Client::connect_loopback(port)) {
+        Ok(Ok(c)) => c, _ => return 215,
+    };
+    match rokio::block_on(pages(&mut client)) {
+        Ok(0) => {} Ok(n) => return n, _ => return 216,
+    }
+    let token = client.cancel_token();
+    match rokio::Runtime::new().spawn(after_delay(token)).block_on(slow(&mut client)) {
+        Ok(n) => n, _ => 217,
+    }
+}

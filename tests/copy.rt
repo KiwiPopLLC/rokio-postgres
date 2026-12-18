@@ -1,0 +1,97 @@
+use rokio_postgres::{Client, CopyChunk, Error};
+
+async fn send(client: &mut Client) -> u8 {
+    if let Err(_) = client.batch_execute(b"CREATE TEMP TABLE readings (n int)").await { return 218; }
+    let mut sink = match client.copy_in(b"COPY readings FROM STDIN").await {
+        Ok(s) => s, _ => return 219,
+    };
+    match sink.send(b"1", 2).await { Err(Error::Capacity(1)) => {} _ => return 220, }
+    if let Err(_) = sink.send(b"1", 1).await { return 221; }
+    if let Err(_) = sink.send(b"2\n3\n", 4).await { return 222; }
+    let mut i = 0usize;
+    while i < 130 {
+        if let Err(_) = sink.send(b"4\n", 2).await { return 223; }
+        i += 1;
+    }
+    match sink.finish().await { Ok(132) => 0, _ => 224 }
+}
+
+async fn receive(client: &mut Client) -> u8 {
+    let mut output = match client.copy_out(b"COPY (SELECT n FROM readings ORDER BY n DESC) TO STDOUT").await {
+        Ok(s) => s, _ => return 225,
+    };
+    let mut small = [0u8; 1];
+    match output.next(&mut small).await { Err(Error::Capacity(1)) => {} _ => return 226, }
+    let mut buf = [0u8; 3];
+    let mut i = 0usize;
+    loop {
+        match output.next(&mut buf).await {
+            Ok(CopyChunk::Data(n)) => {
+                if i == 0 {
+                    if n != 3 || buf[0] != b'1' || buf[1] != b'2' || buf[2] != 10 { return 227; }
+                } else {
+                    let expect = if i == 131 { b'3' } else { b'4' };
+                    if n != 2 || buf[0] != expect || buf[1] != 10 { return 228; }
+                }
+                i += 1;
+            }
+            Ok(CopyChunk::Done(132)) => if i == 132 { return 0; } else { return 229; },
+            _ => return 230,
+        }
+    }
+}
+
+async fn recovery(client: &mut Client) -> u8 {
+    let sink = match client.copy_in(b"COPY readings FROM STDIN").await {
+        Ok(s) => s, _ => return 231,
+    };
+    match sink.abort().await { Err(Error::Database(_)) => {} _ => return 232, }
+    let mut sink = match client.copy_in(b"COPY readings FROM STDIN").await {
+        Ok(s) => s, _ => return 233,
+    };
+    if let Err(_) = sink.send(b"bad\n", 4).await { return 234; }
+    match sink.finish().await { Err(Error::Database(_)) => {} _ => return 235, }
+    match client.copy_out(b"COPY missing_table TO STDOUT").await {
+        Err(Error::Database(_)) => {} _ => return 236,
+    }
+    if let Err(_) = client.check_connection().await { return 237; }
+    0
+}
+
+async fn transactional(client: &mut Client) -> u8 {
+    let mut tx = match client.transaction().await { Ok(t) => t, _ => return 238 };
+    let mut sink = match tx.copy_in(b"COPY readings FROM STDIN").await { Ok(s) => s, _ => return 239 };
+    if let Err(_) = sink.send(b"7\n", 2).await { return 240; }
+    match sink.finish().await { Ok(1) => {} _ => return 241, }
+    if let Err(_) = tx.rollback().await { return 242; }
+    let mut tx = match client.transaction().await { Ok(t) => t, _ => return 243 };
+    {
+        let mut stream = match tx.copy_out(b"COPY (SELECT n FROM readings WHERE n = 7) TO STDOUT").await {
+            Ok(s) => s, _ => return 244,
+        };
+        let mut buf = [0u8; 4];
+        match stream.next(&mut buf).await { Ok(CopyChunk::Done(0)) => {} _ => return 245, }
+    }
+    if let Err(_) = tx.commit().await { return 246; }
+    0
+}
+
+async fn abandon(client: &mut Client) -> u8 {
+    {
+        let stream = match client.copy_out(b"COPY readings TO STDOUT").await {
+            Ok(s) => s, _ => return 247,
+        };
+    }
+    match client.check_connection().await { Err(Error::NotReady) => 0, _ => 248 }
+}
+
+pub fn run(port: u16) -> u8 {
+    let mut client = match rokio::block_on(Client::connect_loopback(port)) {
+        Ok(Ok(c)) => c, _ => return 249,
+    };
+    match rokio::block_on(send(&mut client)) { Ok(0) => {} Ok(n) => return n, _ => return 250, }
+    match rokio::block_on(receive(&mut client)) { Ok(0) => {} Ok(n) => return n, _ => return 251, }
+    match rokio::block_on(recovery(&mut client)) { Ok(0) => {} Ok(n) => return n, _ => return 252, }
+    match rokio::block_on(transactional(&mut client)) { Ok(0) => {} Ok(n) => return n, _ => return 253, }
+    match rokio::block_on(abandon(&mut client)) { Ok(n) => n, _ => 254 }
+}
