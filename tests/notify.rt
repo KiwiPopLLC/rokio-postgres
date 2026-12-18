@@ -1,0 +1,37 @@
+use rokio_postgres::{Client, Error, Notification};
+
+fn check(message: &Notification, byte: u8) -> bool {
+    if message.process_id() == 0 { return false; }
+    let mut channel = [0u8; 5];
+    match message.channel(&mut channel) { Ok(5) => {} _ => return false, }
+    if channel[0] != b'r' || channel[4] != b'o' { return false; }
+    let mut payload = [0u8; 1];
+    match message.payload(&mut payload) { Ok(1) => payload[0] == byte, _ => false }
+}
+
+async fn messages(listener: &mut Client, sender: &mut Client) -> u8 {
+    if let Err(_) = listener.batch_execute(b"LISTEN rokio").await { return 1; }
+    match listener.try_notification() { Err(Error::NoNotification) => {} _ => return 2, }
+    if let Err(_) = sender.batch_execute(b"NOTIFY rokio, 'a'").await { return 3; }
+    let first = match listener.next_notification().await { Ok(m) => m, _ => return 4 };
+    if !check(&first, b'a') { return 5; }
+    if let Err(_) = sender.batch_execute(b"NOTIFY rokio, 'b'; NOTIFY rokio, 'c'").await { return 6; }
+    // A request on the listener queues intervening asynchronous messages.
+    if let Err(_) = listener.check_connection().await { return 7; }
+    let second = match listener.try_notification() { Ok(m) => m, _ => return 8 };
+    if !check(&second, b'b') { return 9; }
+    let third = match listener.next_notification().await { Ok(m) => m, _ => return 10 };
+    if !check(&third, b'c') || second.process_id() != first.process_id() { return 11; }
+    if let Err(_) = listener.batch_execute(b"UNLISTEN rokio").await { return 12; }
+    match listener.try_notification() { Err(Error::NoNotification) => 0, _ => 13 }
+}
+
+pub fn run(port: u16) -> u8 {
+    let mut listener = match rokio::block_on(Client::connect_loopback(port)) {
+        Ok(Ok(c)) => c, _ => return 14,
+    };
+    let mut sender = match rokio::block_on(Client::connect_loopback(port)) {
+        Ok(Ok(c)) => c, _ => return 15,
+    };
+    match rokio::block_on(messages(&mut listener, &mut sender)) { Ok(n) => n, _ => 16 }
+}

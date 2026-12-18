@@ -1,5 +1,8 @@
 //! One in-flight PostgreSQL exchange per exclusively borrowed stream.
 pub mod config;
+pub mod notification;
+pub use notification::Notification;
+use notification::Inbox;
 pub mod copy;
 pub use copy::{CopyInSink, CopyOutStream, CopyChunk};
 pub mod cancel_token;
@@ -11,6 +14,10 @@ pub use simple_query::{SimpleQueryMessage, SimpleQueryMessages, SimpleQueryRow};
 pub mod statement;
 pub use statement::{Statement, ToStatement};
 pub mod row;
+pub mod row_stream;
+pub use row_stream::RowStream;
+pub mod scalar;
+pub use scalar::{ScalarRows, MaybeScalar};
 pub mod types;
 pub mod wire;
 pub mod transaction;
@@ -48,9 +55,10 @@ pub struct Client {
     savepoints: [[u8; 64]; 16],
     lengths: [usize; 16],
     cleanup: Packet,
-    copy_buf: [u8; 128],
-    copy_pos: usize,
-    copy_len: usize,
+    inbox: Inbox,
+    read_buf: [u8; 128],
+    read_pos: usize,
+    read_len: usize,
 }
 
 /// Open a loopback connection. The client owns and polls the socket directly.
@@ -60,7 +68,7 @@ pub async fn connect(config: &Config) -> Result<Client, Error> {
         Err(code) => return Err(Error::Io(code)),
     };
     let mut client = Client {
-        copy_buf: [0u8; 128], copy_pos: 0, copy_len: 0,
+        inbox: Inbox::new(), read_buf: [0u8; 128], read_pos: 0, read_len: 0,
         stream, outbox: Packet::startup(config), decoder: Decoder::startup(),
         ready: true, status: 0, depth: 0, savepoints: [[0u8; 64]; 16],
         lengths: [0usize; 16], cleanup: Packet::new(), port: config.get_port(), backend: 0, key: 0, last_id: 0,
@@ -146,6 +154,50 @@ impl Client {
         if let Err(e) = self.queue(Packet::simple(sql)) { return Err(e); }
         if let Err(e) = self.exchange(Exchange::Text, 0).await { return Err(e); }
         Ok(self.decoder.messages.snapshot())
+    }
+
+    /// Retain one row at a time until the stream is exhausted or finished.
+    pub async fn query_raw<S: ToStatement>(&mut self, sql: &S, params: &Params)
+        -> Result<crate::RowStream<'_>, Error> {
+        let encoded = sql.bind(params, self);
+        if let Err(e) = self.queue(encoded) { return Err(e); }
+        if let Err(e) = self.begin_rows(0, false).await { return Err(e); }
+        Ok(crate::RowStream::new(self))
+    }
+
+    pub async fn query_typed_raw<const N: usize>(&mut self, sql: &[u8; N], params: &Params)
+        -> Result<crate::RowStream<'_>, Error> {
+        self.query_raw(sql, params).await
+    }
+
+    pub async fn execute_raw<S: ToStatement>(&mut self, sql: &S, params: &Params) -> Result<u64, Error> {
+        match self.query_raw(sql, params).await {
+            Ok(stream) => stream.finish().await,
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn query_scalar<S: ToStatement>(&mut self, sql: &S, params: &Params)
+        -> Result<crate::ScalarRows, Error> {
+        match self.query(sql, params).await {
+            Ok(rows) => crate::ScalarRows::new(rows),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn query_one_scalar<T: crate::types::FromSql, S: ToStatement>(&mut self, sql: &S, params: &Params)
+        -> Result<T, Error> {
+        let rows = match self.query_scalar(sql, params).await { Ok(r) => r, Err(e) => return Err(e) };
+        if rows.len() != 1 { return Err(Error::RowCount(rows.len())); }
+        rows.get(0)
+    }
+
+    pub async fn query_opt_scalar<T: crate::types::FromSql, S: ToStatement>(&mut self, sql: &S, params: &Params)
+        -> Result<crate::MaybeScalar<T>, Error> {
+        let rows = match self.query_scalar(sql, params).await { Ok(r) => r, Err(e) => return Err(e) };
+        if rows.is_empty() { return Ok(crate::MaybeScalar::None); }
+        if rows.len() != 1 { return Err(Error::RowCount(rows.len())); }
+        match rows.get(0) { Ok(value) => Ok(crate::MaybeScalar::Some(value)), Err(e) => Err(e) }
     }
 
     pub async fn query<S: ToStatement>(&mut self, sql: &S, params: &Params) -> Result<Rows, Error> {
@@ -258,19 +310,64 @@ impl Client {
             self.stream.write_all(&self.outbox.bytes, self.outbox.used).await
         };
         if let Err(code) = written { return Err(Error::Io(code)); }
-        let mut buf = [0u8; 128];
+        match self.read_event().await {
+            Ok(false) => self.decoder.finish_rows(),
+            Ok(true) => Err(Error::Protocol(0)),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn begin_rows(&mut self, depth: usize, portal: bool) -> Result<(), Error> {
+        if let Err(e) = self.restore(depth).await { return Err(e); }
+        self.ready = false;
+        self.decoder = Decoder::stream(self.outbox.bytes[0] == b'B', portal);
+        self.write_queued().await
+    }
+
+    pub(crate) async fn write_queued(&mut self) -> Result<(), Error> {
+        match self.stream.write_all(&self.outbox.bytes, self.outbox.used).await {
+            Ok(()) => Ok(()),
+            Err(code) => Err(Error::Io(code)),
+        }
+    }
+
+    // Stop at a complete streamed message. The unread tail stays with the client.
+    pub(crate) async fn read_event(&mut self) -> Result<bool, Error> {
         loop {
-            let n = match self.stream.read(&mut buf).await {
-                Ok(n) => n,
-                Err(code) => return Err(Error::Io(code)),
-            };
-            if n == 0 { return self.decoder.finish_rows(); }
-            match self.decoder.feed(&buf, n) {
-                Ok(ready) => if ready {
-                    self.synchronized();
-                    return self.decoder.finish_rows();
-                },
-                Err(e) => return Err(e),
+            if self.read_pos == self.read_len {
+                let n = match self.stream.read(&mut self.read_buf).await {
+                    Ok(n) => n,
+                    Err(code) => return Err(Error::Io(code)),
+                };
+                if n == 0 { return Err(Error::Eof(self.decoder.partial_len())); }
+                self.read_pos = 0;
+                self.read_len = n;
+            }
+            while self.read_pos < self.read_len {
+                let byte = self.read_buf[self.read_pos];
+                self.read_pos += 1;
+                match self.decoder.push(byte) {
+                    Ok(true) => {
+                        // Retain an asynchronous frame that shares a read with ReadyForQuery.
+                        if self.read_pos != self.read_len {
+                            let tag = self.read_buf[self.read_pos];
+                            if tag != b'A' && tag != b'N' && tag != b'S' { return Err(Error::Protocol(0)); }
+                        }
+                        self.synchronized();
+                        return match self.decoder.check() {
+                            Ok(_) => Ok(false),
+                            Err(e) => Err(e),
+                        };
+                    }
+                    Ok(false) => {
+                        if self.decoder.has_notification() {
+                            if let Err(e) = self.decoder.enqueue(&mut self.inbox) { return Err(e); }
+                            if self.decoder.is_waiting() { return Ok(true); }
+                        }
+                        if self.decoder.event_pending() { return Ok(true); }
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             rokio::task::yield_now().await;
         }

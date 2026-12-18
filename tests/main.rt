@@ -7,6 +7,8 @@ mod nested;
 mod text;
 mod portal;
 mod copy;
+mod streaming;
+mod notify;
 
 fn mark(b: u8) {
     // One live local byte for the duration of the syscall.
@@ -85,11 +87,27 @@ async fn reuse(port: u16) -> u8 {
 fn main() -> u8 {
     let code = wire::check();
     if code != 0 { return code; }
-    // Two bytes of network-order port number into the two-byte local.
-    let mut bytes = [0u8; 2];
-    if unsafe { os::read(0, &raw mut bytes as *mut u8, 2) } != 2 { return 8; }
-    let port = (bytes[0] as u16) * 256 + bytes[1] as u16;
+    // Empty input runs just the wire tests. A decimal port opts into the
+    // integration suite against a disposable server on IPv4 loopback.
+    let mut port = 0u16;
+    let mut digits = 0usize;
+    loop {
+        let mut byte = 0u8;
+        // Read at most one byte into the live local.
+        let n = unsafe { os::read(0, &raw mut byte, 1) };
+        if n == -4 { continue; }
+        if n < 0 { return 8; }
+        if n == 0 || byte == 10 { break; }
+        if digits >= 5 || byte < 48 || byte > 57 { return 8; }
+        if port > 6553 || (port == 6553 && byte > 53) { return 8; }
+        port = port * 10 + (byte - 48) as u16;
+        digits += 1;
+    }
     if port == 0 { return 0; }
+    let code = notify::run(port);
+    if code != 0 { mark(b'N'); return code; }
+    let code = streaming::run(port);
+    if code != 0 { mark(b'S'); return code; }
     let code = copy::run(port);
     if code != 0 { return code; }
     let code = portal::run(port);

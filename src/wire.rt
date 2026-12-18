@@ -13,6 +13,7 @@ pub enum Error {
     Database([u8; 5]),
     UnsupportedAuth(u32),
     NotReady,
+    NoNotification,
     Capacity(usize),
     Column(usize),
     UnknownColumn,
@@ -86,7 +87,7 @@ fn sqlstate(bytes: &[u8; 4096], end: usize) -> Result<[u8; 5], Error>
 }
 
 #[derive(Drop)]
-enum Phase { Auth, Startup, Parse, Prepare, Params, Columns, Close, CopyIn, CopyOut, CopyData, Bind, BindPortal, Describe, Row, Command, Simple, Sync, Failed, Done }
+enum Phase { Waiting, Auth, Startup, Parse, Prepare, Params, Columns, Close, CopyIn, CopyOut, CopyData, Bind, BindPortal, Describe, Row, Command, Simple, Sync, Failed, Done }
 
 /// Incremental decoder for one startup or one extended-query exchange.
 /// Consume the exchange only after feed reports ReadyForQuery.
@@ -103,6 +104,9 @@ pub struct Decoder {
     pub(crate) backend: u32,
     pub(crate) key: u32,
     portal: bool,
+    streaming: bool,
+    row_pending: bool,
+    notification_size: usize,
     copy_pending: bool,
     copy_size: usize,
     pub(crate) params: [u32; 16],
@@ -118,7 +122,7 @@ impl Decoder {
         Decoder {
             frame: [0u8; 4096], used: 0, target: 5, phase,
             copy_pending: false, copy_size: 0,
-            backend: 0, key: 0, portal: false, count: 0, params: [0u32; 16],
+            backend: 0, key: 0, portal: false, streaming: false, row_pending: false, notification_size: 0, count: 0, params: [0u32; 16],
             messages: crate::SimpleQueryMessages::new(), capture: false,
             rows: Rows::new(), status: 0, startup: false, overflow: 0, failed: false, code: [0u8; 5],
         }
@@ -188,6 +192,11 @@ impl Decoder {
     fn frame_complete(&mut self) -> Result<bool, Error> {
         let tag = self.frame[0];
         let size = self.used;
+        if tag == b'A' {
+            if self.startup { return Err(Error::Protocol(0)); }
+            self.notification_size = size;
+            return Ok(false);
+        }
         // NoticeResponse and ParameterStatus may arrive between query messages.
         if tag == b'N' || tag == b'S' { return Ok(false); }
         if tag == b'E' {
@@ -308,8 +317,9 @@ impl Decoder {
             }
             Phase::Row => {
                 if tag == b'D' {
+                    if self.streaming { self.rows.reset_data(); }
                     match self.rows.append(&self.frame, size) {
-                        Ok(()) => {}
+                        Ok(()) => if self.streaming && self.overflow == 0 { self.row_pending = true; },
                         Err(Error::Capacity(n)) => self.overflow = n,
                         Err(e) => return Err(e),
                     }
@@ -349,10 +359,14 @@ impl Decoder {
     }
 
     pub fn finish_rows(&self) -> Result<Rows, Error> {
+        match self.check() { Ok(()) => Ok(self.rows.snapshot()), Err(e) => Err(e) }
+    }
+
+    pub(crate) fn check(&self) -> Result<(), Error> {
         if let Phase::Done = self.phase {
             if self.failed { return Err(Error::Database(self.code)); }
             if self.overflow != 0 { return Err(Error::Capacity(self.overflow)); }
-            return Ok(self.rows.snapshot());
+            return Ok(());
         }
         Err(Error::Eof(self.used))
     }
@@ -401,5 +415,40 @@ impl Decoder {
             i += 2;
         }
         Ok(())
+    }
+}
+
+
+impl Decoder {
+    pub(crate) fn stream(prepared: bool, portal: bool) -> Decoder {
+        let mut decoder = if portal { Decoder::query_portal() }
+            else if prepared { Decoder::prepared() }
+            else { Decoder::query() };
+        decoder.streaming = true;
+        decoder
+    }
+
+    pub(crate) fn event_pending(&self) -> bool { self.row_pending || self.copy_pending }
+
+    pub(crate) fn take_row(&mut self) -> Result<crate::Row, Error> {
+        if !self.row_pending { return Err(Error::NotReady); }
+        self.row_pending = false;
+        self.rows.get(0)
+    }
+}
+
+impl Decoder {
+    pub(crate) fn waiting() -> Decoder { Decoder::begin(Phase::Waiting) }
+
+    pub(crate) fn is_waiting(&self) -> bool {
+        match &self.phase { Phase::Waiting => true, _ => false }
+    }
+
+    pub(crate) fn has_notification(&self) -> bool { self.notification_size != 0 }
+
+    pub(crate) fn enqueue(&mut self, inbox: &mut crate::notification::Inbox) -> Result<(), Error> {
+        let size = self.notification_size;
+        self.notification_size = 0;
+        inbox.push(&self.frame, size)
     }
 }
