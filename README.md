@@ -35,6 +35,56 @@ Use a disposable local cluster with trusted local users. The client speaks proto
 - `execute` returns the affected row count from CommandComplete. `batch_execute` runs trusted SQL through the simple-query protocol, discarding results. Never interpolate untrusted values into a batch.
 - `simple_query` retains ordered `RowDescription`, `Row` and `CommandComplete` messages across multiple trusted statements. Use `messages.get(index)`, then `SimpleQueryRow::try_get(column, &mut buffer)` for the exact text bytes.
 
+### Pipelining
+
+Use `client.pipeline()` or `tx.pipeline()` to queue independent extended
+queries. The builder accepts SQL bytes or a named statement and its
+parameters. A failed addition leaves the earlier entries intact.
+`send().await` writes the queued bytes before it reads any response.
+The API is explicit because each client still has a single mutable borrower.
+
+```rattle
+use core::Option::Some;
+use rokio_postgres::{Client, Error, Params};
+
+async fn pair(client: &mut Client) -> Result<(), Error> {
+    let p = Params::new();
+    let mut batch = client.pipeline();
+    if let Err(e) = batch.query(b"SELECT 1", &p) { return Err(e); }
+    if let Err(e) = batch.query(b"SELECT 2", &p) { return Err(e); }
+    let mut results = match batch.send().await {
+        Ok(r) => r,
+        Err(e) => return Err(e),
+    };
+    while let Some(reply) = results.next().await {
+        match reply {
+            Ok(rows) => { let count = rows.rows_affected(); }
+            Err(e) => {
+                if let Err(later) = results.finish().await { return Err(later); }
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+```
+
+Each query includes its own Sync. The client counts one ReadyForQuery per
+entry, including failures. See [PostgreSQL message flow](https://www.postgresql.org/docs/current/protocol-flow.html#PROTOCOL-FLOW-PIPELINING).
+Outside a transaction, later queries can succeed after a SQL error. Inside
+a transaction, the server's failed transaction rules still apply.
+A pipeline does not make a group of statements atomic.
+
+- `next().await` returns the next ordered `Option<Result<Rows, Error>>`.
+  Inspect `rows_affected()` for write statements. A pending read can be
+  canceled and retried on the same response object.
+- `remaining()` counts undelivered responses. `finish().await` discards
+  the remaining rows and reports the first error in the unread suffix.
+  A terminal I/O or framing error takes precedence.
+- Dropping an unsent builder sends nothing. Dropping responses before
+  the last synchronization leaves the connection unavailable. An empty
+  pipeline performs no I/O.
+
 ### Transactions
 
 - `transaction` returns a guard that exclusively borrows the client and offers the same query and execution methods. Await `commit` or `rollback` to release locks promptly. If a guard is dropped, the next request on the client rolls back first. An attempted commit after a server error rolls back and returns `TransactionAborted`. Avoid manual transaction control inside a guard.
@@ -101,6 +151,7 @@ The [encoder](src/packet.rt) sends Parse, Bind, Describe, Execute and Sync for a
 
 | Resource | Limit |
 | --- | --- |
+| Pipeline | 16 extended queries sharing 4,096 encoded request bytes |
 | SQL | 1,536 bytes without embedded NULs |
 | Parameters | 16 values sharing 2,048 bytes including four length bytes per value |
 | Savepoints | 15 nested levels. Active names must be distinct and use 1 to 63 ASCII letters, digits or underscores |
@@ -113,9 +164,13 @@ The [encoder](src/packet.rt) sends Parse, Bind, Describe, Execute and Sync for a
 
 These buffers also apply to `execute` when a statement returns rows. A row-count or result-byte overflow drains to ReadyForQuery and returns `Error::Capacity`. A frame or column overflow, cancellation during I/O, EOF, malformed reply or transport failure makes the client unavailable. Drop it and reconnect. Large chains of awaits can exhaust the Stage 0 stack. The tests drive separate operation groups on the same client with `block_on`.
 
-Missing features include passwords and TLS, remote hosts, pipelining, text-protocol streaming and a separate connection driver. No tracing or error-reporting library is required.
+Missing features include passwords and TLS, remote hosts, automatic pipelining of independent futures, text-protocol streaming and a separate connection driver. No tracing or error-reporting library is required.
 
 ## Tests
+
+The [pipeline tests](tests/pipeline.rt) exercise ordered results, prepared
+parameters, error recovery, transaction rollback, capacity, cancellation
+and connection reuse.
 
 The [test entry point](tests/main.rt) checks the wire codec first. Press Enter
 or supply an empty input stream for wire tests alone. For the full suite,

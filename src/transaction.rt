@@ -28,6 +28,10 @@ impl<'a> Transaction<'a> {
         Ok(crate::CopyOutStream::new(self.client))
     }
 
+    pub fn pipeline(&mut self) -> crate::Pipeline<'_> {
+        crate::Pipeline::new(self.client, self.depth)
+    }
+
     pub fn cancel_token(&self) -> CancelToken { self.client.cancel_token() }
 
     /// Bind a named statement once and fetch bounded pages within this transaction.
