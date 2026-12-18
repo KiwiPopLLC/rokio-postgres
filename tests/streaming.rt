@@ -1,0 +1,79 @@
+use rokio_postgres::{Client, Error, MaybeRow, MaybeScalar, Params};
+
+async fn read(client: &mut Client) -> u8 {
+    let mut p = Params::new();
+    if let Err(_) = p.int4(250) { return 1; }
+    let mut rows = match client.query_typed_raw(b"SELECT generate_series(1, $1) AS count", &p).await {
+        Ok(r) => r, _ => return 2,
+    };
+    match rows.rows_affected() { Err(Error::NotReady) => {} _ => return 3, }
+    let mut expected = 1i32;
+    loop {
+        match rows.next().await {
+            Ok(MaybeRow::Some(row)) => {
+                match row.column_index(b"count") { Ok(0) => {} _ => return 4, }
+                match row.int4(0) { Ok(n) => if n != expected { return 5; }, _ => return 6, }
+                expected += 1;
+            }
+            Ok(MaybeRow::None) => break,
+            Err(_) => return 7,
+        }
+    }
+    if expected != 251 { return 8; }
+    match rows.rows_affected() { Ok(250) => 0, _ => 9 }
+}
+
+async fn reuse(client: &mut Client) -> u8 {
+    let p = Params::new();
+    match client.execute_raw(b"SELECT generate_series(1, 120)", &p).await { Ok(120) => {} _ => return 10, }
+    let stmt = match client.prepare(b"SELECT generate_series(1, 200)").await { Ok(s) => s, _ => return 11 };
+    let mut rows = match client.query_raw(&stmt, &p).await { Ok(r) => r, _ => return 12 };
+    match rows.next().await { Ok(MaybeRow::Some(_)) => {} _ => return 13, }
+    match rows.finish().await { Ok(200) => {} _ => return 14, }
+    let mut tx = match client.transaction().await { Ok(t) => t, _ => return 15 };
+    let portal = match tx.bind(&stmt, &p).await { Ok(c) => c, _ => return 16 };
+    let stream = match tx.query_portal_raw(&portal, 0).await { Ok(s) => s, _ => return 17 };
+    match stream.finish().await { Ok(200) => {} _ => return 18, }
+    if let Err(_) = tx.commit().await { return 19; }
+    if let Err(_) = client.close_statement(stmt).await { return 20; }
+    0
+}
+
+async fn scalar(client: &mut Client) -> u8 {
+    let p = Params::new();
+    let one: Result<i32, Error> = client.query_one_scalar(b"SELECT 17", &p).await;
+    match one { Ok(17) => {} _ => return 21, }
+    let value: Result<MaybeScalar<bool>, Error> = client.query_opt_scalar(b"SELECT true", &p).await;
+    match value { Ok(MaybeScalar::Some(true)) => {} _ => return 22, }
+    let absent: Result<MaybeScalar<bool>, Error> = client.query_opt_scalar(b"SELECT true WHERE false", &p).await;
+    match absent { Ok(MaybeScalar::None) => {} _ => return 23, }
+    match client.query_scalar(b"SELECT 1, 2", &p).await { Err(Error::Column(1)) => {} _ => return 24, }
+    let nums = match client.query_scalar(b"SELECT generate_series(2, 4)", &p).await {
+        Ok(r) => r, _ => return 25,
+    };
+    match nums.get::<i32>(2) { Ok(4) => 0, _ => 26 }
+}
+
+async fn terminal(client: &mut Client) -> u8 {
+    let p = Params::new();
+    let stream = match client.query_raw(b"SELECT 1 / 0", &p).await { Ok(s) => s, _ => return 27 };
+    match stream.finish().await { Err(Error::Database(_)) => {} _ => return 28, }
+    if let Err(_) = client.check_connection().await { return 29; }
+    {
+        let mut stream = match client.query_raw(b"SELECT generate_series(1, 6)", &p).await {
+            Ok(s) => s, _ => return 30,
+        };
+        match stream.next().await { Ok(MaybeRow::Some(_)) => {} _ => return 31, }
+    }
+    match client.check_connection().await { Err(Error::NotReady) => 0, _ => 32 }
+}
+
+pub fn run(port: u16) -> u8 {
+    let mut client = match rokio::block_on(Client::connect_loopback(port)) {
+        Ok(Ok(c)) => c, _ => return 33,
+    };
+    match rokio::block_on(read(&mut client)) { Ok(0) => {} Ok(n) => return n, _ => return 34, }
+    match rokio::block_on(reuse(&mut client)) { Ok(0) => {} Ok(n) => return n, _ => return 35, }
+    match rokio::block_on(scalar(&mut client)) { Ok(0) => {} Ok(n) => return n, _ => return 36, }
+    match rokio::block_on(terminal(&mut client)) { Ok(n) => n, _ => 37 }
+}

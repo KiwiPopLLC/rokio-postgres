@@ -1,0 +1,48 @@
+//! Incremental extended-query results. The borrowed client becomes reusable
+//! after the stream reaches ReadyForQuery, including a drained server error.
+use crate::{Client, Error, MaybeRow};
+
+#[derive(Drop)]
+pub struct RowStream<'a> {
+    client: &'a mut Client,
+    done: bool,
+    failed: bool,
+}
+
+impl<'a> RowStream<'a> {
+    pub(crate) fn new(client: &'a mut Client) -> RowStream<'a> {
+        RowStream { client, done: false, failed: false }
+    }
+
+    pub async fn next(&mut self) -> Result<MaybeRow, Error> {
+        if self.failed { return Err(Error::NotReady); }
+        if self.done { return Ok(MaybeRow::None); }
+        match self.client.read_event().await {
+            Ok(false) => {
+                self.done = true;
+                Ok(MaybeRow::None)
+            }
+            Ok(true) => match self.client.decoder.take_row() {
+                Ok(row) => Ok(MaybeRow::Some(row)),
+                Err(e) => { self.failed = true; Err(e) }
+            }
+            Err(e) => { self.failed = true; Err(e) }
+        }
+    }
+
+    pub fn rows_affected(&self) -> Result<u64, Error> {
+        if !self.done { return Err(Error::NotReady); }
+        Ok(self.client.decoder.affected())
+    }
+
+    /// Discard remaining rows and return the final count.
+    pub async fn finish(mut self) -> Result<u64, Error> {
+        loop {
+            match self.next().await {
+                Ok(MaybeRow::Some(_)) => {}
+                Ok(MaybeRow::None) => return self.rows_affected(),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}

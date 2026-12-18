@@ -1,0 +1,22 @@
+//! Results for SQL statements with exactly one column.
+use crate::{Rows, Error, types::FromSql};
+
+#[derive(Drop)]
+pub enum MaybeScalar<T> { Some(T), None }
+
+#[derive(Drop)]
+pub struct ScalarRows { rows: Rows }
+
+impl ScalarRows {
+    pub(crate) fn new(rows: Rows) -> Result<ScalarRows, Error> {
+        if rows.column_count() != 1 { return Err(Error::Column(1)); }
+        Ok(ScalarRows { rows })
+    }
+
+    pub fn len(&self) -> usize { self.rows.len() }
+    pub fn is_empty(&self) -> bool { self.rows.is_empty() }
+
+    pub fn get<T: FromSql>(&self, index: usize) -> Result<T, Error> {
+        match self.rows.get(index) { Ok(row) => row.try_get(0), Err(e) => Err(e) }
+    }
+}

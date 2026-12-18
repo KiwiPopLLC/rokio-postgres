@@ -48,6 +48,15 @@ impl<'a> Transaction<'a> {
         self.client.exchange(Exchange::QueryPortal, self.depth).await
     }
 
+    pub async fn query_portal_raw(&mut self, portal: &Portal, max_rows: u32)
+        -> Result<crate::RowStream<'_>, Error> {
+        if !self.client.owns(portal.backend, portal.key, portal.port) { return Err(Error::WrongConnection); }
+        if max_rows > 2147483647 { return Err(Error::Capacity(2147483647)); }
+        self.client.outbox = Packet::query_portal(portal.id, max_rows);
+        if let Err(e) = self.client.begin_rows(self.depth, true).await { return Err(e); }
+        Ok(crate::RowStream::new(self.client))
+    }
+
     pub async fn close_portal(&mut self, portal: Portal) -> Result<(), Error> {
         if !self.client.owns(portal.backend, portal.key, portal.port) { return Err(Error::WrongConnection); }
         self.client.outbox = Packet::close_portal(portal.id);
@@ -78,6 +87,50 @@ impl<'a> Transaction<'a> {
         if let Err(e) = self.client.queue(Packet::simple(sql)) { return Err(e); }
         if let Err(e) = self.client.exchange(Exchange::Text, self.depth).await { return Err(e); }
         Ok(self.client.decoder.messages.snapshot())
+    }
+
+    /// Retain one row at a time until the stream is exhausted or finished.
+    pub async fn query_raw<S: ToStatement>(&mut self, sql: &S, params: &Params)
+        -> Result<crate::RowStream<'_>, Error> {
+        let encoded = sql.bind(params, self.client);
+        if let Err(e) = self.client.queue(encoded) { return Err(e); }
+        if let Err(e) = self.client.begin_rows(self.depth, false).await { return Err(e); }
+        Ok(crate::RowStream::new(self.client))
+    }
+
+    pub async fn query_typed_raw<const N: usize>(&mut self, sql: &[u8; N], params: &Params)
+        -> Result<crate::RowStream<'_>, Error> {
+        self.query_raw(sql, params).await
+    }
+
+    pub async fn execute_raw<S: ToStatement>(&mut self, sql: &S, params: &Params) -> Result<u64, Error> {
+        match self.query_raw(sql, params).await {
+            Ok(stream) => stream.finish().await,
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn query_scalar<S: ToStatement>(&mut self, sql: &S, params: &Params)
+        -> Result<crate::ScalarRows, Error> {
+        match self.query(sql, params).await {
+            Ok(rows) => crate::ScalarRows::new(rows),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn query_one_scalar<T: crate::types::FromSql, S: ToStatement>(&mut self, sql: &S, params: &Params)
+        -> Result<T, Error> {
+        let rows = match self.query_scalar(sql, params).await { Ok(r) => r, Err(e) => return Err(e) };
+        if rows.len() != 1 { return Err(Error::RowCount(rows.len())); }
+        rows.get(0)
+    }
+
+    pub async fn query_opt_scalar<T: crate::types::FromSql, S: ToStatement>(&mut self, sql: &S, params: &Params)
+        -> Result<crate::MaybeScalar<T>, Error> {
+        let rows = match self.query_scalar(sql, params).await { Ok(r) => r, Err(e) => return Err(e) };
+        if rows.is_empty() { return Ok(crate::MaybeScalar::None); }
+        if rows.len() != 1 { return Err(Error::RowCount(rows.len())); }
+        match rows.get(0) { Ok(value) => Ok(crate::MaybeScalar::Some(value)), Err(e) => Err(e) }
     }
 
     pub async fn query<S: ToStatement>(&mut self, sql: &S, params: &Params) -> Result<Rows, Error> {

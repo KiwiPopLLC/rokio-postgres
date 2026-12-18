@@ -1,5 +1,6 @@
 # Rattle library conventions
 
+- Keep all executable code in this port, including tests, examples and tooling, in Rattle (`.rt`). Use plain Stage 0 crate manifests for build inputs. Keep host automation and generated artifacts outside the repository.
 - Use snake_case for functions, fields, modules and crate names. Use PascalCase for types and variants and SCREAMING_SNAKE_CASE for constants. Map a hyphenated repository name to an underscored crate name.
 - Keep the public entry point in `src/lib.rt`. Expose the smallest interface that serves the examples. Document ownership, cancellation, capacity and input limits. Use explicit borrowed buffers and lengths where the bootstrap core lacks slices.
 - Return `Result` for fallible operations. Preserve machine-readable causes, including byte offsets for invalid input and signed Linux error codes at the OS boundary. Never parse formatted messages to recover a cause.

@@ -254,6 +254,13 @@ impl Rows {
 }
 
 impl Rows {
+    // The column names precede all row data. Reuse the same field storage
+    // for each streamed DataRow without re-reading the RowDescription.
+    pub(crate) fn reset_data(&mut self) {
+        if self.count > 0 { self.used = self.starts[0]; }
+        self.count = 0;
+    }
+
     pub(crate) fn snapshot(&self) -> Rows {
         Rows { bytes: self.bytes, names: self.names, oids: self.oids, starts: self.starts,
             used: self.used, cols: self.cols, count: self.count, affected: self.affected }

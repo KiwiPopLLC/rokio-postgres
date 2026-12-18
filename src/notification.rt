@@ -1,0 +1,97 @@
+//! Ordered PostgreSQL LISTEN/NOTIFY events, including notifications that
+//! arrive between DataRow messages or after ReadyForQuery.
+use crate::{Client, Error, Decoder};
+use crate::wire::integer;
+
+#[derive(Drop)]
+pub struct Notification {
+    frame: [u8; 4096],
+    split: usize,
+    end: usize,
+}
+
+impl Notification {
+    pub fn process_id(&self) -> u32 { integer(&self.frame, 5) }
+
+    fn copy<const N: usize>(&self, start: usize, end: usize, out: &mut [u8; N]) -> Result<usize, Error>
+        requires { start ≤ end }
+        requires { end ≤ 4096 }
+    {
+        if end - start > N { return Err(Error::Capacity(N)); }
+        let mut i = 0usize;
+        while i < end - start { out[i] = self.frame[start + i]; i += 1; }
+        Ok(i)
+    }
+
+    pub fn channel<const N: usize>(&self, out: &mut [u8; N]) -> Result<usize, Error> {
+        self.copy(9, self.split, out)
+    }
+
+    pub fn payload<const N: usize>(&self, out: &mut [u8; N]) -> Result<usize, Error> {
+        self.copy(self.split + 1, self.end - 1, out)
+    }
+}
+
+#[derive(Drop)]
+pub(crate) struct Inbox { bytes: [u8; 4096], used: usize }
+
+impl Inbox {
+    pub(crate) fn new() -> Inbox { Inbox { bytes: [0u8; 4096], used: 0 } }
+
+    pub(crate) fn push(&mut self, frame: &[u8; 4096], end: usize) -> Result<(), Error>
+        requires { end ≤ 4096 }
+    {
+        // Tag, length, process ID, nonempty channel, NUL, payload, NUL.
+        if end < 12 || frame[9] == 0 || frame[end - 1] != 0 { return Err(Error::Protocol(9)); }
+        let mut i = 9usize;
+        while i < end - 1 && frame[i] != 0 { i += 1; }
+        if i == end - 1 { return Err(Error::Protocol(i)); }
+        i += 1;
+        while i < end - 1 {
+            if frame[i] == 0 { return Err(Error::Protocol(i)); }
+            i += 1;
+        }
+        if self.used + end > 4096 { return Err(Error::Capacity(4096)); }
+        i = 0;
+        while i < end { self.bytes[self.used + i] = frame[i]; i += 1; }
+        self.used += end;
+        Ok(())
+    }
+
+    fn pop(&mut self) -> Result<Notification, Error> {
+        if self.used == 0 { return Err(Error::NoNotification); }
+        let end = integer(&self.bytes, 1) as usize + 1;
+        let mut frame = [0u8; 4096];
+        let mut i = 0usize;
+        while i < end { frame[i] = self.bytes[i]; i += 1; }
+        let mut split = 9usize;
+        while split < end && frame[split] != 0 { split += 1; }
+        self.used -= end;
+        i = 0;
+        while i < self.used { self.bytes[i] = self.bytes[end + i]; i += 1; }
+        Ok(Notification { frame, split, end })
+    }
+}
+
+impl Client {
+    /// Only inspect the notifications already buffered during earlier I/O.
+    pub fn try_notification(&mut self) -> Result<Notification, Error> {
+        self.inbox.pop()
+    }
+
+    /// Wait on the connection when the local notification queue is empty.
+    pub async fn next_notification(&mut self) -> Result<Notification, Error> {
+        if let Err(e) = self.restore(0).await { return Err(e); }
+        if self.inbox.used != 0 { return self.inbox.pop(); }
+        self.ready = false;
+        self.decoder = Decoder::waiting();
+        match self.read_event().await {
+            Ok(true) => {
+                self.ready = true;
+                self.inbox.pop()
+            }
+            Ok(false) => Err(Error::Protocol(0)),
+            Err(e) => Err(e),
+        }
+    }
+}
