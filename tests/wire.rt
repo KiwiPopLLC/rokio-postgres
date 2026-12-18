@@ -74,5 +74,36 @@ pub fn check() -> u8 {
     if code != 0 { return code; }
     let code = fragmented();
     if code != 0 { return code; }
-    failures()
+    let code = failures();
+    if code != 0 { return code; }
+    bounds()
+}
+
+fn bounds() -> u8 {
+    let mut p = rokio_postgres::Params::new();
+    if let Err(_) = p.bytea(&[0u8; 2044]) { return 110; }
+    match p.int4(1) { Err(Error::Capacity(_)) => {} _ => return 111, }
+    if p.len() != 1 { return 112; }
+    p.clear();
+    while p.len() < 16 {
+        if let Err(_) = p.null(23) { return 113; }
+    }
+    match p.null(23) { Err(Error::Capacity(16)) => {} _ => return 114, }
+    let mut config = rokio_postgres::Config::new();
+    match config.user(b"u\0x") { Err(Error::InvalidConfig(1)) => {} _ => return 115, }
+    match config.dbname(&[b'x'; 64]) { Err(Error::InvalidConfig(63)) => {} _ => return 116, }
+    if let Err(_) = config.dbname(&[b'x'; 63]) { return 117; }
+    let mut d = Decoder::query();
+    // An unterminated name followed by a truncated metadata block.
+    let first = b"1\0\0\0\x042\0\0\0\x04T\0\0\0\x08\0\x01ab";
+    match d.feed(first, 19) { Err(Error::Protocol(_)) => {} _ => return 118, }
+    let mut d = Decoder::query();
+    // Column count must match RowDescription.
+    let second = b"1\0\0\0\x042\0\0\0\x04T\0\0\0\x06\0\0D\0\0\0\x06\0\x01";
+    match d.feed(second, 24) { Err(Error::Protocol(5)) => {} _ => return 119, }
+    let mut d = Decoder::startup();
+    match d.feed(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05T", 15) {
+        Err(Error::Protocol(5)) => {} _ => return 120,
+    }
+    0
 }

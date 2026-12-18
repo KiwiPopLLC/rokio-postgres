@@ -1,0 +1,61 @@
+//! Bounded startup options for a trusted, local PostgreSQL instance.
+use crate::{Client, Error};
+
+#[derive(Drop)]
+pub(crate) struct Name {
+    pub(crate) bytes: [u8; 64],
+    pub(crate) len: usize,
+}
+
+impl Name {
+    fn empty() -> Name { Name { bytes: [0u8; 64], len: 0 } }
+
+    fn set<const N: usize>(&mut self, value: &[u8; N]) -> Result<(), Error> {
+        if N == 0 { return Err(Error::InvalidConfig(0)); }
+        if N > 63 { return Err(Error::InvalidConfig(63)); }
+        let mut i = 0usize;
+        while i < N {
+            if value[i] == 0 { return Err(Error::InvalidConfig(i)); }
+            i += 1;
+        }
+        i = 0;
+        while i < N { self.bytes[i] = value[i]; i += 1; }
+        self.len = N;
+        Ok(())
+    }
+}
+
+#[derive(Drop)]
+pub struct Config {
+    port: u16,
+    pub(crate) user: Name,
+    pub(crate) dbname: Name,
+    pub(crate) application_name: Name,
+}
+
+impl Config {
+    pub fn new() -> Config {
+        let mut user = Name::empty();
+        user.set(b"postgres");
+        let mut dbname = Name::empty();
+        dbname.set(b"postgres");
+        Config { port: 5432, user, dbname, application_name: Name::empty() }
+    }
+
+    pub fn port(&mut self, port: u16) { self.port = port; }
+    pub fn get_port(&self) -> u16 { self.port }
+
+    pub fn user<const N: usize>(&mut self, value: &[u8; N]) -> Result<(), Error> {
+        self.user.set(value)
+    }
+
+    pub fn dbname<const N: usize>(&mut self, value: &[u8; N]) -> Result<(), Error> {
+        self.dbname.set(value)
+    }
+
+    pub fn application_name<const N: usize>(&mut self, value: &[u8; N]) -> Result<(), Error> {
+        self.application_name.set(value)
+    }
+
+    pub async fn connect(&self) -> Result<Client, Error> { crate::connect(self).await }
+}

@@ -1,0 +1,245 @@
+//! Owned rows backed by a bounded arena of validated binary values.
+use crate::{Error, types};
+use crate::wire::integer;
+
+fn short(frame: &[u8; 4096], i: usize) -> usize
+    requires { i ≤ 4094 }
+    ensures { result ≤ 65535 }
+{
+    (frame[i] as usize) * 256 + frame[i + 1] as usize
+}
+
+/// A result set owns its column names, field lengths and payloads.
+#[derive(Drop)]
+pub struct Rows {
+    bytes: [u8; 4096],
+    names: [usize; 16],
+    oids: [u32; 16],
+    starts: [usize; 64],
+    used: usize,
+    cols: usize,
+    count: usize,
+    affected: u64,
+}
+
+impl Rows {
+    pub(crate) fn new() -> Rows {
+        Rows { bytes: [0u8; 4096], names: [0usize; 16], oids: [0u32; 16],
+            starts: [0usize; 64], used: 0, cols: 0, count: 0, affected: 0 }
+    }
+
+    pub fn len(&self) -> usize { self.count }
+    pub fn is_empty(&self) -> bool { self.count == 0 }
+    pub fn rows_affected(&self) -> u64 { self.affected }
+
+    // Decode each variable-length column name followed by 18 metadata bytes.
+    pub(crate) fn describe(&mut self, frame: &[u8; 4096], end: usize) -> Result<(), Error>
+        requires { end ≤ 4096 }
+    {
+        if end < 7 { return Err(Error::Protocol(1)); }
+        self.cols = short(frame, 5);
+        if self.cols > 16 { return Err(Error::Capacity(16)); }
+        let mut i = 7usize;
+        let mut c = 0usize;
+        while c < self.cols {
+            self.names[c] = self.used;
+            while i < end && frame[i] != 0 {
+                self.bytes[self.used] = frame[i];
+                self.used += 1;
+                i += 1;
+            }
+            if i + 19 > end { return Err(Error::Protocol(i)); }
+            self.used += 1;
+            i += 1;
+            self.oids[c] = integer(frame, i + 6);
+            if short(frame, i + 16) != 1 { return Err(Error::Protocol(i + 16)); }
+            i += 18;
+            c += 1;
+        }
+        if i != end { return Err(Error::Protocol(i)); }
+        Ok(())
+    }
+
+    pub(crate) fn append(&mut self, frame: &[u8; 4096], end: usize) -> Result<(), Error>
+        requires { end ≤ 4096 }
+    {
+        if end < 7 || short(frame, 5) != self.cols { return Err(Error::Protocol(5)); }
+        let mut i = 7usize;
+        let mut c = 0usize;
+        while c < self.cols {
+            if i + 4 > end { return Err(Error::Protocol(i)); }
+            let len = integer(frame, i);
+            i += 4;
+            if len != 4294967295 {
+                if len as usize > end - i { return Err(Error::Protocol(i - 4)); }
+                i += len as usize;
+            }
+            c += 1;
+        }
+        if i != end { return Err(Error::Protocol(i)); }
+        if self.count >= 64 { return Err(Error::Capacity(64)); }
+        if self.used + end - 7 > 4096 { return Err(Error::Capacity(4096)); }
+        self.starts[self.count] = self.used;
+        self.count += 1;
+        i = 7;
+        while i < end {
+            self.bytes[self.used] = frame[i];
+            self.used += 1;
+            i += 1;
+        }
+        Ok(())
+    }
+
+    // CommandComplete has a NUL-terminated tag, optionally ending in a row count.
+    pub(crate) fn complete(&mut self, frame: &[u8; 4096], end: usize) -> Result<(), Error>
+        requires { end ≤ 4096 }
+    {
+        if end < 7 || frame[end - 1] != 0 { return Err(Error::Protocol(1)); }
+        let mut i = 5usize;
+        let mut start = 5usize;
+        while i < end - 1 {
+            if frame[i] == 0 { return Err(Error::Protocol(i)); }
+            if frame[i] == b' ' { start = i + 1; }
+            i += 1;
+        }
+        i = start;
+        let mut value = 0u64;
+        while i < end - 1 {
+            if frame[i] < b'0' || frame[i] > b'9' { return Ok(()); }
+            let digit = (frame[i] - b'0') as u64;
+            if value > (18446744073709551615u64 - digit) / 10 { return Err(Error::Protocol(i)); }
+            value = value * 10 + digit;
+            i += 1;
+        }
+        self.affected = value;
+        Ok(())
+    }
+
+    /// Return an owned row. Field boundaries were checked in append.
+    pub fn get(&self, index: usize) -> Result<Row, Error> {
+        if index >= self.count { return Err(Error::RowCount(self.count)); }
+        let mut fields = [0usize; 16];
+        let mut i = self.starts[index];
+        let mut c = 0usize;
+        while c < self.cols {
+            fields[c] = i;
+            let size = integer(&self.bytes, i);
+            i += 4;
+            if size != 4294967295 { i += size as usize; }
+            c += 1;
+        }
+        Ok(Row { bytes: self.bytes, names: self.names, oids: self.oids, fields, cols: self.cols })
+    }
+}
+
+#[derive(Drop)]
+pub enum MaybeRow { Some(Row), None }
+
+#[derive(Drop)]
+pub struct Row {
+    bytes: [u8; 4096],
+    names: [usize; 16],
+    oids: [u32; 16],
+    fields: [usize; 16],
+    cols: usize,
+}
+
+impl Row {
+    pub fn len(&self) -> usize { self.cols }
+    pub fn is_empty(&self) -> bool { self.cols == 0 }
+
+    pub fn column_type(&self, column: usize) -> Result<u32, Error> {
+        if column >= self.cols { return Err(Error::Column(column)); }
+        Ok(self.oids[column])
+    }
+
+    pub fn column_index<const N: usize>(&self, name: &[u8; N]) -> Result<usize, Error> {
+        let mut c = 0usize;
+        while c < self.cols {
+            let at = self.names[c];
+            let mut i = 0usize;
+            while i < N && self.bytes[at + i] != 0 && self.bytes[at + i] == name[i] { i += 1; }
+            if i == N && self.bytes[at + i] == 0 { return Ok(c); }
+            c += 1;
+        }
+        Err(Error::UnknownColumn)
+    }
+
+    pub fn is_null(&self, column: usize) -> Result<bool, Error> {
+        if column >= self.cols { return Err(Error::Column(column)); }
+        Ok(integer(&self.bytes, self.fields[column]) == 4294967295)
+    }
+
+    fn size(&self, column: usize) -> Result<usize, Error> {
+        if column >= self.cols { return Err(Error::Column(column)); }
+        let size = integer(&self.bytes, self.fields[column]);
+        if size == 4294967295 { return Err(Error::Null(column)); }
+        Ok(size as usize)
+    }
+
+    /// Copy the exact binary representation, including zero bytes.
+    pub fn bytes<const N: usize>(&self, column: usize, out: &mut [u8; N]) -> Result<usize, Error> {
+        let size = match self.size(column) { Ok(n) => n, Err(e) => return Err(e) };
+        if size > N { return Err(Error::Capacity(N)); }
+        let mut i = 0usize;
+        while i < size { out[i] = self.bytes[self.fields[column] + 4 + i]; i += 1; }
+        Ok(size)
+    }
+
+    fn number(&self, column: usize, oid: u32, width: usize) -> Result<i64, Error> {
+        let size = match self.size(column) { Ok(n) => n, Err(e) => return Err(e) };
+        if self.oids[column] != oid { return Err(Error::WrongType(self.oids[column])); }
+        if size != width { return Err(Error::Protocol(self.fields[column])); }
+        let at = self.fields[column] + 4;
+        // Sign extend the first byte, keeping each intermediate in range.
+        let first = self.bytes[at] as i64;
+        let mut n = if first >= 128 { first - 256 } else { first };
+        let mut i = 1usize;
+        while i < size { n = n * 256 + self.bytes[at + i] as i64; i += 1; }
+        Ok(n)
+    }
+
+    pub fn boolean(&self, column: usize) -> Result<bool, Error> {
+        match self.number(column, types::BOOL, 1) {
+            Ok(0) => Ok(false),
+            Ok(1) => Ok(true),
+            Ok(_) => Err(Error::Protocol(self.fields[column] + 4)),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn int2(&self, column: usize) -> Result<i16, Error> {
+        match self.number(column, types::INT2, 2) { Ok(n) => Ok(n as i16), Err(e) => Err(e) }
+    }
+
+    pub fn int4(&self, column: usize) -> Result<i32, Error> {
+        match self.number(column, types::INT4, 4) { Ok(n) => Ok(n as i32), Err(e) => Err(e) }
+    }
+
+    pub fn int8(&self, column: usize) -> Result<i64, Error> {
+        self.number(column, types::INT8, 8)
+    }
+
+    pub fn try_get<T: types::FromSql>(&self, column: usize) -> Result<T, Error> {
+        T::from_sql(self, column)
+    }
+}
+
+impl Rows {
+    pub(crate) fn one(&self) -> Result<Row, Error> {
+        if self.count != 1 { return Err(Error::RowCount(self.count)); }
+        self.get(0)
+    }
+
+    pub(crate) fn optional(&self) -> Result<MaybeRow, Error> {
+        if self.count == 0 { return Ok(MaybeRow::None); }
+        match self.one() { Ok(row) => Ok(MaybeRow::Some(row)), Err(e) => Err(e) }
+    }
+}
+
+impl Rows {
+    pub(crate) fn snapshot(&self) -> Rows {
+        Rows { bytes: self.bytes, names: self.names, oids: self.oids, starts: self.starts,
+            used: self.used, cols: self.cols, count: self.count, affected: self.affected }
+    }
+}

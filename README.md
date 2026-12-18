@@ -1,36 +1,61 @@
 # rokio-postgres
 
-An experimental asynchronous PostgreSQL client for [Rattle](https://github.com/anthropics/rattle) on [Rokio](https://github.com/KiwiPopLLC/rokio). The first working version supports one binary `int4` parameter and one non-null binary `int4` result.
+An experimental asynchronous PostgreSQL client for [Rattle](https://github.com/anthropics/rattle) on [Rokio](https://github.com/KiwiPopLLC/rokio). The API follows [tokio-postgres](https://docs.rs/tokio-postgres/latest/tokio_postgres/) where Rattle's bootstrap core permits it. Each client owns a loopback socket. Awaiting a request drives that connection directly.
 
 ```rust
-use rokio_postgres::{Client, Error};
+use rokio_postgres::{Client, Error, Params};
 
 async fn example(port: u16) -> Result<i32, Error> {
     let mut client = match Client::connect_loopback(port).await {
-        Ok(client) => client,
-        Err(error) => return Err(error),
+        Ok(c) => c,
+        Err(e) => return Err(e),
     };
-    client.query_int4(b"SELECT $1::int4", -42).await
+    let mut params = Params::new();
+    if let Err(e) = params.int4(41) { return Err(e); }
+    let row = match client.query_one(b"SELECT $1 + 1 AS answer", &params).await {
+        Ok(row) => row,
+        Err(e) => return Err(e),
+    };
+    row.try_get::<i32>(0)
 }
 ```
 
-Use a disposable local cluster only. The client connects to IPv4 loopback as user `postgres` in database `postgres` using PostgreSQL protocol 3.0. It requires an immediate AuthenticationOk and supports neither passwords nor TLS.
+Use a disposable local cluster with trusted local users. The client speaks protocol 3.0 over IPv4 loopback and requires immediate AuthenticationOk. Only use an isolated database configured for this test.
 
-## Query lifecycle
+## Supported operations
 
-The [wire codec](src/wire.rt) implements [extended query](https://www.postgresql.org/docs/current/protocol-flow.html#PROTOCOL-FLOW-EXT-QUERY) framing independently of sockets. Parse carries SQL and the parameter type. Bind carries the value. Describe, Execute and Sync follow. Supply a trusted SQL statement and pass the signed integer separately.
+- `Config::new()` defaults to port 5432, user `postgres` and database `postgres`. Set `port`, `user`, `dbname` and `application_name`, then await `config.connect()` or `connect(&config)`. Startup names accept 1 to 63 nonzero bytes.
+- `Params` supports `push` via `types::ToSql`, plus `int2`, `int4`, `int8`, `boolean`, `text`, `bytea`, typed `null(oid)` and `raw(oid, bytes, len)`. SQL stays separate from parameter bytes. Native integer and bool values use network-order binary encodings.
+- `query` returns owned `Rows`. Call `len` and `get(index)` to read each `Row`. Use `query_one` for exactly one result or `query_opt` for zero or one (`MaybeRow`). Cardinality mismatches return `Error::RowCount`.
+- `Row` supports `column_index` by exact name, `column_type`, `is_null`, `try_get` via `types::FromSql`, explicit signed integer and bool accessors, and `bytes` into a caller-owned buffer. Indices start at zero. Type mismatches, SQL NULL and missing columns are distinct errors.
+- `execute` returns the affected row count from CommandComplete. `batch_execute` runs trusted SQL through the simple-query protocol, discarding results. Never interpolate untrusted values into a batch.
+- `transaction` returns a guard that exclusively borrows the client and offers the same query and execution methods. Await `commit` or `rollback` to release locks promptly. If a guard is dropped, the next request on the client rolls back first. An attempted commit after a server error rolls back and returns `TransactionAborted`. Avoid manual transaction control inside a guard.
+- `query_int4` and `wire::encode` keep the original one-parameter API with a 448-byte SQL limit.
 
-The [client](src/lib.rt) borrows the stream exclusively while a query is in flight. After a server error it drains the reply through an idle ReadyForQuery before returning `Error::Database` with the five SQLSTATE bytes. A later query may reuse the connection. Cancellation during I/O, EOF, invalid frames and transport failures leave the connection unavailable. Drop it and reconnect. Canceling a future does not send a PostgreSQL CancelRequest.
+See the [integration tests](tests/advanced.rt) for mixed parameters, named columns, transaction errors and reuse.
 
-The SQL limit is 448 bytes without embedded NULs. The encoder writes into a caller-owned 512-byte buffer. The decoder accepts fragmented messages up to 4,096 bytes each including the tag and header. It rejects unsupported result shapes, pipelining and non-idle transaction status. Query and protocol errors use zero-based offsets within the SQL or current frame. I/O errors retain the signed Linux error code.
+## Protocol and limits
+
+The [encoder](src/packet.rt) sends Parse, Bind, Describe, Execute and Sync for each [extended query](https://www.postgresql.org/docs/current/protocol-flow.html#PROTOCOL-FLOW-EXT-QUERY). The [decoder](src/wire.rt) accepts fragmented frames. The client borrows the socket exclusively until ReadyForQuery. Server errors drain through synchronization before returning `Error::Database` with the five SQLSTATE bytes. `Error::code` exposes those bytes. I/O errors preserve the signed Linux error code.
+
+| Resource | Limit |
+| --- | --- |
+| SQL | 1,536 bytes without embedded NULs |
+| Parameters | 16 values sharing 2,048 bytes including four length bytes per value |
+| Incoming frame | 4,096 bytes including header and tag |
+| Extended query result | 16 columns, 64 rows, 4,096 bytes for names, field lengths and values |
+
+These buffers also apply to `execute` when a statement returns rows. A row-count or result-byte overflow drains to ReadyForQuery and returns `Error::Capacity`. A frame or column overflow, cancellation during I/O, EOF, malformed reply or transport failure makes the client unavailable. Drop it and reconnect. Large chains of awaits can exhaust the Stage 0 stack. The tests drive separate operation groups on the same client with `block_on`.
+
+Missing features include passwords and TLS, remote hosts, named prepared statements, streaming rows, COPY, notifications, nested transactions, pipelining, a separate connection driver and PostgreSQL CancelRequest. No tracing or error-reporting library is required.
 
 ## Tests
 
-After building `build/app`, run `python3 tests/run.py --wire-only` for packet separation, length boundaries, fragmented messages and malformed inputs. No database is needed for those checks.
+After building `build/app`, run `python3 tests/run.py --wire-only` for packet separation, capacity and config limits, fragmented messages, invalid authentication and malformed frames.
 
-For the full suite run `python3 tests/run.py` as a non-root user with `initdb` and `pg_ctl` on PATH. The runner starts its own trust-authenticated cluster on an ephemeral loopback port, tests it, then stops and removes it. Run this only on an isolated machine with trusted local users. The runner ignores PostgreSQL environment settings. On ARM Linux it uses x86-64 QEMU user mode.
+For the full suite run `python3 tests/run.py` as a non-root user with `initdb` and `pg_ctl` on PATH. The runner starts its own trust-authenticated cluster on an ephemeral loopback port, tests it, then stops and removes it. The runner ignores PostgreSQL environment settings. On ARM Linux it uses x86-64 QEMU user mode.
 
-The integration tests check signed integer boundaries, division by zero (SQLSTATE 22012), a successful query on the same connection after synchronization, progress of a separate Rokio timer during `pg_sleep`, and refusal to reuse a canceled stream. The Stage 0 executable is unproved. The tests exercise behavior and do not establish the source contracts.
+The integration checks cover mixed binary values, integer boundaries, SQLSTATE 22012, NULL, cardinality, affected counts, recovery after overflow, transaction commit, explicit and deferred rollback, transaction failure, progress of a separate Rokio timer during `pg_sleep`, and refusal to reuse a canceled stream.
 
 ## Reproduce the checks
 
