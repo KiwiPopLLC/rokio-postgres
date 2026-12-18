@@ -4,6 +4,7 @@ pub mod notification;
 pub use notification::Notification;
 use notification::Inbox;
 pub mod copy;
+pub mod binary_copy;
 pub use copy::{CopyInSink, CopyOutStream, CopyChunk};
 pub mod cancel_token;
 pub mod portal;

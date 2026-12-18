@@ -5,6 +5,8 @@ use crate::{Client, Error, Packet, Decoder};
 pub struct CopyInSink<'a> { client: &'a mut Client, writable: bool }
 
 impl<'a> CopyInSink<'a> {
+    pub(crate) fn binary_columns(&self) -> usize { self.client.decoder.binary_columns() }
+
     pub(crate) fn new(client: &'a mut Client) -> CopyInSink<'a> {
         CopyInSink { client, writable: true }
     }
@@ -52,6 +54,8 @@ pub enum CopyChunk { Data(usize), Done(u64) }
 pub struct CopyOutStream<'a> { client: &'a mut Client, done: bool }
 
 impl<'a> CopyOutStream<'a> {
+    pub(crate) fn binary_columns(&self) -> usize { self.client.decoder.binary_columns() }
+
     pub(crate) fn new(client: &'a mut Client) -> CopyOutStream<'a> {
         CopyOutStream { client, done: false }
     }

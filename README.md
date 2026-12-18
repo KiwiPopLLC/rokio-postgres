@@ -2,7 +2,7 @@
 
 An experimental asynchronous PostgreSQL client for [Rattle](https://github.com/anthropics/rattle) on [Rokio](https://github.com/KiwiPopLLC/rokio). The API follows [tokio-postgres](https://docs.rs/tokio-postgres/latest/tokio_postgres/) where Rattle's bootstrap core permits it. Each client owns a loopback socket. Awaiting a request drives that connection directly.
 
-```rust
+```rattle
 use rokio_postgres::{Client, Error, Params};
 
 async fn example(port: u16) -> Result<i32, Error> {
@@ -53,6 +53,48 @@ Issue `LISTEN` with trusted SQL via `batch_execute`. The client queues notificat
 
 See the runnable examples in [mixed parameters](tests/advanced.rt), [prepared statements](tests/prepared.rt), [nested transactions](tests/nested.rt), [text messages](tests/text.rt), [server-side cursors and cancellation](tests/portal.rt), [COPY](tests/copy.rt), [streaming rows and scalars](tests/streaming.rt), and [notifications](tests/notify.rt).
 
+## Typed binary COPY
+
+Use [binary_copy](src/binary_copy.rt) with PostgreSQL's
+[binary COPY format](https://www.postgresql.org/docs/current/sql-copy.html#SQL-COPY-FILE-FORMATS).
+Pass the PostgreSQL type OIDs in column order. The binary file carries
+field lengths and values, so the caller must supply the actual column types.
+
+```rattle
+use rokio_postgres::{Client, Error, Params};
+use rokio_postgres::binary_copy::BinaryCopyInWriter;
+use rokio_postgres::types::{INT4, TEXT};
+
+async fn insert(client: &mut Client, values: &Params) -> Result<u64, Error> {
+    let sink = match client.copy_in(b"COPY notes FROM STDIN (FORMAT BINARY)").await {
+        Ok(s) => s, Err(e) => return Err(e),
+    };
+    let mut writer = match BinaryCopyInWriter::new(sink, &[INT4, TEXT]) {
+        Ok(w) => w, Err(e) => return Err(e),
+    };
+    if let Err(e) = writer.write(values).await { return Err(e); }
+    writer.finish().await
+}
+```
+
+A writer checks the arity and OIDs of each `Params` before writing.
+Correct a rejected row and retry, or call `abort()`. Always call
+`finish()` to send the trailer and obtain the row count, even for zero rows.
+
+For output, wrap a binary `copy_out` stream in
+`BinaryCopyOutStream::new(stream, &[INT4, TEXT])` and await `next()`
+through `MaybeRow::None`. `BinaryCopyOutRow` uses the owned `Row` API with
+numeric columns only. The incremental `binary_copy::Decoder` also works
+without a socket. Feed each byte to `push`, consume each ready tuple with
+`take_row`, and call `finish` to require a complete trailer.
+
+Construction checks binary mode and the number of columns. A failed
+constructor consumes the unfinished stream, so reconnect on that error.
+Use 1 to 16 columns and at most 4,089 bytes of lengths and payload per
+decoded row. Writer rows use the smaller `Params` limit. The
+[tests](tests/binary_copy.rt) cover empty transfers, 150 rows, null
+versus empty fields, type errors, header extensions and malformed data.
+
 ## Protocol and limits
 
 The [encoder](src/packet.rt) sends Parse, Bind, Describe, Execute and Sync for an unnamed [extended query](https://www.postgresql.org/docs/current/protocol-flow.html#PROTOCOL-FLOW-EXT-QUERY). Named statements use Parse, Describe and Sync once. Repeated executions start with Bind. The [decoder](src/wire.rt) accepts fragmented frames. The client borrows the socket exclusively until ReadyForQuery. Server errors drain through synchronization before returning `Error::Database` with the five SQLSTATE bytes. `Error::code` exposes those bytes. I/O errors preserve the signed Linux error code.
@@ -71,7 +113,7 @@ The [encoder](src/packet.rt) sends Parse, Bind, Describe, Execute and Sync for a
 
 These buffers also apply to `execute` when a statement returns rows. A row-count or result-byte overflow drains to ReadyForQuery and returns `Error::Capacity`. A frame or column overflow, cancellation during I/O, EOF, malformed reply or transport failure makes the client unavailable. Drop it and reconnect. Large chains of awaits can exhaust the Stage 0 stack. The tests drive separate operation groups on the same client with `block_on`.
 
-Missing features include passwords and TLS, remote hosts, pipelining, typed COPY conversion, text-protocol streaming and a separate connection driver. No tracing or error-reporting library is required.
+Missing features include passwords and TLS, remote hosts, pipelining, text-protocol streaming and a separate connection driver. No tracing or error-reporting library is required.
 
 ## Tests
 

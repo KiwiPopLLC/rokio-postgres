@@ -7,6 +7,7 @@ mod nested;
 mod text;
 mod portal;
 mod copy;
+mod binary_copy;
 mod streaming;
 mod notify;
 
@@ -85,6 +86,8 @@ async fn reuse(port: u16) -> u8 {
 }
 
 fn main() -> u8 {
+    let code = binary_copy::check();
+    if code != 0 { return code; }
     let code = wire::check();
     if code != 0 { return code; }
     // Empty input runs just the wire tests. A decimal port opts into the
@@ -108,6 +111,8 @@ fn main() -> u8 {
     if code != 0 { mark(b'N'); return code; }
     let code = streaming::run(port);
     if code != 0 { mark(b'S'); return code; }
+    let code = binary_copy::run(port);
+    if code != 0 { mark(b'B'); return code; }
     let code = copy::run(port);
     if code != 0 { return code; }
     let code = portal::run(port);
