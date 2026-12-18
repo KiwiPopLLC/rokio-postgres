@@ -28,6 +28,20 @@ impl Rows {
             starts: [0usize; 64], used: 0, cols: 0, count: 0, affected: 0 }
     }
 
+    // Binary COPY tuples have the same layout as a DataRow payload but no
+    // column names. Reserve an empty name and reuse append's bounds checks.
+    pub(crate) fn copy_row<const N: usize>(frame: &[u8; 4096], end: usize, types: &[u32; N])
+        -> Result<Row, Error> {
+        if N > 16 || end > 4096 { return Err(Error::Capacity(end)); }
+        let mut rows = Rows::new();
+        rows.used = 1;
+        rows.cols = N;
+        let mut c = 0usize;
+        while c < N { rows.oids[c] = types[c]; c += 1; }
+        if let Err(e) = rows.append(frame, end) { return Err(e); }
+        rows.get(0)
+    }
+
     pub fn len(&self) -> usize { self.count }
     pub fn is_empty(&self) -> bool { self.count == 0 }
     pub fn column_count(&self) -> usize { self.cols }
@@ -170,6 +184,7 @@ impl Row {
     }
 
     pub fn column_index<const N: usize>(&self, name: &[u8; N]) -> Result<usize, Error> {
+        if N == 0 { return Err(Error::UnknownColumn); }
         let mut c = 0usize;
         while c < self.cols {
             let at = self.names[c];

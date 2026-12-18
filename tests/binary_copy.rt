@@ -1,0 +1,124 @@
+use rokio_postgres::{Client, Error, Params, MaybeRow};
+use rokio_postgres::binary_copy::{BinaryCopyInWriter, BinaryCopyOutStream, Decoder};
+use rokio_postgres::types::{INT4, INT8, BOOL, TEXT, BYTEA};
+
+fn feed<const N: usize>(decoder: &mut Decoder<1>, bytes: &[u8; N]) -> Result<bool, Error> {
+    let mut i = 0usize;
+    let mut ready = false;
+    while i < N {
+        match decoder.push(bytes[i]) { Ok(done) => ready = done, Err(e) => return Err(e) }
+        i += 1;
+    }
+    Ok(ready)
+}
+
+fn broken<const N: usize>(bytes: &[u8; N]) -> bool {
+    let mut d = match Decoder::new(&[INT4]) { Ok(d) => d, _ => return false };
+    match feed(&mut d, b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0") {
+        Ok(false) => {}, _ => return false,
+    }
+    match feed(&mut d, bytes) { Err(_) => true, _ => false }
+}
+
+pub fn check() -> u8 {
+    let mut d = match Decoder::new(&[INT4]) { Ok(d) => d, _ => return 11 };
+    // Low flag bits and header extensions are skippable.
+    let header = b"PGCOPY\n\xff\r\n\0\0\0\0\x01\0\0\0\x02xy";
+    match feed(&mut d, header) { Ok(false) => {}, _ => return 12 }
+    match feed(&mut d, b"\0\x01\0\0\0\x04\0\0") { Ok(false) => {}, _ => return 13 }
+    match feed(&mut d, b"\0\x2a") { Ok(true) => {}, _ => return 14 }
+    match d.push(0) { Err(Error::NotReady) => {}, _ => return 15 }
+    let row = match d.take_row() { Ok(r) => r, _ => return 16 };
+    match row.try_get::<i32>(0) { Ok(42) => {}, _ => return 17 }
+    match d.finish() { Err(Error::Eof(31)) => {}, _ => return 18 }
+    match feed(&mut d, b"\xff\xff") { Ok(false) => {}, _ => return 19 }
+    if let Err(_) = d.finish() { return 20; }
+    match d.push(0) { Err(Error::Protocol(33)) => {}, _ => return 21 }
+    if !broken(b"\0\x02") || !broken(b"\0\x01\xff\xff\xff\xfe") ||
+        !broken(b"\0\x01\0\0\x10\0") { return 22; }
+    let mut bad = match Decoder::new(&[BOOL]) { Ok(d) => d, _ => return 23 };
+    match feed(&mut bad, b"PGCOPY\n\xff\r\n\0\0\x01\0\0\0\0\0\0") {
+        Err(Error::Protocol(11)) => {}, _ => return 24,
+    }
+    let mut bad = match Decoder::new(&[BOOL]) { Ok(d) => d, _ => return 25 };
+    match feed(&mut bad, b"XGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0") {
+        Err(Error::Protocol(0)) => {}, _ => return 26,
+    }
+    0
+}
+
+async fn write(client: &mut Client, count: usize) -> u8 {
+    let sink = match client.copy_in(b"COPY typed FROM STDIN (FORMAT BINARY)").await {
+        Ok(s) => s, _ => return 31,
+    };
+    let mut writer = match BinaryCopyInWriter::new(sink, &[INT4, BOOL, TEXT, BYTEA]) {
+        Ok(w) => w, _ => return 32,
+    };
+    let mut params = Params::new();
+    match writer.write(&params).await { Err(Error::ParameterCount(0)) => {}, _ => return 33 }
+    if let Err(_) = params.int8(1) { return 34; }
+    if let Err(_) = params.boolean(true) { return 35; }
+    if let Err(_) = params.null(TEXT) { return 36; }
+    if let Err(_) = params.bytea(b"") { return 37; }
+    match writer.write(&params).await {
+        Err(Error::WrongType(t)) => if t != INT8 { return 38; },
+        _ => return 39,
+    }
+    let mut i = 0usize;
+    while i < count {
+        params.clear();
+        if let Err(_) = params.int4(i as i32 - 37) { return 40; }
+        if let Err(_) = params.boolean(i % 2 == 0) { return 41; }
+        if i % 2 == 0 {
+            if let Err(_) = params.null(TEXT) { return 42; }
+        } else if let Err(_) = params.text(b"") { return 43; }
+        if let Err(_) = params.bytea(b"\xff\0\n") { return 44; }
+        if let Err(_) = writer.write(&params).await { return 45; }
+        i += 1;
+    }
+    match writer.finish().await { Ok(n) => if n == count as u64 { 0 } else { 46 }, _ => 47 }
+}
+
+async fn read(client: &mut Client, expected: usize) -> u8 {
+    let stream = match client.copy_out(b"COPY (SELECT * FROM typed ORDER BY n) TO STDOUT (FORMAT BINARY)").await {
+        Ok(s) => s, _ => return 50,
+    };
+    let mut rows = match BinaryCopyOutStream::new(stream, &[INT4, BOOL, TEXT, BYTEA]) {
+        Ok(r) => r, _ => return 51,
+    };
+    let mut i = 0usize;
+    loop {
+        let row = match rows.next().await {
+            Ok(MaybeRow::None) => break,
+            Ok(MaybeRow::Some(r)) => r,
+            Err(_) => return 52,
+        };
+        match row.try_get::<i32>(0) { Ok(n) => if n != i as i32 - 37 { return 53; }, _ => return 54 }
+        match row.try_get::<bool>(1) { Ok(b) => if b != (i % 2 == 0) { return 55; }, _ => return 56 }
+        let mut buf = [0u8; 3];
+        match row.bytes(2, &mut buf) {
+            Err(Error::Null(2)) => if i % 2 != 0 { return 57; },
+            Ok(0) => if i % 2 == 0 { return 58; },
+            _ => return 59,
+        }
+        match row.bytes(3, &mut buf) { Ok(3) => {}, _ => return 60 }
+        if buf[0] != 255 || buf[1] != 0 || buf[2] != 10 { return 61; }
+        i += 1;
+    }
+    if i != expected { return 62; }
+    match rows.next().await { Err(Error::NotReady) => 0, _ => 63 }
+}
+
+pub fn run(port: u16) -> u8 {
+    let mut client = match rokio::block_on(Client::connect_loopback(port)) {
+        Ok(Ok(c)) => c, _ => return 64,
+    };
+    match rokio::block_on(client.batch_execute(b"CREATE TEMP TABLE typed(n int, active bool, s text, data bytea)")) {
+        Ok(Ok(_)) => {}, _ => return 65,
+    }
+    match rokio::block_on(write(&mut client, 0)) { Ok(0) => {}, Ok(n) => return n, _ => return 66 }
+    match rokio::block_on(read(&mut client, 0)) { Ok(0) => {}, Ok(n) => return n, _ => return 67 }
+    match rokio::block_on(write(&mut client, 150)) { Ok(0) => {}, Ok(n) => return n, _ => return 68 }
+    match rokio::block_on(read(&mut client, 150)) { Ok(0) => {}, Ok(n) => return n, _ => return 69 }
+    match rokio::block_on(client.check_connection()) { Ok(Ok(())) => 0, _ => 70 }
+}

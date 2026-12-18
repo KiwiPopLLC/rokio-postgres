@@ -1,0 +1,232 @@
+//! Typed PostgreSQL binary COPY, independent of CopyData message boundaries.
+use crate::{Error, Params, Row, Rows, MaybeRow, CopyChunk, CopyInSink, CopyOutStream};
+use crate::wire::integer;
+
+pub type BinaryCopyOutRow = Row;
+
+fn validate(columns: usize, supplied: usize) -> Result<(), Error> {
+    if columns == 0 { return Err(Error::Protocol(5)); }
+    if supplied > 16 { return Err(Error::Capacity(16)); }
+    if columns != supplied { return Err(Error::ParameterCount(supplied)); }
+    Ok(())
+}
+
+#[derive(Drop)]
+pub struct BinaryCopyInWriter<'a, const N: usize> {
+    sink: CopyInSink<'a>,
+    types: [u32; N],
+    started: bool,
+}
+
+impl<'a, const N: usize> BinaryCopyInWriter<'a, N> {
+    pub fn new(sink: CopyInSink<'a>, types: &[u32; N]) -> Result<Self, Error> {
+        if let Err(e) = validate(sink.binary_columns(), N) { return Err(e); }
+        Ok(BinaryCopyInWriter { sink, types: *types, started: false })
+    }
+
+    async fn start(&mut self) -> Result<(), Error> {
+        if !self.started {
+            let header = b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0";
+            if let Err(e) = self.sink.send(header, 19).await { return Err(e); }
+            self.started = true;
+        }
+        Ok(())
+    }
+
+    /// Check the entire tuple before sending any part of it.
+    pub async fn write(&mut self, values: &Params) -> Result<(), Error> {
+        if values.len() != N { return Err(Error::ParameterCount(values.len())); }
+        let mut i = 0usize;
+        while i < N {
+            if self.types[i] != values.types[i] { return Err(Error::WrongType(values.types[i])); }
+            i += 1;
+        }
+        let mut tuple = [0u8; 2050];
+        tuple[1] = N as u8;
+        i = 0;
+        while i < values.used { tuple[i + 2] = values.bytes[i]; i += 1; }
+        if let Err(e) = self.start().await { return Err(e); }
+        self.sink.send(&tuple, 2 + values.used).await
+    }
+
+    pub async fn finish(mut self) -> Result<u64, Error> {
+        if let Err(e) = self.start().await { return Err(e); }
+        if let Err(e) = self.sink.send(b"\xff\xff", 2).await { return Err(e); }
+        self.sink.finish().await
+    }
+
+    pub async fn abort(self) -> Result<(), Error> { self.sink.abort().await }
+}
+
+#[derive(Drop)]
+enum State { Header, Extension, Count, Size, Value, Tuple, Trailer, Failed }
+
+/// Incremental file decoder. Call take_row after each true result from push.
+#[derive(Drop)]
+pub struct Decoder<const N: usize> {
+    types: [u32; N],
+    state: State,
+    frame: [u8; 4096],
+    pos: usize,
+    remaining: usize,
+    fields: usize,
+    offset: usize,
+}
+
+impl<const N: usize> Decoder<N> {
+    pub fn new(types: &[u32; N]) -> Result<Self, Error> {
+        if let Err(e) = validate(N, N) { return Err(e); }
+        Ok(Decoder { types: *types, state: State::Header, frame: [0u8; 4096],
+            pos: 0, remaining: 19, fields: 0, offset: 0 })
+    }
+
+    fn count(&mut self) {
+        self.pos = 5;
+        self.remaining = 2;
+        self.state = State::Count;
+    }
+
+    fn next_field(&mut self) {
+        if self.fields == N {
+            self.state = State::Tuple;
+        } else {
+            self.remaining = 4;
+            self.state = State::Size;
+        }
+    }
+
+    pub fn push(&mut self, b: u8) -> Result<bool, Error> {
+        match self.state {
+            State::Tuple | State::Failed => return Err(Error::NotReady),
+            State::Trailer => { self.state = State::Failed; return Err(Error::Protocol(self.offset)); }
+            State::Extension => {
+                self.remaining -= 1;
+                self.offset += 1;
+                if self.remaining == 0 { self.count(); }
+                return Ok(false);
+            }
+            _ => {}
+        }
+        if self.pos >= 4096 { self.state = State::Failed; return Err(Error::Capacity(4096)); }
+        self.frame[self.pos] = b;
+        self.pos += 1;
+        self.offset += 1;
+        self.remaining -= 1;
+        if self.remaining != 0 { return Ok(false); }
+        match self.state {
+            State::Header => {
+                let signature = b"PGCOPY\n\xff\r\n\0";
+                let mut i = 0usize;
+                while i < 11 {
+                    if self.frame[i] != signature[i] {
+                        self.state = State::Failed;
+                        return Err(Error::Protocol(i));
+                    }
+                    i += 1;
+                }
+                // High flag bits are critical. OID-bearing tuples are unsupported.
+                if integer(&self.frame, 11) >= 65536 {
+                    self.state = State::Failed;
+                    return Err(Error::Protocol(11));
+                }
+                self.remaining = integer(&self.frame, 15) as usize;
+                if self.remaining > 2147483647 {
+                    self.state = State::Failed;
+                    return Err(Error::Protocol(15));
+                }
+                if self.remaining == 0 { self.count(); } else { self.state = State::Extension; }
+            }
+            State::Count => {
+                let count = self.frame[5] as usize * 256 + self.frame[6] as usize;
+                if count == 65535 { self.state = State::Trailer; return Ok(false); }
+                if count != N { self.state = State::Failed; return Err(Error::Protocol(self.offset - 2)); }
+                self.fields = 0;
+                self.next_field();
+            }
+            State::Size => {
+                let n = integer(&self.frame, self.pos - 4);
+                self.fields += 1;
+                if n == 4294967295 || n == 0 {
+                    self.next_field();
+                } else {
+                    if n > 2147483647 {
+                        self.state = State::Failed;
+                        return Err(Error::Protocol(self.offset - 4));
+                    }
+                    if n as usize > 4096 - self.pos {
+                        self.state = State::Failed;
+                        return Err(Error::Capacity(4096));
+                    }
+                    self.remaining = n as usize;
+                    self.state = State::Value;
+                }
+            }
+            State::Value => self.next_field(),
+            _ => return Err(Error::NotReady),
+        }
+        match self.state { State::Tuple => Ok(true), _ => Ok(false) }
+    }
+
+    pub fn take_row(&mut self) -> Result<BinaryCopyOutRow, Error> {
+        match self.state { State::Tuple => {}, _ => return Err(Error::NotReady) }
+        let result = Rows::copy_row(&self.frame, self.pos, &self.types);
+        self.count();
+        result
+    }
+
+    pub fn finish(&self) -> Result<(), Error> {
+        match self.state {
+            State::Trailer => Ok(()),
+            State::Tuple | State::Failed => Err(Error::NotReady),
+            _ => Err(Error::Eof(self.offset)),
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct BinaryCopyOutStream<'a, const N: usize> {
+    stream: CopyOutStream<'a>,
+    decoder: Decoder<N>,
+    chunk: [u8; 4096],
+    at: usize,
+    len: usize,
+    rows: u64,
+    done: bool,
+}
+
+impl<'a, const N: usize> BinaryCopyOutStream<'a, N> {
+    pub fn new(stream: CopyOutStream<'a>, types: &[u32; N]) -> Result<Self, Error> {
+        if let Err(e) = validate(stream.binary_columns(), N) { return Err(e); }
+        let decoder = match Decoder::new(types) { Ok(d) => d, Err(e) => return Err(e) };
+        Ok(BinaryCopyOutStream { stream, decoder, chunk: [0u8; 4096],
+            at: 0, len: 0, rows: 0, done: false })
+    }
+
+    pub async fn next(&mut self) -> Result<MaybeRow, Error> {
+        if self.done { return Err(Error::NotReady); }
+        loop {
+            while self.at < self.len {
+                let b = self.chunk[self.at];
+                self.at += 1;
+                match self.decoder.push(b) {
+                    Err(e) => { self.done = true; return Err(e); }
+                    Ok(true) => match self.decoder.take_row() {
+                        Ok(row) => { self.rows += 1; return Ok(MaybeRow::Some(row)); }
+                        Err(e) => { self.done = true; return Err(e); }
+                    }
+                    Ok(false) => {}
+                }
+            }
+            match self.stream.next(&mut self.chunk).await {
+                Ok(CopyChunk::Data(n)) => { self.at = 0; self.len = n; }
+                Ok(CopyChunk::Done(count)) => {
+                    self.done = true;
+                    if let Err(e) = self.decoder.finish() { return Err(e); }
+                    if count != self.rows { return Err(Error::Protocol(0)); }
+                    return Ok(MaybeRow::None);
+                }
+                Err(e) => { self.done = true; return Err(e); }
+            }
+        }
+    }
+}
