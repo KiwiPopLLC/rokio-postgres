@@ -72,18 +72,80 @@ impl Packet {
         let mut i = 0usize;
         p.short(count);
         while i < count { p.int(params.types[i]); i += 1; }
-        // One binary format code covers every input. Request binary results.
-        p.byte(b'B');
-        p.int((16 + params.used) as u32);
-        p.short(0);
-        p.short(1);
-        p.short(1);
-        p.short(count);
-        p.raw(&params.bytes, params.used);
-        p.short(1);
-        p.short(1);
-        p.raw(b"D\0\0\0\x06P\0E\0\0\0\x09\0\0\0\0\0S\0\0\0\x04", 22);
+        p.bind(0, params);
         Ok(p)
+    }
+
+    // Named statements have eight nonzero bytes. Zero denotes the unnamed one.
+    fn name(&mut self, id: u32) {
+        if id != 0 {
+            let mut n = id;
+            let mut i = 0usize;
+            while i < 8 {
+                self.byte(b'a' + (n & 15) as u8);
+                n >>= 4;
+                i += 1;
+            }
+        }
+        self.byte(0);
+    }
+
+    fn bind(&mut self, id: u32, params: &Params) {
+        let size = if id == 0 { 0usize } else { 8usize };
+        // One binary format code covers every input. Request binary results.
+        self.byte(b'B');
+        self.int((16 + size + params.used) as u32);
+        self.byte(0);
+        self.name(id);
+        self.short(1);
+        self.short(1);
+        self.short(params.len());
+        self.raw(&params.bytes, params.used);
+        self.short(1);
+        self.short(1);
+        self.raw(b"D\0\0\0\x06P\0E\0\0\0\x09\0\0\0\0\0S\0\0\0\x04", 22);
+    }
+
+    pub(crate) fn prepared(id: u32, params: &Params) -> Packet {
+        let mut p = Packet::new();
+        p.bind(id, params);
+        p
+    }
+
+    pub(crate) fn prepare<const N: usize, const T: usize>(sql: &[u8; N], types: &[u32; T], id: u32)
+        -> Result<Packet, Error>
+        requires { id > 0 }
+    {
+        if N > 1536 { return Err(Error::InvalidQuery(1536)); }
+        if T > 16 { return Err(Error::Capacity(16)); }
+        let mut p = Packet::new();
+        p.byte(b'P');
+        p.int((16 + N + 4 * T) as u32);
+        p.name(id);
+        if let Err(e) = p.sql(sql) { return Err(e); }
+        p.short(T);
+        let mut i = 0usize;
+        while i < T { p.int(types[i]); i += 1; }
+        p.statement_op(b'D', id);
+        Ok(p)
+    }
+
+    fn statement_op(&mut self, tag: u8, id: u32)
+        requires { id > 0 }
+    {
+        self.byte(tag);
+        self.int(14);
+        self.byte(b'S');
+        self.name(id);
+        self.raw(b"S\0\0\0\x04", 5);
+    }
+
+    pub(crate) fn close(id: u32) -> Packet
+        requires { id > 0 }
+    {
+        let mut p = Packet::new();
+        p.statement_op(b'C', id);
+        p
     }
 }
 
@@ -103,6 +165,73 @@ impl Packet {
         p.short(0);
         // Three names of at most 63 bytes plus fixed fields fit in 255 bytes.
         p.bytes[3] = p.used as u8;
+        p
+    }
+}
+
+#[derive(Drop)]
+pub(crate) enum Savepoint { Create, Release, Rollback }
+
+impl Packet {
+    fn literal<const N: usize>(&mut self, text: &[u8; N])
+        requires { self.used + N ≤ 4096 }
+    {
+        self.raw(text, N);
+    }
+
+    fn start_sql() -> Packet {
+        let mut p = Packet::new();
+        p.byte(b'Q');
+        p.int(0);
+        p
+    }
+
+    fn end_sql(&mut self)
+        requires { self.used ≥ 5 }
+        requires { self.used < 4096 }
+    {
+        let len = self.used;
+        self.byte(0);
+        self.bytes[3] = (len >> 8) as u8;
+        self.bytes[4] = (len & 255) as u8;
+    }
+
+    pub(crate) fn begin(level: u8, access: u8, deferrable: u8) -> Packet {
+        let mut p = Packet::start_sql();
+        p.literal(b"BEGIN");
+        if level == 1 { p.literal(b" ISOLATION LEVEL READ UNCOMMITTED"); }
+        if level == 2 { p.literal(b" ISOLATION LEVEL READ COMMITTED"); }
+        if level == 3 { p.literal(b" ISOLATION LEVEL REPEATABLE READ"); }
+        if level == 4 { p.literal(b" ISOLATION LEVEL SERIALIZABLE"); }
+        if access == 1 { p.literal(b" READ ONLY"); }
+        if access == 2 { p.literal(b" READ WRITE"); }
+        if deferrable == 1 { p.literal(b" DEFERRABLE"); }
+        if deferrable == 2 { p.literal(b" NOT DEFERRABLE"); }
+        p.end_sql();
+        p
+    }
+
+    // Names have already passed the ASCII identifier check.
+    pub(crate) fn savepoint(op: Savepoint, name: &[u8; 64], len: usize) -> Packet
+        requires { len > 0 }
+        requires { len ≤ 63 }
+    {
+        let mut p = Packet::start_sql();
+        match op {
+            Savepoint::Create => p.literal(b"SAVEPOINT "),
+            Savepoint::Release => p.literal(b"RELEASE SAVEPOINT "),
+            Savepoint::Rollback => {
+                p.literal(b"ROLLBACK TO SAVEPOINT ");
+                p.byte(34);
+                p.raw(name, len);
+                p.byte(34);
+                p.literal(b"; RELEASE SAVEPOINT ");
+            }
+        }
+        p.byte(34);
+        p.raw(name, len);
+        p.byte(34);
+        p.end_sql();
         p
     }
 }

@@ -1,0 +1,49 @@
+//! Reusable named prepared statements. Bind only on the backend that prepared it.
+use crate::{Error, Params, Rows};
+use crate::wire::Packet;
+
+pub trait ToStatement {
+    fn bind(&self, params: &Params, backend: u32) -> Result<Packet, Error>;
+}
+
+impl<const N: usize> ToStatement for [u8; N] {
+    fn bind(&self, params: &Params, backend: u32) -> Result<Packet, Error> {
+        Packet::query(self, params)
+    }
+}
+
+#[derive(Drop)]
+pub struct Statement {
+    pub(crate) id: u32,
+    pub(crate) backend: u32,
+    pub(crate) params: [u32; 16],
+    pub(crate) count: usize,
+    pub(crate) columns: Rows,
+}
+
+impl Statement {
+    pub fn param_count(&self) -> usize { self.count }
+    pub fn params(&self) -> &[u32; 16] { &self.params }
+    pub fn columns(&self) -> usize { self.columns.column_count() }
+
+    pub fn column_type(&self, column: usize) -> Result<u32, Error> {
+        self.columns.column_type(column)
+    }
+
+    pub fn column_name<const N: usize>(&self, column: usize, out: &mut [u8; N]) -> Result<usize, Error> {
+        self.columns.column_name(column, out)
+    }
+}
+
+impl ToStatement for Statement {
+    fn bind(&self, params: &Params, backend: u32) -> Result<Packet, Error> {
+        if backend == 0 || self.backend != backend { return Err(Error::WrongConnection); }
+        if self.count != params.len() { return Err(Error::ParameterCount(self.count)); }
+        let mut i = 0usize;
+        while i < self.count {
+            if params.types[i] != self.params[i] { return Err(Error::WrongType(self.params[i])); }
+            i += 1;
+        }
+        Ok(Packet::prepared(self.id, params))
+    }
+}

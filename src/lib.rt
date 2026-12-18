@@ -1,18 +1,27 @@
 //! One in-flight PostgreSQL exchange per exclusively borrowed stream.
 pub mod config;
+pub mod simple_query;
+pub use simple_query::{SimpleQueryMessage, SimpleQueryMessages, SimpleQueryRow};
+pub mod statement;
+pub use statement::{Statement, ToStatement};
 pub mod row;
 pub mod types;
 pub mod wire;
 pub mod transaction;
+pub mod transaction_builder;
+pub use transaction_builder::{TransactionBuilder, IsolationLevel};
 mod packet;
 pub use config::Config;
 pub use row::{Row, Rows, MaybeRow};
 pub use types::Params;
 pub use wire::Error;
 pub use transaction::Transaction;
-use packet::Packet;
+use packet::{Packet, Savepoint};
 use wire::Decoder;
 use rokio::net::TcpStream;
+
+#[derive(Drop)]
+enum Exchange { Query, Prepare, Close, Batch, Text }
 
 #[derive(Drop)]
 pub struct Client {
@@ -23,9 +32,14 @@ pub struct Client {
     decoder: Decoder,
     ready: bool,
     status: u8,
+    backend: u32,
+    last_id: u32,
     // A transaction guard owns the active transaction. If the guard goes
     // away without closing it, the next Client operation first rolls back.
-    guarded: bool,
+    depth: usize,
+    savepoints: [[u8; 64]; 16],
+    lengths: [usize; 16],
+    cleanup: Packet,
 }
 
 /// Open a loopback connection. The client owns and polls the socket directly.
@@ -36,10 +50,11 @@ pub async fn connect(config: &Config) -> Result<Client, Error> {
     };
     let mut client = Client {
         stream, outbox: Packet::startup(config), decoder: Decoder::startup(),
-        ready: true, status: 0, guarded: false,
+        ready: true, status: 0, depth: 0, savepoints: [[0u8; 64]; 16],
+        lengths: [0usize; 16], cleanup: Packet::new(), backend: 0, last_id: 0,
     };
     match client.request(false).await {
-        Ok(_) => Ok(client),
+        Ok(_) => { client.backend = client.decoder.backend; Ok(client) }
         Err(e) => Err(e),
     }
 }
@@ -66,35 +81,77 @@ impl Client {
         row.int4(0)
     }
 
-    pub async fn query<const N: usize>(&mut self, sql: &[u8; N], params: &Params) -> Result<Rows, Error> {
-        if let Err(e) = self.queue(Packet::query(sql, params)) { return Err(e); }
-        self.exchange(false, false).await
+    /// Ask PostgreSQL to infer the input types, then describe a named statement.
+    pub async fn prepare<const N: usize>(&mut self, sql: &[u8; N]) -> Result<Statement, Error> {
+        self.prepare_typed(sql, &[0u32; 0]).await
     }
 
-    pub async fn query_one<const N: usize>(&mut self, sql: &[u8; N], params: &Params) -> Result<Row, Error> {
+    pub async fn prepare_typed<const N: usize, const T: usize>(&mut self, sql: &[u8; N], types: &[u32; T])
+        -> Result<Statement, Error> {
+        self.prepare_inner(sql, types, 0).await
+    }
+
+    /// Explicitly release server resources before ending the session.
+    pub async fn close_statement(&mut self, statement: Statement) -> Result<(), Error> {
+        self.close_inner(statement, 0).await
+    }
+
+    /// Text-format results from one or more trusted SQL statements.
+    pub async fn simple_query<const N: usize>(&mut self, sql: &[u8; N])
+        -> Result<crate::SimpleQueryMessages, Error> {
+        if let Err(e) = self.queue(Packet::simple(sql)) { return Err(e); }
+        if let Err(e) = self.exchange(Exchange::Text, 0).await { return Err(e); }
+        Ok(self.decoder.messages.snapshot())
+    }
+
+    pub async fn query<S: ToStatement>(&mut self, sql: &S, params: &Params) -> Result<Rows, Error> {
+        if let Err(e) = self.queue(sql.bind(params, self.backend)) { return Err(e); }
+        self.exchange(Exchange::Query, 0).await
+    }
+
+    pub async fn query_one<S: ToStatement>(&mut self, sql: &S, params: &Params) -> Result<Row, Error> {
         match self.query(sql, params).await { Ok(rows) => rows.one(), Err(e) => Err(e) }
     }
 
-    pub async fn query_opt<const N: usize>(&mut self, sql: &[u8; N], params: &Params) -> Result<MaybeRow, Error> {
+    pub async fn query_opt<S: ToStatement>(&mut self, sql: &S, params: &Params) -> Result<MaybeRow, Error> {
         match self.query(sql, params).await { Ok(rows) => rows.optional(), Err(e) => Err(e) }
     }
 
-    pub async fn execute<const N: usize>(&mut self, sql: &[u8; N], params: &Params) -> Result<u64, Error> {
+    pub async fn execute<S: ToStatement>(&mut self, sql: &S, params: &Params) -> Result<u64, Error> {
         match self.query(sql, params).await { Ok(rows) => Ok(rows.rows_affected()), Err(e) => Err(e) }
     }
 
     /// Simple-query protocol. Use only trusted, static SQL. Discards rows.
     pub async fn batch_execute<const N: usize>(&mut self, sql: &[u8; N]) -> Result<(), Error> {
         if let Err(e) = self.queue(Packet::simple(sql)) { return Err(e); }
-        match self.exchange(true, false).await { Ok(_) => Ok(()), Err(e) => Err(e) }
+        match self.exchange(Exchange::Batch, 0).await { Ok(_) => Ok(()), Err(e) => Err(e) }
+    }
+
+    pub fn build_transaction(&mut self) -> TransactionBuilder<'_> {
+        TransactionBuilder::new(self)
     }
 
     pub async fn transaction(&mut self) -> Result<Transaction<'_>, Error> {
-        if self.in_transaction() && !self.guarded { return Err(Error::TransactionAborted); }
-        if let Err(e) = self.batch_execute(b"BEGIN").await { return Err(e); }
-        if self.status != b'T' { return Err(Error::TransactionAborted); }
-        self.guarded = true;
-        Ok(Transaction::new(self))
+        self.build_transaction().start().await
+    }
+
+    async fn prepare_inner<const N: usize, const T: usize>(&mut self, sql: &[u8; N], types: &[u32; T],
+        depth: usize) -> Result<Statement, Error> {
+        if self.backend == 0 || self.last_id == 4294967295 { return Err(Error::WrongConnection); }
+        let id = self.last_id + 1;
+        if let Err(e) = self.queue(Packet::prepare(sql, types, id)) { return Err(e); }
+        self.last_id = id;
+        match self.exchange(Exchange::Prepare, depth).await {
+            Ok(columns) => Ok(Statement { id, backend: self.backend, columns,
+                params: self.decoder.params, count: self.decoder.count }),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn close_inner(&mut self, statement: Statement, depth: usize) -> Result<(), Error> {
+        if statement.backend != self.backend { return Err(Error::WrongConnection); }
+        self.outbox = Packet::close(statement.id);
+        match self.exchange(Exchange::Close, depth).await { Ok(_) => Ok(()), Err(e) => Err(e) }
     }
 
     fn queue(&mut self, encoded: Result<Packet, Error>) -> Result<(), Error> {
@@ -104,15 +161,37 @@ impl Client {
         }
     }
 
-    async fn exchange(&mut self, simple: bool, guarded: bool) -> Result<Rows, Error> {
+    // An abandoned child transaction can leave locks and a failed SQL state.
+    // Roll back to the nearest abandoned savepoint before using its parent.
+    async fn restore(&mut self, depth: usize) -> Result<(), Error> {
         if !self.ready { return Err(Error::NotReady); }
-        if guarded && !self.guarded { return Err(Error::TransactionAborted); }
-        if !guarded && self.guarded {
-            self.decoder = Decoder::simple();
-            if let Err(e) = self.request(true).await { return Err(e); }
-            if self.guarded { return Err(Error::TransactionAborted); }
+        if depth > self.depth { return Err(Error::TransactionAborted); }
+        if self.depth == depth { return Ok(()); }
+        if depth == 0 {
+            self.cleanup = match Packet::simple(b"ROLLBACK") { Ok(p) => p, Err(e) => return Err(e) };
+        } else {
+            self.cleanup = Packet::savepoint(Savepoint::Rollback, &self.savepoints[depth], self.lengths[depth]);
         }
-        self.decoder = if simple { Decoder::simple() } else { Decoder::query() };
+        self.decoder = Decoder::simple();
+        if let Err(e) = self.request(true).await { return Err(e); }
+        if (depth == 0 && self.status != b'I') || (depth != 0 && self.status != b'T') {
+            return Err(Error::TransactionAborted);
+        }
+        self.depth = depth;
+        Ok(())
+    }
+
+    async fn exchange(&mut self, mode: Exchange, depth: usize) -> Result<Rows, Error> {
+        if let Err(e) = self.restore(depth).await { return Err(e); }
+        self.decoder = match mode {
+            Exchange::Batch => Decoder::simple(),
+            Exchange::Text => Decoder::text(),
+            Exchange::Close => Decoder::close(),
+            Exchange::Prepare => Decoder::prepare(),
+            Exchange::Query => {
+                if self.outbox.bytes[0] == b'B' { Decoder::prepared() } else { Decoder::query() }
+            }
+        };
         self.request(false).await
     }
 
@@ -121,7 +200,7 @@ impl Client {
         self.ready = false;
         let written = if rollback {
             // Keep the caller's queued request intact while cleaning up.
-            self.stream.write_all(b"Q\0\0\0\x0dROLLBACK\0", 14).await
+            self.stream.write_all(&self.cleanup.bytes, self.cleanup.used).await
         } else {
             self.stream.write_all(&self.outbox.bytes, self.outbox.used).await
         };
@@ -136,7 +215,7 @@ impl Client {
             match self.decoder.feed(&buf, n) {
                 Ok(ready) => if ready {
                     self.status = self.decoder.status();
-                    if self.status == b'I' { self.guarded = false; }
+                    if self.status == b'I' { self.depth = 0; }
                     self.ready = true;
                     return self.decoder.finish_rows();
                 },
@@ -144,5 +223,28 @@ impl Client {
             }
             rokio::task::yield_now().await;
         }
+    }
+}
+
+impl Client {
+    // Params always carries OIDs, so each typed method uses the single-round-trip path.
+    pub async fn query_typed<const N: usize>(&mut self, sql: &[u8; N], params: &Params)
+        -> Result<Rows, Error> {
+        self.query(sql, params).await
+    }
+
+    pub async fn query_typed_one<const N: usize>(&mut self, sql: &[u8; N], params: &Params)
+        -> Result<Row, Error> {
+        self.query_one(sql, params).await
+    }
+
+    pub async fn query_typed_opt<const N: usize>(&mut self, sql: &[u8; N], params: &Params)
+        -> Result<MaybeRow, Error> {
+        self.query_opt(sql, params).await
+    }
+
+    pub async fn execute_typed<const N: usize>(&mut self, sql: &[u8; N], params: &Params)
+        -> Result<u64, Error> {
+        self.execute(sql, params).await
     }
 }

@@ -1,0 +1,119 @@
+//! Simple protocol messages preserve statement boundaries and text values.
+use crate::{Error, Row, Rows};
+
+#[derive(Drop)]
+pub enum SimpleQueryMessage {
+    RowDescription(Rows),
+    Row(SimpleQueryRow),
+    CommandComplete(u64),
+}
+
+#[derive(Drop)]
+pub struct SimpleQueryRow {
+    row: Row,
+}
+
+impl SimpleQueryRow {
+    pub fn len(&self) -> usize { self.row.len() }
+    pub fn is_empty(&self) -> bool { self.row.is_empty() }
+    pub fn column_index<const N: usize>(&self, name: &[u8; N]) -> Result<usize, Error> {
+        self.row.column_index(name)
+    }
+    pub fn is_null(&self, column: usize) -> Result<bool, Error> { self.row.is_null(column) }
+    pub fn try_get<const N: usize>(&self, column: usize, out: &mut [u8; N]) -> Result<usize, Error> {
+        self.row.bytes(column, out)
+    }
+}
+
+/// Each DataRow points to its RowDescription in the same arena.
+#[derive(Drop)]
+pub struct SimpleQueryMessages {
+    bytes: [u8; 4096],
+    starts: [usize; 64],
+    descriptions: [usize; 64],
+    count: usize,
+    used: usize,
+    current: usize,
+    active: bool,
+}
+
+impl SimpleQueryMessages {
+    pub(crate) fn new() -> SimpleQueryMessages {
+        SimpleQueryMessages {
+            bytes: [0u8; 4096], starts: [0usize; 64], descriptions: [0usize; 64],
+            count: 0, used: 0, current: 0, active: false,
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> SimpleQueryMessages {
+        SimpleQueryMessages { bytes: self.bytes, starts: self.starts, descriptions: self.descriptions,
+            count: self.count, used: self.used, current: self.current, active: self.active }
+    }
+
+    pub fn len(&self) -> usize { self.count }
+    pub(crate) fn active(&self) -> bool { self.active }
+    pub fn is_empty(&self) -> bool { self.count == 0 }
+
+    pub(crate) fn push(&mut self, frame: &[u8; 4096], end: usize) -> Result<(), Error>
+        requires { end ≤ 4096 }
+    {
+        if frame[0] == b'I' && end != 5 { return Err(Error::Protocol(1)); }
+        if self.count == 64 { return Err(Error::Capacity(64)); }
+        if self.used + end > 4096 { return Err(Error::Capacity(4096)); }
+        if frame[0] == b'T' {
+            if self.active { return Err(Error::Protocol(0)); }
+            self.current = self.count;
+            self.active = true;
+        } else if frame[0] == b'D' {
+            if !self.active { return Err(Error::Protocol(0)); }
+            self.descriptions[self.count] = self.current;
+        } else {
+            self.active = false;
+        }
+        self.starts[self.count] = self.used;
+        self.count += 1;
+        let mut i = 0usize;
+        while i < end {
+            self.bytes[self.used] = frame[i];
+            self.used += 1;
+            i += 1;
+        }
+        // Validate field boundaries before treating the exchange as synchronized.
+        match self.get(self.count - 1) { Ok(_) => Ok(()), Err(e) => Err(e) }
+    }
+
+    fn copy(&self, index: usize, frame: &mut [u8; 4096]) -> usize
+        requires { index < self.count }
+    {
+        let start = self.starts[index];
+        let end = if index + 1 == self.count { self.used } else { self.starts[index + 1] };
+        let mut i = 0usize;
+        while i < end - start { frame[i] = self.bytes[start + i]; i += 1; }
+        i
+    }
+
+    pub fn get(&self, index: usize) -> Result<SimpleQueryMessage, Error> {
+        if index >= self.count { return Err(Error::RowCount(self.count)); }
+        let mut rows = Rows::new();
+        let mut frame = [0u8; 4096];
+        if self.bytes[self.starts[index]] == b'D' {
+            let column_end = self.copy(self.descriptions[index], &mut frame);
+            if let Err(e) = rows.describe(&frame, column_end, 0) { return Err(e); }
+            let row_end = self.copy(index, &mut frame);
+            if let Err(e) = rows.append(&frame, row_end) { return Err(e); }
+            return match rows.get(0) {
+                Ok(row) => Ok(SimpleQueryMessage::Row(SimpleQueryRow { row })),
+                Err(e) => Err(e),
+            };
+        }
+        let end = self.copy(index, &mut frame);
+        if frame[0] == b'T' {
+            if let Err(e) = rows.describe(&frame, end, 0) { return Err(e); }
+            return Ok(SimpleQueryMessage::RowDescription(rows));
+        }
+        if frame[0] == b'C' {
+            if let Err(e) = rows.complete(&frame, end) { return Err(e); }
+        }
+        Ok(SimpleQueryMessage::CommandComplete(rows.rows_affected()))
+    }
+}

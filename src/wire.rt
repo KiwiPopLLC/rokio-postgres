@@ -1,6 +1,6 @@
 //! PostgreSQL v3 framing. This module does no I/O.
 use crate::{Rows, Params};
-use crate::packet::Packet;
+pub use crate::packet::Packet;
 
 /// Linux errors retain their negative errno. Query and frame offsets start at zero.
 #[derive(Drop)]
@@ -16,6 +16,8 @@ pub enum Error {
     Capacity(usize),
     Column(usize),
     UnknownColumn,
+    ParameterCount(usize),
+    WrongConnection,
     RowCount(usize),
     WrongType(u32),
     Null(usize),
@@ -84,7 +86,7 @@ fn sqlstate(bytes: &[u8; 4096], end: usize) -> Result<[u8; 5], Error>
 }
 
 #[derive(Drop)]
-enum Phase { Auth, Startup, Parse, Bind, Describe, Row, Command, Simple, Sync, Failed, Done }
+enum Phase { Auth, Startup, Parse, Prepare, Params, Columns, Close, Bind, Describe, Row, Command, Simple, Sync, Failed, Done }
 
 /// Incremental decoder for one startup or one extended-query exchange.
 /// Consume the exchange only after feed reports ReadyForQuery.
@@ -95,7 +97,12 @@ pub struct Decoder {
     target: usize,
     phase: Phase,
     rows: Rows,
+    capture: bool,
+    pub(crate) messages: crate::SimpleQueryMessages,
     status: u8,
+    pub(crate) backend: u32,
+    pub(crate) params: [u32; 16],
+    pub(crate) count: usize,
     startup: bool,
     overflow: usize,
     failed: bool,
@@ -106,6 +113,8 @@ impl Decoder {
     fn begin(phase: Phase) -> Decoder {
         Decoder {
             frame: [0u8; 4096], used: 0, target: 5, phase,
+            backend: 0, count: 0, params: [0u32; 16],
+            messages: crate::SimpleQueryMessages::new(), capture: false,
             rows: Rows::new(), status: 0, startup: false, overflow: 0, failed: false, code: [0u8; 5],
         }
     }
@@ -115,6 +124,15 @@ impl Decoder {
         d.startup = true;
         d
     }
+    pub fn prepare() -> Decoder { Decoder::begin(Phase::Prepare) }
+    pub fn close() -> Decoder { Decoder::begin(Phase::Close) }
+    pub fn prepared() -> Decoder { Decoder::begin(Phase::Bind) }
+    pub(crate) fn text() -> Decoder {
+        let mut decoder = Decoder::simple();
+        decoder.capture = true;
+        decoder
+    }
+
     pub fn simple() -> Decoder { Decoder::begin(Phase::Simple) }
     pub fn status(&self) -> u8 { self.status }
     pub fn query() -> Decoder { Decoder::begin(Phase::Parse) }
@@ -182,7 +200,9 @@ impl Decoder {
             match &self.phase {
                 Phase::Startup => {}
                 Phase::Sync => {}
-                Phase::Simple => {}
+                Phase::Simple => {
+                    if self.overflow == 0 && self.messages.active() { return Err(Error::Protocol(0)); }
+                }
                 Phase::Failed => {}
                 _ => return Err(Error::Protocol(0)),
             }
@@ -198,7 +218,37 @@ impl Decoder {
                 self.phase = Phase::Startup;
             }
             Phase::Startup => {
-                if tag != b'K' { return Err(Error::Protocol(0)); }
+                if tag != b'K' || size != 13 { return Err(Error::Protocol(0)); }
+                self.backend = integer(&self.frame, 5);
+            }
+            Phase::Prepare => {
+                if tag != b'1' || size != 5 { return Err(Error::Protocol(0)); }
+                self.phase = Phase::Params;
+            }
+            Phase::Params => {
+                if tag != b't' || size < 7 { return Err(Error::Protocol(0)); }
+                let count = self.frame[5] as usize * 256 + self.frame[6] as usize;
+                if size != 7 + count * 4 { return Err(Error::Protocol(5)); }
+                if count > 16 { return Err(Error::Capacity(16)); }
+                let mut i = 0usize;
+                while i < count {
+                    self.params[i] = integer(&self.frame, 7 + 4 * i);
+                    i += 1;
+                }
+                self.count = count;
+                self.phase = Phase::Columns;
+            }
+            Phase::Columns => {
+                if tag == b'T' {
+                    if let Err(e) = self.rows.describe(&self.frame, size, 0) { return Err(e); }
+                } else if tag != b'n' || size != 5 {
+                    return Err(Error::Protocol(0));
+                }
+                self.phase = Phase::Sync;
+            }
+            Phase::Close => {
+                if tag != b'3' || size != 5 { return Err(Error::Protocol(0)); }
+                self.phase = Phase::Sync;
             }
             Phase::Parse => {
                 if tag != b'1' || size != 5 { return Err(Error::Protocol(0)); }
@@ -212,7 +262,7 @@ impl Decoder {
                 if tag == b'n' && size == 5 {
                     self.phase = Phase::Command;
                 } else if tag == b'T' {
-                    if let Err(e) = self.rows.describe(&self.frame, size) { return Err(e); }
+                    if let Err(e) = self.rows.describe(&self.frame, size, 1) { return Err(e); }
                     self.phase = Phase::Row;
                 } else {
                     return Err(Error::Protocol(0));
@@ -241,9 +291,16 @@ impl Decoder {
                 self.phase = Phase::Sync;
             }
             Phase::Simple => {
-                // batch_execute discards every row, including text-format results.
+                // batch_execute discards text results. simple_query retains the messages.
                 if tag != b'T' && tag != b'D' && tag != b'C' && tag != b'I' {
                     return Err(Error::Protocol(0));
+                }
+                if self.capture && self.overflow == 0 {
+                    match self.messages.push(&self.frame, size) {
+                        Ok(()) => {}
+                        Err(Error::Capacity(n)) => self.overflow = n,
+                        Err(e) => return Err(e),
+                    }
                 }
             }
             _ => return Err(Error::Protocol(0)),

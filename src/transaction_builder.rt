@@ -1,0 +1,50 @@
+//! Transaction characteristics are restricted to protocol-independent enumerations.
+use crate::{Client, Error, Transaction};
+use crate::packet::Packet;
+
+#[derive(Drop)]
+pub enum IsolationLevel { ReadUncommitted, ReadCommitted, RepeatableRead, Serializable }
+
+#[derive(Drop)]
+pub struct TransactionBuilder<'a> {
+    client: &'a mut Client,
+    level: u8,
+    access: u8,
+    deferrable: u8,
+}
+
+impl<'a> TransactionBuilder<'a> {
+    pub(crate) fn new(client: &'a mut Client) -> TransactionBuilder<'a> {
+        TransactionBuilder { client, level: 0, access: 0, deferrable: 0 }
+    }
+
+    pub fn isolation_level(mut self, level: IsolationLevel) -> TransactionBuilder<'a> {
+        self.level = match level {
+            IsolationLevel::ReadUncommitted => 1,
+            IsolationLevel::ReadCommitted => 2,
+            IsolationLevel::RepeatableRead => 3,
+            IsolationLevel::Serializable => 4,
+        };
+        self
+    }
+
+    pub fn read_only(mut self, value: bool) -> TransactionBuilder<'a> {
+        self.access = if value { 1 } else { 2 };
+        self
+    }
+
+    pub fn deferrable(mut self, value: bool) -> TransactionBuilder<'a> {
+        self.deferrable = if value { 1 } else { 2 };
+        self
+    }
+
+    pub async fn start(self) -> Result<Transaction<'a>, Error> {
+        let client = self.client;
+        if client.in_transaction() && client.depth == 0 { return Err(Error::TransactionAborted); }
+        client.outbox = Packet::begin(self.level, self.access, self.deferrable);
+        if let Err(e) = client.exchange(crate::Exchange::Batch, 0).await { return Err(e); }
+        if client.status != b'T' { return Err(Error::TransactionAborted); }
+        client.depth = 1;
+        Ok(Transaction::new(client, 1))
+    }
+}

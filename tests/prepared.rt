@@ -1,0 +1,63 @@
+use rokio_postgres::{Client, Error, Params, types};
+
+async fn reuse(client: &mut Client, other: &mut Client) -> u8 {
+    let stmt = match client.prepare(b"SELECT $1::int4 + 1 AS answer").await {
+        Ok(s) => s, Err(_) => return 121,
+    };
+    if stmt.param_count() != 1 || stmt.params()[0] != types::INT4 || stmt.columns() != 1 {
+        return 122;
+    }
+    let mut name = [0u8; 6];
+    match stmt.column_name(0, &mut name) { Ok(6) => {} _ => return 123, }
+    if name[0] != b'a' || name[5] != b'r' { return 124; }
+    match stmt.column_type(0) { Ok(23) => {} _ => return 125, }
+    let mut p = Params::new();
+    match client.query(&stmt, &p).await {
+        Err(Error::ParameterCount(1)) => {} _ => return 126,
+    }
+    if let Err(_) = p.text(b"123") { return 127; }
+    match client.query(&stmt, &p).await { Err(Error::WrongType(23)) => {} _ => return 128, }
+    p.clear();
+    if let Err(_) = p.int4(41) { return 129; }
+    match other.query(&stmt, &p).await { Err(Error::WrongConnection) => {} _ => return 130, }
+    let row = match client.query_one(&stmt, &p).await { Ok(r) => r, Err(_) => return 131 };
+    match row.int4(0) { Ok(42) => {} _ => return 132, }
+    p.clear();
+    if let Err(_) = p.int4(9) { return 133; }
+    let row = match client.query_one(&stmt, &p).await { Ok(r) => r, Err(_) => return 134 };
+    match row.int4(0) { Ok(10) => {} _ => return 135, }
+    if let Err(_) = client.close_statement(stmt).await { return 136; }
+    0
+}
+
+async fn typed(client: &mut Client) -> u8 {
+    let mut tx = match client.transaction().await { Ok(tx) => tx, Err(_) => return 137 };
+    let stmt = match tx.prepare_typed(b"SELECT $1", &[types::INT8]).await {
+        Ok(s) => s, Err(_) => return 138,
+    };
+    if stmt.params()[0] != types::INT8 { return 139; }
+    let mut p = Params::new();
+    if let Err(_) = p.int8(9876543210) { return 140; }
+    let row = match tx.query_one(&stmt, &p).await { Ok(r) => r, Err(_) => return 141 };
+    match row.int8(0) { Ok(9876543210) => {} _ => return 142, }
+    if let Err(_) = tx.close_statement(stmt).await { return 143; }
+    if let Err(_) = tx.commit().await { return 144; }
+    p.clear();
+    let row = match client.query_one(b"SELECT count(*) FROM pg_prepared_statements", &p).await {
+        Ok(r) => r, Err(_) => return 145,
+    };
+    match row.int8(0) { Ok(0) => 0, _ => 146 }
+}
+
+pub fn run(port: u16) -> u8 {
+    let mut first = match rokio::block_on(Client::connect_loopback(port)) {
+        Ok(Ok(c)) => c, _ => return 147,
+    };
+    let mut second = match rokio::block_on(Client::connect_loopback(port)) {
+        Ok(Ok(c)) => c, _ => return 148,
+    };
+    match rokio::block_on(reuse(&mut first, &mut second)) {
+        Ok(0) => {} Ok(n) => return n, _ => return 149,
+    }
+    match rokio::block_on(typed(&mut first)) { Ok(n) => n, _ => 150 }
+}
