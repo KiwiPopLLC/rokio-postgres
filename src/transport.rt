@@ -1,0 +1,122 @@
+//! Transport adapter for separately linked TLS providers.
+use rokio::net::{SocketAddr, TcpStream};
+use crate::{Config, Error, Packet};
+
+#[derive(Copy, Drop)]
+pub enum Security {
+    Plain,
+    Tls {
+        name: [u8; 256], ca: [u8; 512],
+        start: fn(u32, &[u8; 256], &[u8; 512]) -> Result<Session, Error>,
+    },
+}
+
+pub struct Session {
+    state: *mut u8,
+    step: unsafe fn(*mut u8, u8, *mut u8, usize) -> isize,
+    free: unsafe fn(*mut u8),
+}
+
+impl Session {
+    /// Safety: state is uniquely owned. step handles handshake (0), read
+    /// (1) or write (2), never retains the buffer or mutates a write
+    /// source, and returns a count, -11 for read or -115 for write.
+    /// free must release state exactly once without closing the borrowed fd.
+    pub unsafe fn new(state: *mut u8, step: unsafe fn(*mut u8, u8, *mut u8, usize) -> isize,
+        free: unsafe fn(*mut u8)) -> Session {
+        Session { state, step, free }
+    }
+
+    async fn drive(&mut self, tcp: &mut TcpStream, op: u8, buf: *mut u8, n: usize) -> Result<usize, isize> {
+        loop {
+            // The caller keeps buf valid until completion or cancellation.
+            let result = unsafe { (self.step)(self.state, op, buf, n) };
+            if result == -11 {
+                if let Err(e) = tcp.readable().await { return Err(e); }
+            } else if result == -115 {
+                if let Err(e) = tcp.writable().await { return Err(e); }
+            } else if result < 0 { return Err(result); }
+            else { return Ok(result as usize); }
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // No outstanding step can survive the exclusive borrow.
+        unsafe { (self.free)(self.state); }
+    }
+}
+
+#[derive(Drop)]
+pub struct Transport(Inner);
+
+#[derive(Drop)]
+enum Inner {
+    Plain(TcpStream),
+    Encrypted(Session, TcpStream, Security),
+}
+
+impl Transport {
+    pub(crate) fn security(&self) -> Security {
+        match &self.0 { Inner::Plain(_) => Security::Plain, Inner::Encrypted(_, _, s) => *s }
+    }
+
+    pub async fn open(addr: SocketAddr, security: Security) -> Result<Self, Error> {
+        let mut tcp = match TcpStream::connect(addr).await { Ok(s) => s, Err(e) => return Err(Error::Io(e)) };
+        match &security {
+            Security::Plain => Ok(Transport(Inner::Plain(tcp))),
+            Security::Tls { name, ca, start } => {
+                let request = [0u8,0,0,8,4,210,22,47];
+                if let Err(e) = tcp.write_all(&request, 8).await { return Err(Error::Io(e)); }
+                let mut answer = [0u8; 1];
+                match tcp.read(&mut answer).await {
+                    Ok(1) => if answer[0] != b'S' { return Err(Error::Tls); },
+                    Err(e) => return Err(Error::Io(e)),
+                    _ => return Err(Error::Tls),
+                }
+                let mut session = match start(tcp.as_raw_fd(), name, ca) {
+                    Ok(v) => v, Err(e) => return Err(e),
+                };
+                match session.drive(&mut tcp, 0, 0 as *mut u8, 0).await {
+                    Ok(1) => {}, _ => return Err(Error::Tls),
+                }
+                Ok(Transport(Inner::Encrypted(session, tcp, security)))
+            }
+        }
+    }
+
+    pub async fn startup(&mut self, config: &Config) -> Result<(), Error> {
+        let packet = Packet::startup(config);
+        match self.write_all(&packet.bytes, packet.used).await {
+            Ok(()) => Ok(()), Err(e) => Err(Error::Io(e)),
+        }
+    }
+
+    pub async fn read<const N: usize>(&mut self, buf: &mut [u8; N]) -> Result<usize, isize> {
+        match &mut self.0 {
+            Inner::Plain(tcp) => tcp.read(buf).await,
+            Inner::Encrypted(session, tcp, _) => {
+                session.drive(tcp, 1, &raw mut *buf as *mut u8, N).await
+            }
+        }
+    }
+
+    pub async fn write_all<const N: usize>(&mut self, buf: &[u8; N], len: usize) -> Result<(), isize> {
+        if len > N { return Err(-22); }
+        match &mut self.0 {
+            Inner::Plain(tcp) => tcp.write_all(buf, len).await,
+            Inner::Encrypted(session, tcp, _) => {
+                let mut i = 0usize;
+                while i < len {
+                    let data = &raw const buf[i] as *mut u8;
+                    match session.drive(tcp, 2, data, len - i).await {
+                        Ok(n) => if n == 0 || n > len - i { return Err(-32); } else { i += n; },
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}

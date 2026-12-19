@@ -10,6 +10,15 @@ pub struct Packet {
 impl Packet {
     pub(crate) fn new() -> Packet { Packet { bytes: [0u8; 4096], used: 0 } }
 
+    pub(crate) fn password(secret: &crate::config::Name) -> Packet {
+        let mut packet = Packet::new();
+        packet.byte(b'p');
+        packet.int(5 + secret.len as u32);
+        packet.raw(&secret.bytes, secret.len);
+        packet.byte(0);
+        packet
+    }
+
     fn byte(&mut self, b: u8) {
         self.bytes[self.used] = b;
         self.used += 1;
