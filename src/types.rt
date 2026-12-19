@@ -454,3 +454,53 @@ impl SqlType for Uuid { fn oid() -> u32 { UUID } }
 impl ToSql for Uuid {
     fn to_sql(&self, p: &mut Params) -> Result<(), Error> { p.raw(UUID, &self.bytes, 16) }
 }
+
+pub const TIMESTAMP: u32 = 1114;
+pub const TIMESTAMPTZ: u32 = 1184;
+
+const PG_EPOCH_NANOS: i128 = 946684800000000000;
+const MIN_NANOS: i128 = PG_EPOCH_NANOS - 9223372036854775808i128 * 1000 - 999;
+const MAX_NANOS: i128 = PG_EPOCH_NANOS + 9223372036854775807i128 * 1000 + 999;
+
+pub(crate) fn timestamp_type(oid: u32) -> bool { oid == TIMESTAMP || oid == TIMESTAMPTZ }
+
+/// UTC time at PostgreSQL precision. Negative Unix times precede 1970.
+#[derive(Drop)]
+pub struct SystemTime { micros: i64 }
+
+impl SystemTime {
+    pub fn from_unix_nanos(nanos: i128) -> Result<Self, Error> {
+        // Bound the subtraction first. Values within 999 ns of either
+        // extreme truncate to that extreme, just as with Duration.
+        if nanos < MIN_NANOS || nanos > MAX_NANOS {
+            return Err(Error::TimestampOutOfRange);
+        }
+        let micros = (nanos - PG_EPOCH_NANOS) / 1000i128;
+        Ok(SystemTime { micros: micros as i64 })
+    }
+    pub fn unix_nanos(&self) -> i128 { self.micros as i128 * 1000i128 + PG_EPOCH_NANOS }
+}
+
+impl SqlType for SystemTime { fn oid() -> u32 { TIMESTAMPTZ } }
+impl ToSql for SystemTime {
+    fn to_sql(&self, p: &mut Params) -> Result<(), Error> { p.timestamptz(self) }
+}
+impl Params {
+    pub fn timestamp(&mut self, value: &SystemTime) -> Result<(), Error> {
+        self.number(TIMESTAMP, 8, value.micros)
+    }
+    pub fn timestamptz(&mut self, value: &SystemTime) -> Result<(), Error> {
+        self.number(TIMESTAMPTZ, 8, value.micros)
+    }
+}
+impl FromSql for SystemTime {
+    fn accepts(oid: u32) -> bool { timestamp_type(oid) }
+    fn from_sql(row: &crate::Row, column: usize) -> Result<Self, Error> {
+        let oid = match row.column_type(column) { Ok(v) => v, Err(e) => return Err(e) };
+        if !Self::accepts(oid) { return Err(Error::WrongType(oid)); }
+        match row.number(column, oid, 8) {
+            Ok(micros) => Ok(SystemTime { micros }),
+            Err(e) => Err(e),
+        }
+    }
+}

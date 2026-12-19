@@ -25,6 +25,7 @@ pub enum Error {
     Null(usize),
     TransactionAborted,
     InvalidConfig(usize),
+    TimestampOutOfRange,
     JsonVersion(u8),
     JsonData(usize),
 }

@@ -5,6 +5,7 @@ use rokio_postgres::error::SqlState;
 use rokio_postgres::{Client, Config, Error, MaybeRow, Params, types};
 
 async fn typed(client: &mut Client) -> u8 {
+    let dates = timestamps(client).await; if dates != 0 { return dates; }
     let ips = addresses(client).await; if ips != 0 { return ips; }
     let chars = characters(client).await; if chars != 0 { return chars; }
     let rc = variable_arrays(client).await;
@@ -433,5 +434,55 @@ async fn addresses(client: &mut Client) -> u8 {
     match r.bytes(8, &mut text) { Ok(36) => {}, _ => return 147 }
     i = 0;
     while i < 36 { if text[i] != b"00010203-0405-0607-0809-0a0b0c0d0eff"[i] { return 148; } i += 1; }
+    0
+}
+
+async fn timestamps(client: &mut Client) -> u8 {
+    use types::SystemTime;
+    let epoch = 946684800000000000i128;
+    let min = -9222425352054775808000i128;
+    let max = 9224318721654775807000i128;
+    match SystemTime::from_unix_nanos(min - 1000) { Err(Error::TimestampOutOfRange) => {}, _ => return 147 }
+    match SystemTime::from_unix_nanos(max + 1000) { Err(Error::TimestampOutOfRange) => {}, _ => return 148 }
+    match SystemTime::from_unix_nanos(min - 999) {
+        Ok(v) => if v.unix_nanos() != min { return 177; }, _ => return 178,
+    }
+    match SystemTime::from_unix_nanos(max + 999) {
+        Ok(v) => if v.unix_nanos() != max { return 179; }, _ => return 180,
+    }
+    let a = match SystemTime::from_unix_nanos(-123456789) { Ok(v) => v, _ => return 149 };
+    let b = match SystemTime::from_unix_nanos(epoch + 1999) { Ok(v) => v, _ => return 150 };
+    let d = match SystemTime::from_unix_nanos(epoch - 999) { Ok(v) => v, _ => return 151 };
+    let missing: core::Option<SystemTime> = None;
+    let mut p = Params::new();
+    if let Err(_) = p.push(&a) { return 152; }
+    if let Err(_) = p.push(&b) { return 153; }
+    if let Err(_) = p.push(&d) { return 154; }
+    if let Err(_) = p.push(&missing) { return 155; }
+    let stmt = match client.prepare(b"SELECT $1::timestamp, $2::timestamptz, $3::timestamp, $4::timestamptz, '1970-01-01 03:00:00+03'::timestamptz, '1969-12-31 23:59:59.876544'::timestamp, NULL::bigint, '-infinity'::timestamp, 'infinity'::timestamptz").await {
+        Ok(s) => s, _ => return 156,
+    };
+    let r = match client.query_one(&stmt, &p).await { Ok(r) => r, _ => return 157 };
+    let expected = [-123456000i128, epoch + 1000, epoch, 0, 0, -123456000, 0, min, max];
+    let mut i = 0usize;
+    while i < 9 {
+        if i != 3 && i != 6 {
+            match r.try_get::<SystemTime>(i) {
+                Ok(v) => if v.unix_nanos() != expected[i] { return 158 + i as u8; },
+                _ => return 167,
+            }
+        }
+        i += 1;
+    }
+    match r.try_get::<core::Option<SystemTime>>(3) { Ok(None) => {}, _ => return 168 }
+    match r.try_get::<SystemTime>(3) { Err(Error::Null(3)) => {}, _ => return 169 }
+    match r.try_get::<core::Option<SystemTime>>(6) { Err(Error::WrongType(20)) => {}, _ => return 170 }
+    if let Err(_) = client.close_statement(stmt).await { return 171; }
+    p.clear();
+    if let Err(_) = p.timestamp(&a) { return 172; }
+    if let Err(_) = p.push(&b) { return 173; }
+    let r = match client.query_one(b"SELECT $1, $2", &p).await { Ok(r) => r, _ => return 174 };
+    match r.column_type(0) { Ok(1114) => {}, _ => return 175 }
+    match r.column_type(1) { Ok(1184) => {}, _ => return 176 }
     0
 }

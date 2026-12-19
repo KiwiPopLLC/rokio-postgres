@@ -477,3 +477,21 @@ writes use full host masks and reads discard the prefix length. Select
 is rejected. `types::Uuid::from_bytes` and `as_bytes` use 16 bytes in wire
 order. Both types support `Params::push`, `Row::try_get` and nullable
 scalars. Array codecs and textual parsing are outside these adapters.
+
+### Timestamps
+
+`types::SystemTime::from_unix_nanos(i128)` takes signed nanoseconds from
+1970-01-01 UTC. `unix_nanos()` returns the stored instant. Construction
+truncates fractions of a microsecond toward 2000-01-01 UTC, matching
+[postgres-types](https://github.com/rust-postgres/rust-postgres/blob/master/postgres-types/src/lib.rs)
+on the wire. Values outside the signed 64-bit microsecond range after
+truncation return `Error::TimestampOutOfRange`. PostgreSQL interprets
+the two extreme values as negative and positive infinity. The adapter
+exposes their numeric values. The server validates the finite date range.
+
+`Params::push` defaults to TIMESTAMPTZ. Use `params.timestamp(&value)`
+for TIMESTAMP without time zone. Both share a binary representation,
+so prepared statements accept either binding. `Row::try_get` reads both
+into `SystemTime` or `core::Option<SystemTime>`. A timestamp without
+time zone is interpreted as UTC. The adapter has no local time zone
+or calendar API. See [the live timestamp checks](tests/advanced.rt).
