@@ -5,6 +5,7 @@ use rokio_postgres::error::SqlState;
 use rokio_postgres::{Client, Config, Error, MaybeRow, Params, types};
 
 async fn typed(client: &mut Client) -> u8 {
+    let masks = networks(client).await; if masks != 0 { return masks; }
     let extra = crate::extended::run(client).await; if extra != 0 { return extra; }
     let vectors = typed_arrays(client).await; if vectors != 0 { return vectors; }
     let dates = timestamps(client).await; if dates != 0 { return dates; }
@@ -602,4 +603,54 @@ async fn numeric_hosts(port: u16) -> u8 {
     cfg.port(port);
     let mut client = match cfg.connect().await { Ok(c) => c, _ => return 227 };
     match client.check_connection().await { Ok(()) => 0, _ => 228 }
+}
+
+async fn networks(client: &mut Client) -> u8 {
+    use types::{IpAddr, IpInet, IpCidr};
+    let host = match IpInet::new(IpAddr::V4([192, 0, 2, 159]), 25) { Ok(v) => v, _ => return 160 };
+    let addr = IpAddr::V6([32, 1, 13, 184, 0, 0, 0, 0, 128, 0, 0, 0, 0, 0, 0, 0]);
+    let net = match IpCidr::new(addr, 65) { Ok(v) => v, _ => return 161 };
+    let other = match IpInet::new(addr, 32) { Ok(v) => v, _ => return 162 };
+    let subnet = match IpCidr::new(IpAddr::V4([192, 0, 2, 128]), 25) { Ok(v) => v, _ => return 163 };
+    let mut p = Params::new();
+    if let Err(_) = p.push(&host) { return 164; }
+    if let Err(_) = p.push(&net) { return 165; }
+    if let Err(_) = p.push(&[host, other]) { return 166; }
+    if let Err(_) = p.push(&[Some(net), None, Some(subnet)]) { return 167; }
+    let missing: core::Option<IpCidr> = None;
+    if let Err(_) = p.push(&missing) { return 168; }
+    if let Err(_) = p.push(&[None, Some(host)]) { return 169; }
+    if let Err(_) = p.push(&[net, subnet]) { return 170; }
+    let stmt = match client.prepare(b"SELECT $1::inet,$2::cidr,$3::inet[],$4::cidr[],$5::cidr,$6::inet[],masklen($1),masklen($2),network($1),$2::inet,'::/0'::cidr,$7::cidr[]").await {
+        Ok(v) => v, _ => return 171,
+    };
+    let r = match client.query_one(&stmt, &p).await { Ok(v) => v, _ => return 172 };
+    if let Err(_) = client.close_statement(stmt).await { return 173; }
+    let a = match r.try_get::<IpInet>(0) { Ok(v) => v, _ => return 174 };
+    match a.address() { IpAddr::V4(v) => if v[3] != 159 || a.network_length() != 25 { return 175; }, _ => return 176 }
+    let b = match r.try_get::<IpCidr>(1) { Ok(v) => v, _ => return 177 };
+    match b.first_address() { IpAddr::V6(v) => if v[8] != 128 || b.network_length() != 65 { return 178; }, _ => return 179 }
+    let ips = match r.try_get::<[IpInet; 2]>(2) { Ok(v) => v, _ => return 180 };
+    if ips[0].network_length() != 25 || ips[1].network_length() != 32 { return 181; }
+    let mut nets = [None, None, None];
+    if let Err(_) = r.nullable_cidr_array(3, &mut nets) { return 182; }
+    match &nets[2] { Some(v) => if v.network_length() != 25 { return 183; }, _ => return 184 }
+    if let Some(_) = &nets[1] { return 185; }
+    match r.try_get::<core::Option<IpCidr>>(4) { Ok(None) => {}, _ => return 186 }
+    let mut hosts = [None, None];
+    if let Err(_) = r.nullable_ip_inet_array(5, &mut hosts) { return 187; }
+    match &hosts[1] { Some(v) => if v.network_length() != 25 { return 188; }, _ => return 189 }
+    match r.try_get::<i32>(6) { Ok(25) => {}, _ => return 190 }
+    match r.try_get::<i32>(7) { Ok(65) => {}, _ => return 191 }
+    match r.try_get::<IpCidr>(8) {
+        Ok(v) => match v.first_address() { IpAddr::V4(ip) => if ip[3] != 128 { return 192; }, _ => return 193 },
+        _ => return 194,
+    }
+    match r.try_get::<IpInet>(9) { Ok(v) => if v.network_length() != 65 { return 195; }, _ => return 196 }
+    match r.try_get::<IpCidr>(10) { Ok(v) => if v.network_length() != 0 { return 197; }, _ => return 198 }
+    let both = match r.try_get::<[IpCidr; 2]>(11) { Ok(v) => v, _ => return 199 };
+    if both[0].network_length() != 65 || both[1].network_length() != 25 { return 200; }
+    match r.try_get::<IpInet>(1) { Err(Error::WrongType(650)) => {}, _ => return 201 }
+    match r.try_get::<IpCidr>(0) { Err(Error::WrongType(869)) => {}, _ => return 202 }
+    0
 }

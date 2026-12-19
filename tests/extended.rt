@@ -120,6 +120,12 @@ fn rejects<T: rokio_postgres::types::FromSql + Drop, const N: usize>(oid: u32, v
 }
 
 pub fn invalid() -> u8 {
+    use rokio_postgres::types::{IpCidr, IpInet, CIDR, INET};
+    if !rejects::<IpCidr, 8>(CIDR, &[2,24,1,4,192,0,2,1]) { return 161; }
+    if !rejects::<IpInet, 8>(INET, &[2,33,0,4,192,0,2,1]) { return 162; }
+    if !rejects::<IpInet, 8>(INET, &[3,32,0,16,192,0,2,1]) { return 163; }
+    if !rejects::<IpCidr, 8>(CIDR, &[2,24,1,3,192,0,2,0]) { return 164; }
+    if !rejects::<IpInet, 7>(INET, &[2,24,0,4,192,0,2]) { return 165; }
     use rokio_postgres::types::{POINT, BOX, PATH, MACADDR, BIT, VARBIT};
     if !rejects::<Point, 15>(POINT, &[0u8; 15]) { return 151; }
     if !rejects::<Rect, 33>(BOX, &[0u8; 33]) { return 152; }

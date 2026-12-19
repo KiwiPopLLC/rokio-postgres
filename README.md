@@ -548,18 +548,28 @@ Query notice collection defaults to off. When enabled, notices share the
 a terminal capacity error. Disabling collection leaves existing messages
 available. See [the notice and fragmented-read tests](tests/notify.rt).
 
-### INET and UUID
+### INET, CIDR and UUID
 
-`types::IpAddr::V4([u8; 4])` and `V6([u8; 16])` use network order.
-Like [postgres-types](https://github.com/rust-postgres/rust-postgres/blob/master/postgres-types/src/lib.rs),
-writes use full host masks and reads discard the prefix length. Select
-`masklen(address)` separately to retain it. CIDR has a different OID and
-is rejected. `types::Uuid::from_bytes` and `as_bytes` use 16 bytes in wire
-order. Both types support `Params::push`, `Row::try_get` and nullable
-scalars. Fixed-length arrays use `[IpAddr; N]` and `[Uuid; N]`. IPv4 and
-IPv6 may share a single array. For nullable elements bind an array of
-options and read with `row.nullable_inet_array` or
-`row.nullable_uuid_array`. Textual parsing is outside these adapters.
+Use `types::IpAddr::V4([u8; 4])` and `V6([u8; 16])` in network order.
+As in postgres-types, plain IpAddr writes a full host mask and discards
+the INET prefix on read. To retain the prefix, use one of these adapters.
+
+* `types::IpInet::new(addr, prefix)` accepts INET hosts. Read back
+  `address()` and `network_length()`.
+* `types::IpCidr::new(addr, prefix)` accepts CIDR networks. It returns
+  `Error::HostBitsSet` when any bit outside the prefix is set. Read back
+  `first_address()` and `network_length()`.
+
+Both return `Error::InvalidPrefix(prefix)` above 32 bits for IPv4 or 128
+for IPv6. INET and CIDR use distinct OIDs. Cast explicitly in SQL to
+convert between them. UUID uses `types::Uuid::from_bytes` and `as_bytes`
+with 16 bytes in wire order.
+
+All four types support `Params::push`, `Row::try_get`, nullable scalars
+and fixed-length arrays. IPv4 and IPv6 can share an array. For nullable
+elements bind an array of options and read with `nullable_inet_array`
+(IpAddr), `nullable_ip_inet_array` (IpInet), `nullable_cidr_array` or
+`nullable_uuid_array`. These adapters use binary values only.
 
 ### Geometry, MAC addresses and bit strings
 

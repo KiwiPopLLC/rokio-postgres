@@ -26,6 +26,8 @@ pub enum Error {
     TransactionAborted,
     InvalidConfig(usize),
     TimestampOutOfRange,
+    InvalidPrefix(u8),
+    HostBitsSet,
     JsonVersion(u8),
     JsonData(usize),
 }

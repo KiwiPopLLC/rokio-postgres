@@ -473,28 +473,57 @@ nullable_array!(nullable_inet_array, types::IpAddr, types::INET_ARRAY, types::IN
 nullable_array!(nullable_uuid_array, types::Uuid, types::UUID_ARRAY, types::UUID);
 nullable_array!(nullable_timestamp_array, types::SystemTime, types::TIMESTAMPTZ_ARRAY, types::TIMESTAMPTZ);
 
+nullable_array!(nullable_ip_inet_array, types::IpInet, types::INET_ARRAY, types::INET);
+nullable_array!(nullable_cidr_array, types::IpCidr, types::CIDR_ARRAY, types::CIDR);
+
+fn network(row: &Row, column: usize, oid: u32) -> Result<(types::IpAddr, u8), Error> {
+    let n = match row.size(column) { Ok(n) => n, Err(e) => return Err(e) };
+    if row.oids[column] != oid { return Err(Error::WrongType(row.oids[column])); }
+    let at = row.fields[column] + 4;
+    if n != 8 && n != 20 { return Err(Error::Protocol(at)); }
+    let family = row.bytes[at];
+    let mask = row.bytes[at + 1];
+    let len = row.bytes[at + 3];
+    let mut i = 0usize;
+    if family == 2 && n == 8 && mask <= 32 && len == 4 {
+        let mut addr = [0u8; 4];
+        while i < 4 { addr[i] = row.bytes[at + 4 + i]; i += 1; }
+        return Ok((types::IpAddr::V4(addr), mask));
+    }
+    if family == 3 && n == 20 && mask <= 128 && len == 16 {
+        let mut addr = [0u8; 16];
+        while i < 16 { addr[i] = row.bytes[at + 4 + i]; i += 1; }
+        return Ok((types::IpAddr::V6(addr), mask));
+    }
+    Err(Error::Protocol(at))
+}
+
 impl types::FromSql for types::IpAddr {
     fn accepts(oid: u32) -> bool { oid == types::INET }
     fn from_sql(row: &Row, column: usize) -> Result<Self, Error> {
-        let n = match row.size(column) { Ok(n) => n, Err(e) => return Err(e) };
-        if row.oids[column] != types::INET { return Err(Error::WrongType(row.oids[column])); }
-        let at = row.fields[column] + 4;
-        if n != 8 && n != 20 { return Err(Error::Protocol(at)); }
-        let family = row.bytes[at];
-        let mask = row.bytes[at + 1];
-        let len = row.bytes[at + 3];
-        let mut i = 0usize;
-        if family == 2 && n == 8 && mask <= 32 && len == 4 {
-            let mut addr = [0u8; 4];
-            while i < 4 { addr[i] = row.bytes[at + 4 + i]; i += 1; }
-            return Ok(types::IpAddr::V4(addr));
+        match network(row, column, types::INET) { Ok((addr, _)) => Ok(addr), Err(e) => Err(e) }
+    }
+}
+
+impl types::FromSql for types::IpInet {
+    fn accepts(oid: u32) -> bool { oid == types::INET }
+    fn from_sql(row: &Row, column: usize) -> Result<Self, Error> {
+        match network(row, column, types::INET) {
+            Ok((addr, prefix)) => Self::new(addr, prefix), Err(e) => Err(e),
         }
-        if family == 3 && n == 20 && mask <= 128 && len == 16 {
-            let mut addr = [0u8; 16];
-            while i < 16 { addr[i] = row.bytes[at + 4 + i]; i += 1; }
-            return Ok(types::IpAddr::V6(addr));
+    }
+}
+
+impl types::FromSql for types::IpCidr {
+    fn accepts(oid: u32) -> bool { oid == types::CIDR }
+    fn from_sql(row: &Row, column: usize) -> Result<Self, Error> {
+        match network(row, column, types::CIDR) {
+            Ok((addr, prefix)) => match Self::new(addr, prefix) {
+                Ok(v) => Ok(v),
+                Err(_) => Err(Error::Protocol(row.fields[column] + 4)),
+            },
+            Err(e) => Err(e),
         }
-        Err(Error::Protocol(at))
     }
 }
 

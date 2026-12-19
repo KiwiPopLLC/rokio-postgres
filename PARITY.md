@@ -24,6 +24,14 @@ The adapters use local bounded values. Paths fit 127 vertices and bit
 strings fit 16,320 bits. The tests exercise nullable arrays, prepared
 bindings, malformed wire data and PostgreSQL 17 round trips.
 
+The [network value tests](tests/advanced.rt) exercise the
+[postgres-types cidr adapter](https://github.com/rust-postgres/rust-postgres/blob/fba8a4ba40e3bda6cdee5b821c7ebc4e4e5e5d33/postgres-types/src/cidr_03.rs)
+semantics for INET hosts and CIDR networks. Compared 41,472 address and
+prefix pairs against Rust cidr 0.3.2, including each single set bit, both
+zero addresses and all 256 prefix bytes. Both clients round-tripped
+non-byte-aligned prefixes and mixed-family nullable arrays on PostgreSQL 17.
+[Malformed binary fields](tests/extended.rt) exercise the decoder separately.
+
 Use a disposable local PostgreSQL cluster for live tests. The JSON adapter
 uses Ravel JSON. The Raxum notification integration also exercises
 LISTEN/NOTIFY over a live connection.

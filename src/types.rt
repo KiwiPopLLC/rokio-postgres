@@ -3,7 +3,7 @@ pub use crate::catalog::{Type, Kind, Oid};
 // Raw OIDs for the codecs below.
 pub use crate::catalog::{
     BIT, BIT_ARRAY, BOOL, BOOL_ARRAY, BOX, BOX_ARRAY, BPCHAR, BPCHAR_ARRAY, BYTEA,
-    BYTEA_ARRAY, CHAR, CHAR_ARRAY, FLOAT4, FLOAT4_ARRAY, FLOAT8, FLOAT8_ARRAY, INET,
+    BYTEA_ARRAY, CHAR, CHAR_ARRAY, CIDR, CIDR_ARRAY, FLOAT4, FLOAT4_ARRAY, FLOAT8, FLOAT8_ARRAY, INET,
     INET_ARRAY, INT2, INT2_ARRAY, INT4, INT4_ARRAY, INT8, INT8_ARRAY, JSON, JSONB, MACADDR,
     MACADDR_ARRAY, NAME, NAME_ARRAY, OID, OID_ARRAY, PATH, PATH_ARRAY, POINT, POINT_ARRAY,
     TEXT, TEXT_ARRAY, TIMESTAMP, TIMESTAMPTZ, TIMESTAMPTZ_ARRAY, TIMESTAMP_ARRAY, UNKNOWN,
@@ -407,26 +407,80 @@ variable_sql!(Bytea, BYTEA, BYTEA_ARRAY, nullable_bytea_array);
 /// Network-order octets. INET prefixes are discarded on read, like std::net::IpAddr.
 pub use rokio::net::IpAddr;
 
-impl SqlType for IpAddr { fn oid() -> u32 { INET } }
-impl ToSql for IpAddr {
-    fn to_sql(&self, p: &mut Params) -> Result<(), Error> {
+/// A host address with a retained network prefix.
+#[derive(Copy, Drop)]
+pub struct IpInet { addr: IpAddr, prefix: u8 }
+
+impl IpInet {
+    pub fn new(addr: IpAddr, prefix: u8) -> Result<Self, Error> {
+        let width = match addr { IpAddr::V4(_) => 32u8, IpAddr::V6(_) => 128u8 };
+        if prefix > width { return Err(Error::InvalidPrefix(prefix)); }
+        Ok(IpInet { addr, prefix })
+    }
+    pub fn address(&self) -> IpAddr { self.addr }
+    pub fn network_length(&self) -> u8 { self.prefix }
+
+    fn encode(&self, p: &mut Params, oid: u32) -> Result<(), Error> {
         let mut bytes = [0u8; 20];
+        bytes[1] = self.prefix;
+        // postgres-protocol leaves the is_cidr byte zero for both OIDs.
         let mut i = 0usize;
-        match self {
+        match &self.addr {
             IpAddr::V4(addr) => {
                 bytes[0] = 2;
-                bytes[1] = 32;
                 while i < 4 { bytes[4 + i] = addr[i]; i += 1; }
             },
             IpAddr::V6(addr) => {
                 bytes[0] = 3;
-                bytes[1] = 128;
                 while i < 16 { bytes[4 + i] = addr[i]; i += 1; }
             },
         }
         bytes[3] = i as u8;
-        p.raw(INET, &bytes, i + 4)
+        p.raw(oid, &bytes, i + 4)
     }
+}
+
+/// A network address. Construction rejects nonzero bits after the prefix.
+#[derive(Copy, Drop)]
+pub struct IpCidr { network: IpInet }
+
+fn host_bits<const N: usize>(addr: &[u8; N], prefix: u8) -> bool {
+    let mut bit = prefix as usize;
+    while bit < N * 8 {
+        if (addr[bit / 8] & (128u8 >> (bit % 8))) != 0 { return true; }
+        bit += 1;
+    }
+    false
+}
+
+impl IpCidr {
+    pub fn new(addr: IpAddr, prefix: u8) -> Result<Self, Error> {
+        let network = match IpInet::new(addr, prefix) { Ok(v) => v, Err(e) => return Err(e) };
+        let invalid = match &addr {
+            IpAddr::V4(bytes) => host_bits(bytes, prefix),
+            IpAddr::V6(bytes) => host_bits(bytes, prefix),
+        };
+        if invalid { return Err(Error::HostBitsSet); }
+        Ok(IpCidr { network })
+    }
+    pub fn first_address(&self) -> IpAddr { self.network.address() }
+    pub fn network_length(&self) -> u8 { self.network.network_length() }
+}
+
+impl SqlType for IpAddr { fn oid() -> u32 { INET } }
+impl ToSql for IpAddr {
+    fn to_sql(&self, p: &mut Params) -> Result<(), Error> {
+        let prefix = match self { IpAddr::V4(_) => 32u8, IpAddr::V6(_) => 128u8 };
+        IpInet { addr: *self, prefix }.encode(p, INET)
+    }
+}
+impl SqlType for IpInet { fn oid() -> u32 { INET } }
+impl ToSql for IpInet {
+    fn to_sql(&self, p: &mut Params) -> Result<(), Error> { self.encode(p, INET) }
+}
+impl SqlType for IpCidr { fn oid() -> u32 { CIDR } }
+impl ToSql for IpCidr {
+    fn to_sql(&self, p: &mut Params) -> Result<(), Error> { self.network.encode(p, CIDR) }
 }
 
 #[derive(Copy, Drop)]
@@ -501,6 +555,8 @@ pub(crate) fn compatible_member(source: u32, target: u32) -> u32 {
     0
 }
 
+array_sql!(IpInet, IpInet { addr: IpAddr::V4([0u8; 4]), prefix: 0 }, INET_ARRAY, INET);
+array_sql!(IpCidr, IpCidr { network: IpInet { addr: IpAddr::V4([0u8; 4]), prefix: 0 } }, CIDR_ARRAY, CIDR);
 array_sql!(IpAddr, IpAddr::V4([0u8; 4]), INET_ARRAY, INET);
 array_sql!(Uuid, Uuid::from_bytes([0u8; 16]), UUID_ARRAY, UUID);
 array_sql!(SystemTime, SystemTime { micros: 0 }, TIMESTAMPTZ_ARRAY, TIMESTAMPTZ);

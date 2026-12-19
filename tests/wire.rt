@@ -130,6 +130,7 @@ fn catalog() -> u8 {
 }
 
 pub fn check() -> u8 {
+    let prefix = prefixes(); if prefix != 0 { return prefix; }
     let net = network(); if net != 0 { return net; }
     let types = catalog(); if types != 0 { return types; }
     let addresses = host_addresses(); if addresses != 0 { return addresses; }
@@ -409,4 +410,20 @@ fn network() -> u8 {
     match rokio::block_on(host.resolve_host(1)) {
         Ok(Err(Error::InvalidConfig(1))) => 0, _ => 14,
     }
+}
+
+fn prefixes() -> u8 {
+    use rokio_postgres::types::{IpAddr, IpCidr, IpInet};
+    let v4 = IpAddr::V4([0, 0, 0, 1]);
+    match IpInet::new(v4, 33) { Err(Error::InvalidPrefix(33)) => {}, _ => return 110 }
+    match IpCidr::new(v4, 31) { Err(Error::HostBitsSet) => {}, _ => return 111 }
+    if let Err(_) = IpCidr::new(v4, 32) { return 112; }
+    let mut bytes = [0u8; 16];
+    bytes[8] = 128;
+    let v6 = IpAddr::V6(bytes);
+    match IpCidr::new(v6, 129) { Err(Error::InvalidPrefix(129)) => {}, _ => return 113 }
+    match IpCidr::new(v6, 64) { Err(Error::HostBitsSet) => {}, _ => return 114 }
+    if let Err(_) = IpCidr::new(v6, 65) { return 115; }
+    if let Err(_) = IpInet::new(v6, 0) { return 116; }
+    0
 }
