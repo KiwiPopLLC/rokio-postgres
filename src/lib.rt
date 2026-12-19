@@ -42,7 +42,7 @@ enum Exchange { Query, Prepare, Close, Batch, Text, BindPortal, QueryPortal }
 #[derive(Drop)]
 pub struct Client {
     stream: TcpStream,
-    // Store large buffers once per connection. Stage 0 reserves stack for
+    // Store large buffers once per connection. The bootstrap compiler reserves stack for
     // the sum of every await site in a future, even for sequential calls.
     outbox: Packet,
     decoder: Decoder,

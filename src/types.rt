@@ -7,6 +7,9 @@ pub const INT8: u32 = 20;
 pub const INT2: u32 = 21;
 pub const INT4: u32 = 23;
 pub const TEXT: u32 = 25;
+pub const OID: u32 = 26;
+pub const FLOAT4: u32 = 700;
+pub const FLOAT8: u32 = 701;
 pub const VARCHAR: u32 = 1043;
 
 pub trait ToSql {
@@ -141,4 +144,62 @@ impl FromSql for i32 {
 }
 impl FromSql for i64 {
     fn from_sql(row: &crate::Row, column: usize) -> Result<i64, Error> { row.int8(column) }
+}
+
+impl ToSql for u32 {
+    fn to_sql(&self, params: &mut Params) -> Result<(), Error> {
+        params.number(OID, 4, *self as i64)
+    }
+}
+
+impl FromSql for u32 {
+    fn from_sql(row: &crate::Row, column: usize) -> Result<u32, Error> {
+        match row.number(column, OID, 4) {
+            Ok(bits) => Ok(bits as u32),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl ToSql for f32 {
+    fn to_sql(&self, params: &mut Params) -> Result<(), Error> {
+        params.number(FLOAT4, 4, self.to_bits() as i64)
+    }
+}
+
+impl FromSql for f32 {
+    fn from_sql(row: &crate::Row, column: usize) -> Result<f32, Error> {
+        match row.number(column, FLOAT4, 4) {
+            Ok(bits) => Ok(f32::from_bits(bits as u32)),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl ToSql for f64 {
+    fn to_sql(&self, params: &mut Params) -> Result<(), Error> {
+        params.number(FLOAT8, 8, self.to_bits() as i64)
+    }
+}
+
+impl FromSql for f64 {
+    fn from_sql(row: &crate::Row, column: usize) -> Result<f64, Error> {
+        match row.number(column, FLOAT8, 8) {
+            Ok(bits) => Ok(f64::from_bits(bits as u64)),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl<T: FromSql> FromSql for core::Option<T> {
+    fn from_sql(row: &crate::Row, column: usize) -> Result<Self, Error> {
+        match row.is_null(column) {
+            Ok(true) => Ok(core::Option::None),
+            Ok(false) => match T::from_sql(row, column) {
+                Ok(value) => Ok(core::Option::Some(value)),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        }
+    }
 }

@@ -20,6 +20,7 @@ impl Name {
         }
         i = 0;
         while i < N { self.bytes[i] = value[i]; i += 1; }
+        while i < self.len { self.bytes[i] = 0; i += 1; }
         self.len = N;
         Ok(())
     }
@@ -31,6 +32,7 @@ pub struct Config {
     pub(crate) user: Name,
     pub(crate) dbname: Name,
     pub(crate) application_name: Name,
+    pub(crate) options: Name,
 }
 
 impl Config {
@@ -39,7 +41,7 @@ impl Config {
         user.set(b"postgres");
         let mut dbname = Name::empty();
         dbname.set(b"postgres");
-        Config { port: 5432, user, dbname, application_name: Name::empty() }
+        Config { port: 5432, user, dbname, application_name: Name::empty(), options: Name::empty() }
     }
 
     pub fn port(&mut self, port: u16) { self.port = port; }
@@ -55,6 +57,27 @@ impl Config {
 
     pub fn application_name<const N: usize>(&mut self, value: &[u8; N]) -> Result<(), Error> {
         self.application_name.set(value)
+    }
+
+    pub fn options<const N: usize>(&mut self, value: &[u8; N]) -> Result<(), Error> {
+        self.options.set(value)
+    }
+
+    // Only the prefix up to len belongs to the setting. An unset option has length zero.
+    pub fn get_user(&self) -> (&[u8; 64], usize) {
+        (&self.user.bytes, self.user.len)
+    }
+
+    pub fn get_dbname(&self) -> (&[u8; 64], usize) {
+        (&self.dbname.bytes, self.dbname.len)
+    }
+
+    pub fn get_application_name(&self) -> (&[u8; 64], usize) {
+        (&self.application_name.bytes, self.application_name.len)
+    }
+
+    pub fn get_options(&self) -> (&[u8; 64], usize) {
+        (&self.options.bytes, self.options.len)
     }
 
     pub async fn connect(&self) -> Result<Client, Error> { crate::connect(self).await }

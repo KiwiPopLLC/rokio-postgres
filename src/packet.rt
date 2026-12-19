@@ -162,8 +162,13 @@ impl Packet {
             p.raw(b"\0application_name\0", 18);
             p.raw(&config.application_name.bytes, config.application_name.len);
         }
+        if config.options.len > 0 {
+            p.raw(b"\0options\0", 9);
+            p.raw(&config.options.bytes, config.options.len);
+        }
         p.short(0);
-        // Three names of at most 63 bytes plus fixed fields fit in 255 bytes.
+        // Four 63-byte settings plus their keys can exceed one length byte.
+        p.bytes[2] = (p.used >> 8) as u8;
         p.bytes[3] = p.used as u8;
         p
     }

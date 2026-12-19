@@ -162,7 +162,7 @@ The [encoder](src/packet.rt) sends Parse, Bind, Describe, Execute and Sync for a
 | Incoming frame | 4,096 bytes including header and tag |
 | Collected extended query result | 16 columns, 64 rows, 4,096 bytes for names, field lengths and values |
 
-These buffers also apply to `execute` when a statement returns rows. A row-count or result-byte overflow drains to ReadyForQuery and returns `Error::Capacity`. A frame or column overflow, cancellation during I/O, EOF, malformed reply or transport failure makes the client unavailable. Drop it and reconnect. Large chains of awaits can exhaust the Stage 0 stack. The tests drive separate operation groups on the same client with `block_on`.
+These buffers also apply to `execute` when a statement returns rows. A row-count or result-byte overflow drains to ReadyForQuery and returns `Error::Capacity`. A frame or column overflow, cancellation during I/O, EOF, malformed reply or transport failure makes the client unavailable. Drop it and reconnect. Large chains of awaits can exhaust the stack. The tests drive separate operation groups on the same client with `block_on`.
 
 Missing features include passwords and TLS, remote hosts, automatic pipelining of independent futures, text-protocol streaming and a separate connection driver. No tracing or error-reporting library is required.
 
@@ -181,24 +181,30 @@ tables and exercise transactions. The expected progress markers are `QTD`.
 
 The integration checks cover mixed binary values, integer boundaries, SQLSTATE 22012, NULL, cardinality, affected counts, recovery after overflow, transaction commit, explicit and deferred rollback, failed-child recovery, transaction isolation and access settings, parameter inference, prepared statement reuse and cleanup, text messages, scalar decoding, streamed rows across buffer boundaries, LISTEN/NOTIFY between two local clients, cursor pagination, COPY in both directions, cancellation via PostgreSQL, progress of a separate Rokio timer during `pg_sleep`, and refusal to reuse a canceled stream.
 
+Set startup options with `config.options(b"-c jit=off")`. The configuration
+getters for user, database name, application name and options return the
+backing byte array and valid prefix length. Each setting accepts 1–63
+non-NUL bytes. Unset optional settings have length zero.
+
+`Params::push` and `Row::try_get` support binary `f32`, `f64` and `u32`
+(PostgreSQL OID). Use `core::Option<T>` for nullable reads. Named reads
+with `try_get_named` prefer an exact match and fall back to the first
+ASCII case-insensitive match.
+
 ## Build and test
 
-All executable source, including the tests, is Rattle. The [crates](crates)
-file lists crate roots and their dependencies in the format read by the
-[pinned Rattle Stage 0 compiler](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/reference/stage0).
 Keep a sibling `rokio` checkout for the runtime.
 
-For these tests, use the [Rokio compiler setup](https://github.com/KiwiPopLLC/rokio#compiler-setup)
-to expose the socket syscalls in a separate Stage 0 checkout.
+Use the [self-hosted Rattle compiler at 3237c1496](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle#building-from-source)
+on x86-64 Linux. Put its `rattle/build` directory on `PATH` and run these
+commands in Bash from the repository root.
 
-Build AnTT for that revision. Set `ANTT` to its absolute executable path
-and `X86_MODEL` to the checkout’s `x86-model` directory. Use paths without
-spaces and a fresh `WORK` directory for each build. Point `SKIPPED` and
-`UNCOMPILED` at an empty file so unsupported items fail the build.
+```bash
+manifest=crates
+mapfile -t inputs < <(sed 's/ /=/; s/ /,/g' "$manifest")
+rattle build --unproved --crate-name app --output ./test-app \
+    --library-crates core,os "${inputs[@]}" && ./test-app
+```
 
-From the repository root, invoke the compiler as
-`stage0.sh --unproved crates ./test-app`. Check that the compiler reports
-`skipped`, `uncompiled` and `stubs` are empty. Run `./test-app` on x86-64
-Linux or `qemu-x86_64 -cpu max ./test-app` on ARM Linux. A zero exit
-status means the tests passed. Stage 0 does not verify source contracts
-or borrowing. Use trusted local fixtures only.
+A successful test exits with zero. This build skips proofs. Use trusted
+local fixtures only.

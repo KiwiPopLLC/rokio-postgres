@@ -109,8 +109,10 @@ pub fn run(port: u16) -> u8 {
     if let Err(_) = config.user(b"postgres") { return 102; }
     if let Err(_) = config.dbname(b"postgres") { return 103; }
     if let Err(_) = config.application_name(b"rokio-check") { return 104; }
+    if let Err(_) = config.options(b"-c extra_float_digits=2") { return 109; }
     let mut client = match rokio::block_on(config.connect()) { Ok(Ok(c)) => c, _ => return 105 };
     match rokio::block_on(application_name(&mut client)) { Ok(0) => {} Ok(n) => return n, _ => return 108, }
+    match rokio::block_on(numbers(&mut client)) { Ok(0) => {}, Ok(n) => return n, _ => return 108 }
     match rokio::block_on(typed(&mut client)) { Ok(0) => {} Ok(n) => return n, _ => return 108, }
     match rokio::block_on(cardinality(&mut client)) { Ok(0) => {} Ok(n) => return n, _ => return 108, }
     match rokio::block_on(commit_and_rollback(&mut client)) { Ok(0) => {} Ok(n) => return n, _ => return 108, }
@@ -120,9 +122,27 @@ pub fn run(port: u16) -> u8 {
 
 async fn application_name(client: &mut Client) -> u8 {
     let p = Params::new();
-    let row = match client.query_one(b"SELECT current_setting('application_name') = 'rokio-check'", &p).await {
+    let row = match client.query_one(b"SELECT current_setting('application_name') = 'rokio-check' AND current_setting('extra_float_digits') = '2'", &p).await {
         Ok(row) => row, Err(_) => return 106,
     };
     match row.boolean(0) { Ok(true) => {} _ => return 107, }
     0
+}
+
+async fn numbers(client: &mut Client) -> u8 {
+    let mut p = Params::new();
+    if let Err(_) = p.push(&f32::from_bits(0x80000000)) { return 201; }
+    if let Err(_) = p.push(&f64::from_bits(0xbff8000000000000)) { return 202; }
+    if let Err(_) = p.push(&4294967295u32) { return 203; }
+    let sql = b"SELECT $1 AS \"Value\", $2 AS value, $3, NULL::int4";
+    let row = match client.query_one(sql, &p).await { Ok(r) => r, Err(_) => return 204 };
+    match row.try_get_named::<f32, 5>(b"VALUE") {
+        Ok(v) => if v.to_bits() != 0x80000000 { return 205; }, _ => return 206,
+    }
+    match row.try_get_named::<f64, 5>(b"value") {
+        Ok(v) => if v.to_bits() != 0xbff8000000000000 { return 207; }, _ => return 208,
+    }
+    match row.try_get::<u32>(2) { Ok(4294967295) => {}, _ => return 209 }
+    match row.try_get::<core::Option<i32>>(3) { Ok(core::Option::None) => {}, _ => return 210 }
+    match row.try_get::<f32>(1) { Err(Error::WrongType(701)) => 0, _ => 211 }
 }

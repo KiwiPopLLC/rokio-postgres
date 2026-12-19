@@ -183,17 +183,38 @@ impl Row {
         Ok(self.oids[column])
     }
 
+    /// Exact names win even if an earlier column matches after ASCII folding.
     pub fn column_index<const N: usize>(&self, name: &[u8; N]) -> Result<usize, Error> {
         if N == 0 { return Err(Error::UnknownColumn); }
+        let mut folded = self.cols;
         let mut c = 0usize;
         while c < self.cols {
             let at = self.names[c];
+            let mut exact = true;
             let mut i = 0usize;
-            while i < N && self.bytes[at + i] != 0 && self.bytes[at + i] == name[i] { i += 1; }
-            if i == N && self.bytes[at + i] == 0 { return Ok(c); }
+            while i < N && self.bytes[at + i] != 0 {
+                let byte = self.bytes[at + i];
+                if byte != name[i] {
+                    if lower(byte) != lower(name[i]) { break; }
+                    exact = false;
+                }
+                i += 1;
+            }
+            if i == N && self.bytes[at + i] == 0 {
+                if exact { return Ok(c); }
+                if folded == self.cols { folded = c; }
+            }
             c += 1;
         }
+        if folded < self.cols { return Ok(folded); }
         Err(Error::UnknownColumn)
+    }
+
+    pub fn try_get_named<T: types::FromSql, const N: usize>(&self, name: &[u8; N]) -> Result<T, Error> {
+        match self.column_index(name) {
+            Ok(column) => self.try_get(column),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn is_null(&self, column: usize) -> Result<bool, Error> {
@@ -217,7 +238,7 @@ impl Row {
         Ok(size)
     }
 
-    fn number(&self, column: usize, oid: u32, width: usize) -> Result<i64, Error> {
+    pub(crate) fn number(&self, column: usize, oid: u32, width: usize) -> Result<i64, Error> {
         let size = match self.size(column) { Ok(n) => n, Err(e) => return Err(e) };
         if self.oids[column] != oid { return Err(Error::WrongType(self.oids[column])); }
         if size != width { return Err(Error::Protocol(self.fields[column])); }
@@ -280,4 +301,8 @@ impl Rows {
         Rows { bytes: self.bytes, names: self.names, oids: self.oids, starts: self.starts,
             used: self.used, cols: self.cols, count: self.count, affected: self.affected }
     }
+}
+
+fn lower(byte: u8) -> u8 {
+    if byte >= b'A' && byte <= b'Z' { byte + 32 } else { byte }
 }

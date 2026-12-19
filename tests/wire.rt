@@ -93,6 +93,12 @@ fn bounds() -> u8 {
     match config.user(b"u\0x") { Err(Error::InvalidConfig(1)) => {} _ => return 115, }
     match config.dbname(&[b'x'; 64]) { Err(Error::InvalidConfig(63)) => {} _ => return 116, }
     if let Err(_) = config.dbname(&[b'x'; 63]) { return 117; }
+    if config.get_user().1 != 8 || config.get_dbname().1 != 63 { return 121; }
+    if config.get_application_name().1 != 0 || config.get_options().1 != 0 { return 122; }
+    if let Err(_) = config.options(b"-c jit=off") { return 123; }
+    match config.options(b"x\0y") { Err(Error::InvalidConfig(1)) => {}, _ => return 124 }
+    let (bytes, len) = config.get_options();
+    if len != 10 || bytes[9] != b'f' { return 125; }
     let mut d = Decoder::query();
     // An unterminated name followed by a truncated metadata block.
     let first = b"1\0\0\0\x042\0\0\0\x04T\0\0\0\x08\0\x01ab";
