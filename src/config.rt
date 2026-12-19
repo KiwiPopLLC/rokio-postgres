@@ -49,6 +49,9 @@ impl Host {
 #[derive(Drop)]
 pub struct Config {
     network: bool,
+    password: [u8; 256],
+    password_len: usize,
+    pub(crate) provider: Option<crate::auth::Provider>,
     target: TargetSessionAttrs,
     settings: SocketSettings,
     hosts: [Host; 8],
@@ -71,7 +74,8 @@ impl Config {
         user.set(b"postgres");
         let mut dbname = Name::empty();
         dbname.set(b"postgres");
-        Config { network: false, target: TargetSessionAttrs::Any, settings: SocketSettings::new(),
+        Config { network: false, password: [0u8; 256], password_len: 0, provider: Option::None,
+            target: TargetSessionAttrs::Any, settings: SocketSettings::new(),
             hosts: [Host::Tcp(Name::empty()); 8], count: 0,
             addresses: [IpAddr::V4([127, 0, 0, 1]); 8], address_count: 0,
             needs_address: None, balance: LoadBalanceHosts::Disable,
@@ -297,6 +301,43 @@ impl Config {
         Ok(())
     }
 
+    /// A password requires an explicit provider. Never offer it as plaintext.
+    pub fn password<const N: usize>(&mut self, value: &[u8; N]) -> Result<(), Error> {
+        self.set_password(value, N)
+    }
+
+    fn set_password<const N: usize>(&mut self, value: &[u8; N], n: usize) -> Result<(), Error> {
+        if n == 0 || n > N || n > 256 { return Err(Error::InvalidConfig(0)); }
+        let mut i = 0usize;
+        while i < n {
+            if value[i] == 0 { return Err(Error::InvalidConfig(i)); }
+            i += 1;
+        }
+        self.password = [0u8; 256];
+        i = 0;
+        while i < n { self.password[i] = value[i]; i += 1; }
+        self.password_len = n;
+        Ok(())
+    }
+
+    pub fn get_password(&self) -> Option<(&[u8; 256], usize)> {
+        if self.password_len == 0 { Option::None } else { Option::Some((&self.password, self.password_len)) }
+    }
+
+    pub(crate) fn check_auth(&self) -> Result<(), Error> {
+        match &self.provider {
+            Option::Some(_) => if self.password_len == 0 {
+                return Err(Error::Authentication(crate::auth::Failure::MissingPassword));
+            },
+            Option::None => if self.password_len != 0 {
+                return Err(Error::Authentication(crate::auth::Failure::MissingProvider));
+            },
+        }
+        Ok(())
+    }
+
+    pub fn scram_sha256(&mut self, provider: crate::auth::Provider) { self.provider = Option::Some(provider); }
+
     pub fn user<const N: usize>(&mut self, value: &[u8; N]) -> Result<(), Error> {
         self.user.set(value)
     }
@@ -335,6 +376,7 @@ impl Config {
     pub async fn connect_raw<S: rokio::io::AsyncRead + rokio::io::AsyncWrite + Drop + 'static>(
         &self, stream: S,
     ) -> Result<Client, Error> {
+        if let Err(e) = self.check_auth() { return Err(e); }
         let (stream, id) = match crate::transport::Stream::custom(stream) {
             Ok(pair) => pair, Err(e) => return Err(Error::Io(e)),
         };
@@ -416,6 +458,9 @@ impl Config {
                 if let Err(e) = config.list(&value, first, true) { return Err(e); }
             }
             else if key(s, start, end, b"user") { config.user = value; }
+            else if key(s, start, end, b"password") {
+                if let Err(e) = config.set_password(&value.bytes, value.len) { return Err(e); }
+            }
             else if key(s, start, end, b"dbname") { config.dbname = value; }
             else if key(s, start, end, b"application_name") { config.application_name = value; }
             else if key(s, start, end, b"options") { config.options = value; }
@@ -500,12 +545,12 @@ fn uri<const N: usize>(s: &[u8; N], start: usize, network: bool) -> Result<Confi
         if s[i] == 64 {
             if host != start { return Err(Error::InvalidConfig(i)); }
             let mut j = start;
-            while j < i {
-                // Never silently discard a password.
-                if s[j] == 58 { return Err(Error::InvalidConfig(j)); }
-                j += 1;
+            while j < i && s[j] != 58 { j += 1; }
+            config.user = match component(s, start, j) { Ok(v) => v, Err(e) => return Err(e) };
+            if j < i {
+                let password = match component(s, j + 1, i) { Ok(v) => v, Err(e) => return Err(e) };
+                if let Err(e) = config.set_password(&password.bytes, password.len) { return Err(e); }
             }
-            config.user = match component(s, start, i) { Ok(v) => v, Err(e) => return Err(e) };
             host = i + 1;
         }
         i += 1;
@@ -579,6 +624,9 @@ fn uri<const N: usize>(s: &[u8; N], start: usize, network: bool) -> Result<Confi
             if let Err(e) = config.list(&value, value_start, false) { return Err(e); }
             has_host = true;
         } else if key(&name.bytes, 0, name.len, b"user") { config.user = value; }
+        else if key(&name.bytes, 0, name.len, b"password") {
+            if let Err(e) = config.set_password(&value.bytes, value.len) { return Err(e); }
+        }
         else if key(&name.bytes, 0, name.len, b"dbname") { config.dbname = value; }
         else if key(&name.bytes, 0, name.len, b"application_name") { config.application_name = value; }
         else if key(&name.bytes, 0, name.len, b"options") { config.options = value; }

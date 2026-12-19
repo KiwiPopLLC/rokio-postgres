@@ -287,7 +287,7 @@ fn urls() -> u8 {
     if let Ok(_) = Config::from_str(b"postgres://[localhost]/db") { return 183; }
     if let Ok(_) = Config::from_str(b"postgres://[2001:db8::1234]/db") { return 184; }
     if let Ok(_) = Config::from_str(b"postgres://localhost/db?bogus=1") { return 162; }
-    if let Ok(_) = Config::from_str(b"postgres://user:pass@localhost/db") { return 163; }
+    if passwords() != 0 { return 163; }
     if let Ok(_) = Config::from_str(b"postgres://example.org/db") { return 164; }
     if let Ok(_) = Config::from_str(b"postgres://localhost/db?sslmode=require") { return 165; }
     if let Ok(_) = Config::from_str(b"postgres://localhost/db?host=127.0.0.1") { return 166; }
@@ -402,7 +402,13 @@ fn network() -> u8 {
     if let Ok(_) = Config::from_network_str(b"host=a..b") { return 8; }
     if let Ok(_) = Config::from_network_str(b"host=999.0.0.1") { return 9; }
     if let Ok(_) = Config::from_network_str(b"host=db sslmode=require") { return 10; }
-    if let Ok(_) = Config::from_network_str(b"postgres://user:secret@db/db") { return 11; }
+    let protected = match Config::from_network_str(b"postgres://user:secret@db/db") {
+        Ok(cfg) => cfg, _ => return 11,
+    };
+    match rokio::block_on(protected.connect()) {
+        Ok(Err(Error::Authentication(rokio_postgres::auth::Failure::MissingProvider))) => {},
+        _ => return 11,
+    }
     let host = match Config::from_network_str(b"host=db.example hostaddr=192.0.2.2") {
         Ok(c) => c, _ => return 12,
     };
@@ -425,5 +431,33 @@ fn prefixes() -> u8 {
     match IpCidr::new(v6, 64) { Err(Error::HostBitsSet) => {}, _ => return 114 }
     if let Err(_) = IpCidr::new(v6, 65) { return 115; }
     if let Err(_) = IpInet::new(v6, 0) { return 116; }
+    0
+}
+
+fn passwords() -> u8 {
+    use rokio_postgres::Config;
+    let mut cfg = match Config::from_str(b"postgres://user:p%40ss%3Ax@localhost/db") {
+        Ok(v) => v, _ => return 1,
+    };
+    match cfg.get_password() {
+        core::Option::Some((v, 6)) => if v[1] != 64 || v[4] != 58 || v[5] != 120 { return 2; },
+        _ => return 3,
+    }
+    if let Ok(_) = cfg.password(b"") { return 4; }
+    if let Ok(_) = cfg.password(b"a\0b") { return 5; }
+    if let Ok(_) = cfg.password(&[97u8; 257]) { return 6; }
+    match cfg.get_password() { core::Option::Some((_, 6)) => {}, _ => return 7 }
+    if let Err(_) = cfg.password(&[98u8; 256]) { return 8; }
+    if let Err(_) = cfg.password(b"x") { return 9; }
+    match cfg.get_password() { core::Option::Some((v, 1)) => if v[255] != 0 { return 10; }, _ => return 11 }
+    let cfg = match Config::from_str(b"password='one two' user=postgres") {
+        Ok(v) => v, _ => return 12,
+    };
+    match cfg.get_password() { core::Option::Some((v, 7)) => if v[3] != 32 { return 13; }, _ => return 14 }
+    let cfg = match Config::from_str(b"postgres://localhost/db?password=one%2Btwo") {
+        Ok(v) => v, _ => return 15,
+    };
+    match cfg.get_password() { core::Option::Some((v, 7)) => if v[3] != 43 { return 16; }, _ => return 17 }
+    if let Ok(_) = Config::from_str(b"postgres://a:%00@localhost/db") { return 18; }
     0
 }

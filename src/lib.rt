@@ -5,6 +5,7 @@ pub use error::SqlState;
 pub mod pipeline;
 pub use pipeline::{Pipeline, PipelineResponses};
 pub mod config;
+pub mod auth;
 pub mod notification;
 pub use notification::{Connection, Notification, AsyncMessage};
 use notification::Inbox;
@@ -73,6 +74,7 @@ pub struct Client {
 
 /// Open a trusted connection. The client owns and polls the socket directly.
 pub async fn connect(config: &Config) -> Result<Client, Error> {
+    if let Err(e) = config.check_auth() { return Err(e); }
     let order = match config.order() { Ok(v) => v, Err(e) => return Err(e) };
     let mut index = 0usize;
     loop {
@@ -131,7 +133,7 @@ async fn startup(config: &Config, address: transport::Address, stream: transport
         ready: true, status: 0, depth: 0, savepoints: [[0u8; 64]; 16],
         lengths: [0usize; 16], cleanup: Packet::new(), address, backend: 0, key: 0, last_id: 0,
     };
-    match client.request(false).await {
+    match client.start_session(config).await {
         Ok(_) => {
             client.backend = client.decoder.backend;
             client.key = client.decoder.key;

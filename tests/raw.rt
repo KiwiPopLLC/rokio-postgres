@@ -19,6 +19,11 @@ async fn peer(mut s: DuplexStream, mode: u8) -> u8 {
         if let Err(_) = s.read_exact(&mut b).await { return 3; }
         i += 1;
     }
+    if mode >= 4 {
+        let mut frame = *b"R\0\0\0\x08\0\0\0\0";
+        frame[8] = mode - 4;
+        return match s.write_all(&frame, 9).await { Ok(()) => 0, _ => 39 };
+    }
     if mode == 1 {
         return match s.write_all(b"R\0\0", 3).await { Ok(()) => 0, _ => 4 };
     }
@@ -40,8 +45,22 @@ async fn peer(mut s: DuplexStream, mode: u8) -> u8 {
     match s.write_all(b"I\0\0\0\x04Z\0\0\0\x05I", 11).await { Ok(()) => 0, _ => 9 }
 }
 
+fn unexpected(_: rokio_postgres::auth::Step, _: &mut rokio_postgres::auth::State, _: &Config,
+    _: &[u8; 4096], _: usize) -> Result<usize, Error> {
+    Err(Error::Protocol(0))
+}
+
 async fn session(s: DuplexStream, mode: u8) -> u8 {
-    let cfg = config();
+    let mut cfg = config();
+    if mode >= 4 {
+        if let Err(_) = cfg.password(b"fixture") { return 40; }
+        cfg.scram_sha256(unexpected);
+        return match cfg.connect_raw(s).await {
+            Err(Error::Authentication(rokio_postgres::auth::Failure::UnexpectedMethod(method))) =>
+                if method == (mode - 4) as u32 { 0 } else { 41 },
+            _ => 42,
+        };
+    }
     let mut client = match cfg.connect_raw(s).await {
         Ok(c) => c,
         Err(Error::Eof(3)) => return if mode == 1 { 0 } else { 10 },
@@ -113,7 +132,10 @@ async fn isolation() -> u8 {
 async fn fixtures() -> u8 {
     let rc = isolation().await; if rc != 0 { return rc; }
     let mut mode = 0u8;
-    while mode < 3 {
+    while mode < 17 {
+        // Modes 4 through 16 offer the wrong first authentication method.
+        // 3 belongs to the statement fixture and 14 is the expected SASL method.
+        if mode == 3 || mode == 14 { mode += 1; continue; }
         let (a, b) = match rokio::io::duplex(1) { Ok(pair) => pair, _ => return 20 };
         let (left, right) = rokio::join!(session(a, mode), peer(b, mode));
         if left != 0 { return left; }

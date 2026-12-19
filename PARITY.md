@@ -53,11 +53,27 @@ override, numeric addressing and failed lookup followed by a valid host.
 Each case also canceled a sleeping query, checked SQLSTATE 57014 and
 reused the session.
 
+## Password authentication
+
+The [optional OpenSSL adapter](openssl/README.md) uses the
+[upstream SCRAM exchange fixture](https://github.com/rust-postgres/rust-postgres/blob/fba8a4ba40e3bda6cdee5b821c7ebc4e4e5e5d33/postgres-protocol/src/authentication/sasl.rs#L481).
+The client message and server verifier matched. Tests rejected an
+altered verifier, invalid salts, nonce mismatches, unsupported mechanisms
+and iteration counts outside the configured range. [Raw stream tests](tests/raw.rt)
+also check out-of-order authentication requests with one-byte buffers.
+
+Both clients parsed passwords from URI and keyword options. Against
+PostgreSQL 17 with SCRAM required, both returned SQLSTATE `28P01` for
+an incorrect password and then logged in and read the integer 42 using
+a bound parameter. The default builds still require no foreign libraries.
+
 ## Remaining differences
 
 * TCP beyond loopback and DNS require explicit network mode. Rokio's
   bounded resolver differs from the system resolver. Password
-  authentication and TLS are unavailable. `connect_raw` accepts an existing stream
+  authentication requires the SCRAM adapter, printable ASCII and 4,096
+  to 100,000 iterations. TLS, channel binding, MD5 and cleartext password
+  authentication are unavailable. `connect_raw` accepts an existing stream
   and requires a separate caller-supplied stream for raw cancellation.
 * The client drives requests and borrows a connection for message polling.
   Use explicit pipelines. There is no independently spawned connection

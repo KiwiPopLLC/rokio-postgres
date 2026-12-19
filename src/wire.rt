@@ -13,6 +13,7 @@ pub enum Error {
     Database([u8; 5]),
     SessionMismatch,
     UnsupportedAuth(u32),
+    Authentication(crate::auth::Failure),
     NotReady,
     NoNotification,
     Capacity(usize),
@@ -121,6 +122,8 @@ pub struct Decoder {
     pub(crate) params: [u32; 16],
     pub(crate) count: usize,
     startup: bool,
+    expected_auth: u32,
+    challenge_size: usize,
     overflow: usize,
     failed: bool,
     code: [u8; 5],
@@ -138,9 +141,16 @@ impl Decoder {
             copy_pending: false, copy_size: 0, binary_columns: 0,
             backend: 0, key: 0, portal: false, suspended: false, streaming: false, row_pending: false, message_size: 0, parameter_size: 0, count: 0, params: [0u32; 16],
             messages: crate::SimpleQueryMessages::new(), capture: false,
-            rows: Rows::new(), status: 0, startup: false, overflow: 0, failed: false, code: [0u8; 5], diagnostic: core::Option::None,
+            rows: Rows::new(), status: 0, startup: false, expected_auth: 0, challenge_size: 0, overflow: 0, failed: false, code: [0u8; 5], diagnostic: core::Option::None,
         }
     }
+
+    pub(crate) fn expect_auth(&mut self, method: u32) {
+        self.expected_auth = method;
+        self.challenge_size = 0;
+    }
+
+    pub(crate) fn challenge(&self) -> (&[u8; 4096], usize) { (&self.frame, self.challenge_size) }
 
     pub fn startup() -> Decoder {
         let mut d = Decoder::begin(Phase::Auth);
@@ -258,6 +268,13 @@ impl Decoder {
             Phase::Auth => {
                 if tag != b'R' || size < 9 { return Err(Error::Protocol(0)); }
                 let auth = integer(&self.frame, 5);
+                if self.expected_auth != 0 {
+                    if auth != self.expected_auth {
+                        return Err(Error::Authentication(crate::auth::Failure::UnexpectedMethod(auth)));
+                    }
+                    self.challenge_size = size;
+                    return Ok(false);
+                }
                 if auth != 0 { return Err(Error::UnsupportedAuth(auth)); }
                 if size != 9 { return Err(Error::Protocol(1)); }
                 self.phase = Phase::Startup;
@@ -471,7 +488,7 @@ impl Decoder {
         decoder
     }
 
-    pub(crate) fn event_pending(&self) -> bool { self.row_pending || self.copy_pending }
+    pub(crate) fn event_pending(&self) -> bool { self.row_pending || self.copy_pending || self.challenge_size != 0 }
 
     pub(crate) fn take_row(&mut self) -> Result<crate::Row, Error> {
         if !self.row_pending { return Err(Error::NotReady); }

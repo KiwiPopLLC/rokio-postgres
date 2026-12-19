@@ -1,0 +1,96 @@
+//! OpenSSL libcrypto. Every call operates on stack-owned buffers and
+//! returns before they go out of scope. No shared OpenSSL output buffers.
+use core::mem::addr;
+
+unsafe extern "C" {
+    fn RAND_bytes(out: *mut u8, len: i32) -> i32;
+    fn EVP_EncodeBlock(out: *mut u8, input: *const u8, len: i32) -> i32;
+    fn EVP_DecodeBlock(out: *mut u8, input: *const u8, len: i32) -> i32;
+    fn EVP_sha256() -> *const u8;
+    fn SHA256(data: *const u8, len: usize, out: *mut u8) -> *mut u8;
+    fn HMAC(md: *const u8, key: *const u8, len: i32, data: *const u8, n: usize,
+        out: *mut u8, written: *mut u32) -> *mut u8;
+    fn PKCS5_PBKDF2_HMAC(pass: *const u8, len: i32, salt: *const u8, n: i32,
+        iterations: i32, md: *const u8, size: i32, out: *mut u8) -> i32;
+    fn CRYPTO_memcmp(a: *const u8, b: *const u8, len: usize) -> i32;
+    fn OPENSSL_cleanse(data: *mut u8, len: usize);
+}
+
+pub fn nonce(out: &mut [u8; 24]) -> bool {
+    let mut random = [0u8; 18];
+    let mut encoded = [0u8; 25];
+    // 18 random bytes encode to 24 characters plus a trailing NUL.
+    unsafe {
+        if RAND_bytes(&raw mut random[0], 18) != 1 { return false; }
+        if EVP_EncodeBlock(&raw mut encoded[0], &raw const random[0], 18) != 24 { return false; }
+    }
+    let mut i = 0usize;
+    while i < 24 { out[i] = encoded[i]; i += 1; }
+    true
+}
+
+pub fn encode(input: &[u8; 32], out: &mut [u8; 45]) -> bool {
+    // 32 bytes produce exactly 44 base64 characters plus NUL.
+    unsafe { EVP_EncodeBlock(&raw mut out[0], &raw const input[0], 32) == 44 }
+}
+
+pub fn salt(input: &[u8; 4096], start: usize, end: usize, out: &mut [u8; 96]) -> usize {
+    if end > 4096 || start >= end || end - start > 128 || (end - start) % 4 != 0 { return 0; }
+    let n = end - start;
+    // DecodeBlock includes padding bytes in its count. Round-trip to
+    // reject whitespace, misplaced '=' and noncanonical padding bits.
+    let count = unsafe { EVP_DecodeBlock(&raw mut out[0], &raw const input[start], n as i32) };
+    if count != (n / 4 * 3) as i32 { return 0; }
+    let mut len = count as usize;
+    if input[end - 1] == 61 { len -= 1; }
+    if input[end - 2] == 61 { len -= 1; }
+    let mut check = [0u8; 129];
+    if unsafe { EVP_EncodeBlock(&raw mut check[0], &raw const out[0], len as i32) } != n as i32 { return 0; }
+    let mut i = 0usize;
+    while i < n { if check[i] != input[start + i] { return 0; } i += 1; }
+    len
+}
+
+struct Secret([u8; 32]);
+impl Drop for Secret {
+    fn drop(&mut self) {
+        // The 32-byte key buffer is uniquely borrowed until this returns.
+        unsafe { OPENSSL_cleanse(&raw mut self.0[0], 32); }
+    }
+}
+
+fn mac<const N: usize>(key: &Secret, data: &[u8; N], n: usize, out: &mut [u8; 32]) -> bool {
+    if n > N || n == 0 { return false; }
+    let mut written = 0u32;
+    // EVP_sha256 fixes the digest size at 32. The caller owns the output.
+    let ptr = unsafe { HMAC(EVP_sha256(), &raw const key.0[0], 32, &raw const data[0],
+        n, &raw mut out[0], &raw mut written) };
+    addr(ptr) != 0 && written == 32
+}
+
+/// RFC 5802 section 3. The two proofs cover the same exact transcript.
+pub fn proofs(password: &[u8; 256], n: usize, salt: &[u8; 96], len: usize, rounds: u32,
+    message: &[u8; 1024], size: usize, proof: &mut [u8; 32], signature: &mut [u8; 32]) -> bool {
+    if n == 0 || n > 256 || len == 0 || len > 96 || rounds < 4096 || rounds > 100000 { return false; }
+    let mut salted = Secret([0u8; 32]);
+    let mut client = Secret([0u8; 32]);
+    let mut stored = Secret([0u8; 32]);
+    let mut server = Secret([0u8; 32]);
+    // Explicit lengths above fit C int. The key and digest each have
+    // 32 writable bytes and none of the inputs aliases their outputs.
+    let ok = unsafe { PKCS5_PBKDF2_HMAC(&raw const password[0], n as i32, &raw const salt[0],
+        len as i32, rounds as i32, EVP_sha256(), 32, &raw mut salted.0[0]) };
+    if ok != 1 || !mac(&salted, b"Client Key", 10, &mut client.0) { return false; }
+    if addr(unsafe { SHA256(&raw const client.0[0], 32, &raw mut stored.0[0]) }) == 0 { return false; }
+    if !mac(&stored, message, size, proof) { return false; }
+    let mut i = 0usize;
+    while i < 32 { proof[i] = proof[i] ^ client.0[i]; i += 1; }
+    mac(&salted, b"Server Key", 10, &mut server.0) && mac(&server, message, size, signature)
+}
+
+pub fn verify(signature: &[u8; 32], frame: &[u8; 4096]) -> bool {
+    let mut expected = [0u8; 45];
+    if !encode(signature, &mut expected) { return false; }
+    // The caller checked for an exact 44-byte verifier after "v=".
+    unsafe { CRYPTO_memcmp(&raw const expected[0], &raw const frame[11], 44) == 0 }
+}

@@ -1,3 +1,5 @@
+The SCRAM exchange fixture in openssl/tests.rt is adapted from [rust-postgres](https://github.com/rust-postgres/rust-postgres/blob/fba8a4b/postgres-protocol/src/authentication/sasl.rs).
+
 The SQLSTATE table in src/error.rt is adapted from [rust-postgres](https://github.com/rust-postgres/rust-postgres/blob/fba8a4b/tokio-postgres/src/error/sqlstate.rs).
 
 The MIT License (MIT)

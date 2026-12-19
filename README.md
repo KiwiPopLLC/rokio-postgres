@@ -22,7 +22,7 @@ async fn example(port: u16) -> Result<i32, Error> {
 }
 ```
 
-Use a disposable local cluster with trusted local users. By default, connections use Unix sockets or IPv4 or IPv6 loopback. [Network mode](#trusted-network-connections) is opt-in. All transports use protocol 3.0 and require immediate AuthenticationOk. Only use an isolated database configured for this test.
+Use a disposable local cluster with trusted local users. By default, connections use Unix sockets or IPv4 or IPv6 loopback. [Network mode](#trusted-network-connections) is opt-in. All transports use protocol 3.0. By default the server must return immediate AuthenticationOk. For password authentication, see [SCRAM-SHA-256 with OpenSSL](openssl/README.md). Only use an isolated database configured for this test.
 
 ## Supported operations
 
@@ -166,7 +166,7 @@ The [encoder](src/packet.rt) sends Parse, Bind, Describe, Execute and Sync for a
 
 These buffers also apply to `execute` when a statement returns rows. A row-count or result-byte overflow drains to ReadyForQuery and returns `Error::Capacity`. A frame or column overflow, cancellation during I/O, EOF, malformed reply or transport failure makes the client unavailable. Drop it and reconnect. Large chains of awaits can exhaust the stack. The tests drive separate operation groups on the same client with `block_on`.
 
-Missing features include passwords and TLS, automatic pipelining of independent futures and a separate connection driver. No tracing or error-reporting library is required.
+Missing features include TLS, automatic pipelining of independent futures and a separate connection driver. No tracing or error-reporting library is required.
 
 ## Tests
 
@@ -328,7 +328,9 @@ the database. A query can supply any supported keyword. Repeated scalar
 settings use the last value. Use one list per host or port setting.
 
 URL components use percent escapes. A plus sign stays literal. Port
-numbers use plain decimal digits. Passwords, remote TCP hosts in local mode, TLS
+numbers use plain decimal digits. A password in a keyword, URI user info
+or query parameter requires the [SCRAM provider](openssl/README.md).
+Remote TCP hosts in local mode, TLS
 requirements, fragments, raw whitespace, malformed escapes and decoded
 NUL bytes return `InvalidConfig` with an input offset. See [URL cases](tests/wire.rt) and the
 [live startup check](tests/advanced.rt).
@@ -484,8 +486,9 @@ For an isolated test network, opt in with `Config::new_network()` or
 `Config::from_network_str`. The regular constructors retain their local
 restrictions. Network mode sends plaintext startup parameters, SQL and
 results, and does not verify the server's identity. Use only with a
-trusted peer and an isolated network. Passwords and TLS requirements
-are rejected.
+trusted peer and an isolated network. The optional [SCRAM provider](openssl/README.md)
+verifies the server proof but leaves the transport unencrypted.
+TLS requirements are rejected.
 
 ```rattle
 let config = Config::from_network_str(
@@ -697,8 +700,8 @@ async fn session(port: u16) -> Result<rokio_postgres::Client, rokio_postgres::Er
 
 Like tokio-postgres with `NoTls`, `Config::connect_raw` sends startup
 parameters over an existing stream. The caller must select and secure
-the peer. Use only a trusted test transport. No TLS handshake or password
-authentication is provided. The user, database, options and application
+the peer. Use only a trusted test transport. There is no TLS handshake.
+The [SCRAM provider](openssl/README.md) also works with raw streams. The user, database, options and application
 name are sent. Host, port, failover, target session checks, socket tuning
 and connection timeouts do not apply. To bound startup, wrap the future
 in `rokio::time::timeout`.

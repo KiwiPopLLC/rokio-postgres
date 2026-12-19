@@ -1,0 +1,82 @@
+use rokio_postgres::{Config, Error, auth::{Step, State, Failure}};
+use rokio_postgres_openssl::{enable, scram_sha256};
+
+async fn live(port: u16) -> u8 {
+    let mut cfg = Config::new();
+    cfg.port(port);
+    enable(&mut cfg);
+    if let Err(_) = cfg.password(b"wrong-test-password") { return 1; }
+    match cfg.connect().await {
+        Err(Error::Database([50,56,80,48,49])) => {}, _ => return 2,
+    }
+    if let Err(_) = cfg.password(b"synthetic-test-only") { return 3; }
+    let mut c = match cfg.connect().await { Ok(v) => v, _ => return 4 };
+    match c.query_int4(b"SELECT $1::int4", 42).await { Ok(42) => 0, _ => 5 }
+}
+
+fn main() -> u8 {
+    let vector = exchange(); if vector != 0 { return vector; }
+    let mut port = 0u16;
+    loop {
+        let mut b = 0u8;
+        // One live writable byte for the optional loopback port.
+        let n = unsafe { os::read(0, &raw mut b, 1) };
+        if n == 0 || b == 10 { break; }
+        if n != 1 || b < 48 || b > 57 || port > 6553 || (port == 6553 && b > 53) { return 6; }
+        port = port * 10 + (b - 48) as u16;
+    }
+    if port == 0 { return 0; }
+    match rokio::block_on(live(port)) { Ok(code) => code, _ => 7 }
+}
+
+// The exchange fixture from postgres-protocol/src/authentication/sasl.rs.
+fn step<const N: usize>(mode: Step, state: &mut State, cfg: &Config, msg: &[u8; N]) -> Result<usize, Error> {
+    if N > 4087 { return Err(Error::Capacity(4087)); }
+    let mut frame = [0u8; 4096];
+    let mut i = 0usize;
+    while i < N { frame[9 + i] = msg[i]; i += 1; }
+    scram_sha256(mode, state, cfg, &frame, N + 9)
+}
+
+fn equals<const N: usize>(state: &State, size: usize, message: &[u8; N]) -> bool {
+    if N > 512 || size != N { return false; }
+    let mut i = 0usize;
+    while i < N { if state.output[i] != message[i] { return false; } i += 1; }
+    true
+}
+
+fn exchange() -> u8 {
+    let mut cfg = Config::new();
+    if let Err(_) = cfg.password(b"foobar") { return 10; }
+    let mut state = State::new();
+    match step(Step::Initial, &mut state, &cfg, b"SCRAM-SHA-256-PLUS\0\0") {
+        Err(Error::Authentication(Failure::Mechanism)) => {}, _ => return 11,
+    }
+    if let Ok(_) = step(Step::Initial, &mut state, &cfg, b"SCRAM-SHA-256\0") { return 12; }
+    match step(Step::Initial, &mut state, &cfg, b"SCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0\0") {
+        Ok(32) => {}, _ => return 13,
+    }
+    state.nonce = *b"9IZ2O01zb9IgiIZ1WJ/zgpJB";
+    let first = b"r=9IZ2O01zb9IgiIZ1WJ/zgpJBjx/oIRLs02gGSHcw1KEty3eY,s=fs3IXBy7U7+IvVjZ,i=4096";
+    let n = match step(Step::Continue, &mut state, &cfg, first) { Ok(n) => n, _ => return 14 };
+    if !equals(&state, n, b"c=biws,r=9IZ2O01zb9IgiIZ1WJ/zgpJBjx/oIRLs02gGSHcw1KEty3eY,p=AmNKosjJzS31NTlQYNs5BTeQjdHdk7lOflDo5re2an8=") {
+        return 15;
+    }
+    let final_msg = b"v=U+ppxD5XUKtradnv8e2MkeupiA8FU87Sg8CXzXHDAzw=";
+    match step(Step::Final, &mut state, &cfg, final_msg) { Ok(0) => {}, _ => return 16 }
+    let mut bad = *final_msg;
+    bad[2] = b'V';
+    match step(Step::Final, &mut state, &cfg, &bad) {
+        Err(Error::Authentication(Failure::ServerSignature)) => {}, _ => return 17,
+    }
+    let mut other = *first;
+    other[2] = b'x';
+    if let Ok(_) = step(Step::Continue, &mut state, &cfg, &other) { return 18; }
+    if let Ok(_) = step(Step::Continue, &mut state, &cfg, b"r=9IZ2O01zb9IgiIZ1WJ/zgpJB,s=YWJj,i=4096") { return 19; }
+    if let Ok(_) = step(Step::Continue, &mut state, &cfg, b"r=9IZ2O01zb9IgiIZ1WJ/zgpJBx,s=Y#Jj,i=4096") { return 20; }
+    match step(Step::Continue, &mut state, &cfg, b"r=9IZ2O01zb9IgiIZ1WJ/zgpJBx,s=YWJj,i=100001") {
+        Err(Error::Authentication(Failure::Iterations)) => {}, _ => return 21,
+    }
+    if let Ok(_) = step(Step::Continue, &mut state, &cfg, b"r=9IZ2O01zb9IgiIZ1WJ/zgpJBx,s=YWJj,i=4095") { return 22; }
+    0
+}

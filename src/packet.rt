@@ -375,3 +375,18 @@ impl Packet {
         p
     }
 }
+
+impl Packet {
+    pub(crate) fn sasl(&mut self, initial: bool, message: &[u8; 512], n: usize) -> Result<(), Error> {
+        if n > 512 { return Err(Error::Capacity(512)); }
+        self.used = 0;
+        self.byte(b'p');
+        if initial {
+            self.int(22 + n as u32);
+            self.raw(b"SCRAM-SHA-256\0", 14);
+            self.int(n as u32);
+        } else { self.int(4 + n as u32); }
+        self.raw(message, n);
+        Ok(())
+    }
+}
