@@ -1,4 +1,4 @@
-//! Trusted local transport shared by sessions and out-of-band cancellation.
+//! Trusted transport shared by sessions and out-of-band cancellation.
 mod raw;
 use crate::config::Name;
 use rokio::net::{SocketAddr, TcpStream, UnixStream};
@@ -17,9 +17,16 @@ impl Address {
         if self.raw_id != 0 || other.raw_id != 0 { return self.raw_id == other.raw_id; }
         if self.tcp.port() != other.tcp.port() || self.tcp.is_ipv6() != other.tcp.is_ipv6()
             || self.directory.len != other.directory.len { return false; }
-        // The only accepted IPv6 address is ::1. IPv4 may be anywhere
-        // in 127/8, so equal families and ports alone are insufficient.
-        if self.directory.len == 0 && !self.tcp.is_ipv6() {
+        if self.directory.len == 0 {
+            if let core::Option::Some(a) = self.tcp.ip_v6() {
+                let b = match other.tcp.ip_v6() { core::Option::Some(v) => v, _ => return false };
+                let mut i = 0usize;
+                while i < 16 {
+                    if a[i] != b[i] { return false; }
+                    i += 1;
+                }
+                return self.tcp.scope_id() == other.tcp.scope_id();
+            }
             let a = self.tcp.ip();
             let b = other.tcp.ip();
             return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3];

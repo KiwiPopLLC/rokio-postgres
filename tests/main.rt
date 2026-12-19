@@ -107,7 +107,7 @@ fn main() -> u8 {
         if n == -4 { continue; }
         if n < 0 { return 8; }
         if n == 0 || byte == 10 { break; }
-        if digits == 0 && transport == 0 && (byte == b'v' || byte == b'u') {
+        if digits == 0 && transport == 0 && (byte == b'v' || byte == b'u' || byte == b'n') {
             transport = byte;
             continue;
         }

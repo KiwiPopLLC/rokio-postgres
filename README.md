@@ -22,7 +22,7 @@ async fn example(port: u16) -> Result<i32, Error> {
 }
 ```
 
-Use a disposable local cluster with trusted local users. The built-in transports use Unix sockets or IPv4 or IPv6 loopback. All transports use protocol 3.0 and require immediate AuthenticationOk. Only use an isolated database configured for this test.
+Use a disposable local cluster with trusted local users. By default, connections use Unix sockets or IPv4 or IPv6 loopback. [Network mode](#trusted-network-connections) is opt-in. All transports use protocol 3.0 and require immediate AuthenticationOk. Only use an isolated database configured for this test.
 
 ## Supported operations
 
@@ -97,7 +97,7 @@ A pipeline does not make a group of statements atomic.
 - `query_raw` accepts SQL bytes or a prepared statement and returns a `RowStream`. Await `next()` until `MaybeRow::None`, then inspect `rows_affected()`. Use `finish()` to discard the remaining rows and get the count. Check errors when consuming the stream because PostgreSQL can reject the query after the initial write. Dropping an unfinished stream prevents client reuse. `query_typed_raw` accepts SQL bytes and `Params`. `execute_raw` drains the stream and returns the count.
 - For server-side pagination, use `tx.bind(&statement, &params)` and `tx.query_portal(&portal, max_rows)`. PostgreSQL retains the cursor between calls. Use page sizes from 1 to 64, with a smaller size for wide rows. Zero asks PostgreSQL for all remaining rows. Stop on a short page, then call `tx.close_portal(portal)` or end the transaction. To stream an entire page without collecting it, use `query_portal_raw`.
 - `copy_in` and `copy_out` use one trusted COPY statement and stream raw payloads. For input, await `sink.send(&bytes, len)` for each chunk, then await `sink.finish()` for the row count. `sink.abort()` sends CopyFail and returns PostgreSQL's database error after synchronization. For output, await `stream.next(&mut buffer)` until `CopyChunk::Done(count)`. `CopyChunk::Data(len)` gives the number of bytes written. A short buffer returns `Capacity` and preserves the pending chunk for retry. Dropping either stream before synchronization prevents client reuse.
-- Take a `cancel_token()` before borrowing a client or transaction for a long query. Its `cancel_query()` opens a separate socket to the same local endpoint and requests cancellation. Check the original query result for SQLSTATE 57014. Cancellation can race completion. Dropping a query future does not send a cancellation request. `check_connection()` sends an empty simple query and waits for ReadyForQuery.
+- Take a `cancel_token()` before borrowing a client or transaction for a long query. Its `cancel_query()` opens a separate socket to the same selected endpoint and requests cancellation. Check the original query result for SQLSTATE 57014. Cancellation can race completion. Dropping a query future does not send a cancellation request. `check_connection()` sends an empty simple query and waits for ReadyForQuery.
 
 ### Notifications
 
@@ -166,7 +166,7 @@ The [encoder](src/packet.rt) sends Parse, Bind, Describe, Execute and Sync for a
 
 These buffers also apply to `execute` when a statement returns rows. A row-count or result-byte overflow drains to ReadyForQuery and returns `Error::Capacity`. A frame or column overflow, cancellation during I/O, EOF, malformed reply or transport failure makes the client unavailable. Drop it and reconnect. Large chains of awaits can exhaust the stack. The tests drive separate operation groups on the same client with `block_on`.
 
-Missing features include passwords and TLS, remote hosts, automatic pipelining of independent futures and a separate connection driver. No tracing or error-reporting library is required.
+Missing features include passwords and TLS, automatic pipelining of independent futures and a separate connection driver. No tracing or error-reporting library is required.
 
 ## Tests
 
@@ -301,7 +301,7 @@ early leaves this client unavailable for reuse. See the
 `postgresql://postgres@localhost:5432/postgres?application_name=job%20runner`.
 The local client maps localhost directly to 127.0.0.1. With an IPv6-capable
 Rokio checkout, use `postgresql://postgres@[::1]:5432/postgres`,
-`host=::1` or `config.host(b"::1")` to select IPv6. The only accepted TCP host
+`host=::1` or `config.host(b"::1")` to select IPv6. In local mode the only accepted TCP host
 spellings are `localhost`, `127.0.0.1` and `::1`. Use `config.endpoint()`
 for TCP settings. A nonempty `config.get_host_path()` takes priority.
 
@@ -325,13 +325,12 @@ Use the decimal port alone for the full IPv4 suite.
 
 The path names
 the database. A query can supply any supported keyword. Repeated scalar
-settings use the last value. Multiple hosts or ports are rejected.
+settings use the last value. Use one list per host or port setting.
 
 URL components use percent escapes. A plus sign stays literal. Port
-numbers use plain decimal digits. Passwords, remote TCP hosts, TLS
+numbers use plain decimal digits. Passwords, remote TCP hosts in local mode, TLS
 requirements, fragments, raw whitespace, malformed escapes and decoded
-NUL bytes return `InvalidConfig` with an input offset. This remains a
-trusted local client. See [URL cases](tests/wire.rt) and the
+NUL bytes return `InvalidConfig` with an input offset. See [URL cases](tests/wire.rt) and the
 [live startup check](tests/advanced.rt).
 
 ### Column metadata
@@ -454,8 +453,42 @@ the selected endpoint. `host_count()` and `get_ports()` expose the effective
 host count and the array of ports with its active length. Single-endpoint
 getters describe the first entry. For compatibility the `host` and
 `host_path` setters replace the list, and `port` sets a common port.
-Repeated host or port keys remain invalid. Built-in connections
-support only loopback addresses and local Unix sockets.
+Repeated host or port keys remain invalid.
+
+### Trusted network connections
+
+For an isolated test network, opt in with `Config::new_network()` or
+`Config::from_network_str`. The regular constructors retain their local
+restrictions. Network mode sends plaintext startup parameters, SQL and
+results, and does not verify the server's identity. Use only with a
+trusted peer and an isolated network. Passwords and TLS requirements
+are rejected.
+
+```rattle
+let config = Config::from_network_str(
+    b"host=pg-primary,pg-secondary port=5432 user=postgres dbname=postgres",
+);
+```
+
+Call `connect().await` on the resulting config. Each TCP host can be a
+numeric IPv4 or IPv6 address or a name accepted by Rokio. A matching
+`hostaddr` skips DNS. Rokio uses its hosts file and DNS resolver, with up
+to 16 addresses per name. The client tries the resolved addresses before
+advancing to the next host. Random load balancing shuffles both lists.
+Each socket gets its own connect timeout. A cancellation token retains
+the selected address and port.
+
+For a DNS name, `endpoint()` reports an unspecified IP and the configured
+port. Use `resolve_host(index).await` and iterate with `next()` to inspect
+TCP candidates. Out-of-range indices and Unix sockets return
+`InvalidConfig(index)`.
+
+The optional [network test](tests/portal.rt) runs with input `n5432`.
+On an isolated network, provide a disposable trusted PostgreSQL server
+on port 5432 with DNS alias `pgsrv`. In the client hosts file, map
+`pgpair` to 127.0.0.1 first and the server IPv4 address second. Leave
+the client's loopback port 5432 and server port 1 closed. The test checks
+name resolution, fallback, cancellation and reuse after cancellation.
 
 ### Raw JSON
 

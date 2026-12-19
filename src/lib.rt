@@ -71,16 +71,44 @@ pub struct Client {
     read_len: usize,
 }
 
-/// Open a trusted local connection. The client owns and polls the socket directly.
+/// Open a trusted connection. The client owns and polls the socket directly.
 pub async fn connect(config: &Config) -> Result<Client, Error> {
     let order = match config.order() { Ok(v) => v, Err(e) => return Err(e) };
     let mut index = 0usize;
     loop {
-        match connect_one(config, config.address(order[index])).await {
+        match connect_host(config, order[index]).await {
             Ok(client) => return Ok(client),
             Err(e) => {
                 index += 1;
                 if index == config.host_count() { return Err(e); }
+            }
+        }
+    }
+}
+
+// Exhaust one hostname before advancing to the next host/port pair.
+// Retain the selected numeric peer for cancellation, even if DNS changes.
+async fn connect_host(config: &Config, index: usize) -> Result<Client, Error> {
+    let mut address = config.address(index);
+    if address.directory.len != 0 { return connect_one(config, address).await; }
+    let mut resolved = match config.resolve_host(index).await { Ok(v) => v, Err(e) => return Err(e) };
+    let mut peers = [address.tcp; 16];
+    let mut count = 0usize;
+    while let core::Option::Some(peer) = resolved.next() {
+        if count == 16 { return Err(Error::Capacity(16)); }
+        peers[count] = peer;
+        count += 1;
+    }
+    if count == 0 { return Err(Error::Io(-2)); }
+    let order = match config.indices(count) { Ok(v) => v, Err(e) => return Err(e) };
+    let mut i = 0usize;
+    loop {
+        address.tcp = peers[order[i]];
+        match connect_one(config, address).await {
+            Ok(client) => return Ok(client),
+            Err(e) => {
+                i += 1;
+                if i == count { return Err(e); }
             }
         }
     }

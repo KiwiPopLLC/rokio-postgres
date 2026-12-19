@@ -130,6 +130,7 @@ fn catalog() -> u8 {
 }
 
 pub fn check() -> u8 {
+    let net = network(); if net != 0 { return net; }
     let types = catalog(); if types != 0 { return types; }
     let addresses = host_addresses(); if addresses != 0 { return addresses; }
     let options = socket_settings();
@@ -380,4 +381,32 @@ fn host_addresses() -> u8 {
     if let Ok(_) = Config::from_str(b"load_balance_hosts=roundrobin") { return 119; }
     if let Ok(_) = Config::from_str(b"postgres://localhost/db?hostaddr=192.0.2.1") { return 120; }
     match Config::from_str(b"hostaddr=::1,invalid") { Err(Error::InvalidConfig(13)) => 0, _ => 121 }
+}
+
+fn network() -> u8 {
+    use rokio_postgres::Config;
+    if let Ok(_) = Config::from_str(b"host=db.example") { return 1; }
+    if let Ok(_) = Config::from_str(b"hostaddr=192.0.2.1") { return 2; }
+    let v4 = match Config::from_network_str(b"host=192.0.2.1 port=6543") {
+        Ok(c) => c, _ => return 3,
+    };
+    if v4.endpoint().ip()[0] != 192 || v4.endpoint().port() != 6543 { return 4; }
+    let v6 = match Config::from_network_str(b"postgres://[2001:db8::3]:5433/db") {
+        Ok(c) => c, _ => return 5,
+    };
+    match v6.endpoint().ip_v6() {
+        core::Option::Some(ip) => if ip[15] != 3 || v6.endpoint().port() != 5433 { return 6; },
+        _ => return 7,
+    }
+    if let Ok(_) = Config::from_network_str(b"host=a..b") { return 8; }
+    if let Ok(_) = Config::from_network_str(b"host=999.0.0.1") { return 9; }
+    if let Ok(_) = Config::from_network_str(b"host=db sslmode=require") { return 10; }
+    if let Ok(_) = Config::from_network_str(b"postgres://user:secret@db/db") { return 11; }
+    let host = match Config::from_network_str(b"host=db.example hostaddr=192.0.2.2") {
+        Ok(c) => c, _ => return 12,
+    };
+    if host.endpoint().ip()[3] != 2 { return 13; }
+    match rokio::block_on(host.resolve_host(1)) {
+        Ok(Err(Error::InvalidConfig(1))) => 0, _ => 14,
+    }
 }

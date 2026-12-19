@@ -55,6 +55,7 @@ async fn slow(client: &mut Client) -> u8 {
 }
 
 pub fn run(port: u16, transport: u8) -> u8 {
+    if transport == b'n' { return network(port); }
     let mut config = rokio_postgres::Config::new();
     if transport == b'u' {
         config = match rokio_postgres::Config::from_str(b"postgresql:///postgres?host=%2Frun%2Fpostgresql") {
@@ -208,4 +209,65 @@ async fn raw_cancel(token: CancelToken, port: u16, client: &mut Client) -> u8 {
     let (sent, result) = rokio::join!(send_raw(token, port), slow(client));
     if sent != 0 { return sent; }
     result
+}
+
+// Isolated test network. pgsrv is a DNS alias. pgpair has a closed
+// loopback address followed by the actual server in the hosts file.
+fn network(port: u16) -> u8 {
+    use rokio_postgres::Config;
+    let mut named = Config::new_network();
+    if let Err(_) = named.host(b"pgsrv") { return 1; }
+    named.port(port);
+    let mut resolved = match rokio::block_on(named.resolve_host(0)) {
+        Ok(Ok(v)) => v, _ => return 2,
+    };
+    let ip = match resolved.next() {
+        core::Option::Some(v) => v.ip(), _ => return 3,
+    };
+    if ip[0] == 127 || ip[0] == 0 { return 4; }
+    let mut pair = match Config::from_network_str(b"postgresql://postgres@pgpair/postgres") {
+        Ok(v) => v, _ => return 5,
+    };
+    pair.port(port);
+    let mut both = match rokio::block_on(pair.resolve_host(0)) {
+        Ok(Ok(v)) => v, _ => return 6,
+    };
+    match both.next() { core::Option::Some(a) => if a.ip()[0] != 127 { return 7; }, _ => return 8 }
+    match both.next() { core::Option::Some(a) => if a.ip()[0] != ip[0] { return 9; }, _ => return 10 }
+    let ports = match Config::from_network_str(b"host=pgsrv,pgsrv port=1,5432") {
+        Ok(v) => v, _ => return 11,
+    };
+    let mut pinned = Config::new_network();
+    if let Err(_) = pinned.host(b"missing.invalid") { return 12; }
+    if let Err(_) = pinned.hostaddr(rokio::net::IpAddr::V4(ip)) { return 13; }
+    pinned.port(port);
+    let mut numeric = Config::new_network();
+    if let Err(_) = numeric.hostaddr(rokio::net::IpAddr::V4(ip)) { return 14; }
+    numeric.port(port);
+    let mut fallback = match Config::from_network_str(b"host=missing.invalid,pgsrv") {
+        Ok(v) => v, _ => return 15,
+    };
+    fallback.port(port);
+    if !reachable(&named) { return 16; }
+    if !reachable(&pair) { return 17; }
+    if !reachable(&ports) { return 18; }
+    if !reachable(&pinned) { return 19; }
+    if !reachable(&numeric) { return 20; }
+    if !reachable(&fallback) { return 21; }
+    0
+}
+
+fn reachable(config: &rokio_postgres::Config) -> bool {
+    let mut client = match rokio::block_on(config.connect()) {
+        Ok(Ok(c)) => c, _ => return false,
+    };
+    let p = Params::new();
+    let sql = b"SELECT 1 WHERE inet_client_addr() <> inet '127.0.0.1' AND inet_server_addr() <> inet '127.0.0.1'";
+    match rokio::block_on(client.query(sql, &p)) {
+        Ok(Ok(rows)) => if rows.len() != 1 { return false; }, _ => return false,
+    }
+    let token = client.cancel_token();
+    match rokio::Runtime::new().spawn(after_delay(token)).block_on(slow(&mut client)) {
+        Ok(0) => true, _ => false,
+    }
 }

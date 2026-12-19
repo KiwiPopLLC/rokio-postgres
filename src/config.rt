@@ -1,4 +1,4 @@
-//! Bounded startup options for a trusted, local PostgreSQL instance.
+//! Bounded startup options for a trusted PostgreSQL instance.
 use crate::{Client, Error};
 use rokio::net::{IpAddr, ToSocketAddrs};
 
@@ -39,12 +39,16 @@ pub enum LoadBalanceHosts { Disable, Random }
 
 impl Host {
     fn ipv6(&self) -> bool {
-        match self { Host::Tcp(n) => key(&n.bytes, 0, n.len, b"::1"), _ => false }
+        if let Host::Tcp(n) = self {
+            if let Ok(IpAddr::V6(_)) = IpAddr::from_slice(&n.bytes, n.len) { return true; }
+        }
+        false
     }
 }
 
 #[derive(Drop)]
 pub struct Config {
+    network: bool,
     target: TargetSessionAttrs,
     settings: SocketSettings,
     hosts: [Host; 8],
@@ -67,17 +71,27 @@ impl Config {
         user.set(b"postgres");
         let mut dbname = Name::empty();
         dbname.set(b"postgres");
-        Config { target: TargetSessionAttrs::Any, settings: SocketSettings::new(),
+        Config { network: false, target: TargetSessionAttrs::Any, settings: SocketSettings::new(),
             hosts: [Host::Tcp(Name::empty()); 8], count: 0,
             addresses: [IpAddr::V4([127, 0, 0, 1]); 8], address_count: 0,
             needs_address: None, balance: LoadBalanceHosts::Disable,
             ports: [5432u16; 8], port_count: 1, user, dbname, application_name: Name::empty(), options: Name::empty() }
     }
 
+    /// Explicitly permit plaintext startup on a trusted network.
+    pub fn new_network() -> Config {
+        let mut config = Config::new();
+        config.network = true;
+        config
+    }
+
     pub fn host<const N: usize>(&mut self, host: &[u8; N]) -> Result<(), Error> {
         let mut name = Name::empty();
         if let Err(e) = name.set(host) { return Err(e); }
-        self.hosts[0] = match local(&name) { Ok(v) => v, _ => return Err(Error::InvalidConfig(0)) };
+        let host = if self.network { self.parsed_host(&name, 0) } else {
+            match local(&name) { Ok(v) => Ok(v), _ => Err(Error::InvalidConfig(0)) }
+        };
+        self.hosts[0] = match host { Ok(v) => v, Err(e) => return Err(e) };
         self.needs_address = None;
         self.count = 1;
         self.port_count = 1;
@@ -99,9 +113,9 @@ impl Config {
     pub fn get_hosts(&self) -> (&[Host; 8], usize) { (&self.hosts, self.count) }
     pub fn get_hostaddrs(&self) -> (&[IpAddr; 8], usize) { (&self.addresses, self.address_count) }
 
-    /// Append one numeric address. Reject non-loopback peers before mutation.
+    /// Append one numeric address. Local configurations reject non-loopback peers before mutation.
     pub fn hostaddr(&mut self, addr: IpAddr) -> Result<(), Error> {
-        if self.address_count == 8 || !addr.is_loopback() { return Err(Error::InvalidConfig(0)); }
+        if self.address_count == 8 || (!self.network && !addr.is_loopback()) { return Err(Error::InvalidConfig(0)); }
         self.addresses[self.address_count] = addr;
         self.address_count += 1;
         Ok(())
@@ -126,17 +140,37 @@ impl Config {
         }
         let tcp = if self.address_count != 0 {
             (self.addresses[index], port).to_socket_addrs()
-        } else if host.ipv6() {
-            let mut ip = [0u8; 16];
-            ip[15] = 1;
-            rokio::net::SocketAddr::new_v6(ip, port, 0)
-        } else {
-            rokio::net::SocketAddr::new([127u8, 0, 0, 1], port)
-        };
+        } else if let Host::Tcp(name) = host {
+            if name.len == 0 || key(&name.bytes, 0, name.len, b"localhost") {
+                rokio::net::SocketAddr::new([127u8, 0, 0, 1], port)
+            } else {
+                match IpAddr::from_slice(&name.bytes, name.len) {
+                    Ok(ip) => (ip, port).to_socket_addrs(),
+                    // A DNS name has no synchronous IP. connect resolves it first.
+                    Err(_) => rokio::net::SocketAddr::new([0u8; 4], port),
+                }
+            }
+        } else { rokio::net::SocketAddr::new([127u8, 0, 0, 1], port) };
         crate::transport::Address { raw_id: 0, tcp, directory, settings: self.settings }
     }
 
-    /// First TCP endpoint. An explicit numeric address takes priority over the host.
+    /// Resolve one configured TCP host. Numeric hostaddr takes priority.
+    pub async fn resolve_host(&self, index: usize) -> Result<rokio::net::SocketAddrs, Error> {
+        if !self.compatible() || index >= self.host_count() { return Err(Error::InvalidConfig(index)); }
+        let addr = self.address(index);
+        if addr.directory.len != 0 { return Err(Error::InvalidConfig(index)); }
+        if self.network && self.address_count == 0 && self.count != 0 {
+            if let Host::Tcp(name) = &self.hosts[index] {
+                return match rokio::net::lookup_host((&name.bytes, name.len, addr.tcp.port())).await {
+                    Ok(v) => Ok(v), Err(e) => Err(Error::Io(e)),
+                };
+            }
+        }
+        match rokio::net::lookup_host(addr.tcp).await { Ok(v) => Ok(v), Err(e) => Err(Error::Io(e)) }
+    }
+
+    /// First TCP endpoint. An unresolved hostname returns an unspecified IP.
+    /// An explicit numeric address takes priority over the host.
     pub fn endpoint(&self) -> rokio::net::SocketAddr { self.address(0).tcp }
     pub fn port(&mut self, port: u16) { self.ports[0] = port; self.port_count = 1; }
     pub fn get_port(&self) -> u16 { self.ports[0] }
@@ -146,11 +180,16 @@ impl Config {
             && (self.port_count == 1 || self.port_count == self.host_count())
     }
 
-    // Names outside the built-in local set may label a numeric endpoint,
-    // but can never trigger a lookup or become an implicit loopback host.
+    // Local mode permits arbitrary labels only alongside hostaddr.
     fn parsed_host(&mut self, name: &Name, offset: usize) -> Result<Host, Error> {
         if let Ok(host) = local(name) { return Ok(host); }
         if name.len == 0 { return Err(Error::InvalidConfig(offset)); }
+        if self.network {
+            use rokio::net::Resolve;
+            return match (&name.bytes, name.len, 0u16).addresses() {
+                Ok(_) => Ok(Host::Tcp(*name)), Err(_) => Err(Error::InvalidConfig(offset)),
+            };
+        }
         let mut i = 0usize;
         while i < name.len {
             let b = name.bytes[i];
@@ -170,13 +209,17 @@ impl Config {
         Ok(self)
     }
 
-    pub(crate) fn order(&self) -> Result<[usize; 8], Error> {
+    pub(crate) fn order(&self) -> Result<[usize; 16], Error> {
         if !self.compatible() { return Err(Error::InvalidConfig(0)); }
-        let mut indices = [0usize, 1, 2, 3, 4, 5, 6, 7];
+        self.indices(self.host_count())
+    }
+
+    pub(crate) fn indices(&self, mut left: usize) -> Result<[usize; 16], Error> {
+        let mut indices = [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        if left > 16 { return Err(Error::Capacity(16)); }
         if let LoadBalanceHosts::Disable = self.balance { return Ok(indices); }
         // Shuffle endpoint indices, keeping each host, IP and port together.
         // Rejection sampling gives every remaining index equal weight.
-        let mut left = self.host_count();
         let mut bytes = [0u8; 16];
         let mut pos = 0usize;
         let mut end = 0usize;
@@ -319,9 +362,19 @@ impl Config {
     /// Parse local keyword/value connection strings and PostgreSQL URLs. Refuse unknown keys so
     /// unsupported host, transport and authentication settings cannot be lost.
     pub fn from_str<const N: usize>(s: &[u8; N]) -> Result<Config, Error> {
-        if key(s, 0, 11, b"postgres://") { return uri(s, 11); }
-        if key(s, 0, 13, b"postgresql://") { return uri(s, 13); }
+        Config::parse(s, false)
+    }
+
+    /// Like from_str, with DNS and non-loopback endpoints enabled.
+    pub fn from_network_str<const N: usize>(s: &[u8; N]) -> Result<Config, Error> {
+        Config::parse(s, true)
+    }
+
+    fn parse<const N: usize>(s: &[u8; N], network: bool) -> Result<Config, Error> {
+        if key(s, 0, 11, b"postgres://") { return uri(s, 11, network); }
+        if key(s, 0, 13, b"postgresql://") { return uri(s, 13, network); }
         let mut config = Config::new();
+        config.network = network;
         let mut has_port = false;
         let mut has_host = false;
         let mut i = 0usize;
@@ -433,8 +486,9 @@ fn port_number<const N: usize>(s: &[u8; N], start: usize, end: usize) -> Result<
     Ok(n as u16)
 }
 
-fn uri<const N: usize>(s: &[u8; N], start: usize) -> Result<Config, Error> {
+fn uri<const N: usize>(s: &[u8; N], start: usize, network: bool) -> Result<Config, Error> {
     let mut config = Config::new();
+    config.network = network;
     let mut i = start;
     while i < N {
         if s[i] <= 32 || s[i] == 127 || s[i] == 35 { return Err(Error::InvalidConfig(i)); }

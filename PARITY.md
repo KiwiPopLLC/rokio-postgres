@@ -28,11 +28,19 @@ Use a disposable local PostgreSQL cluster for live tests. The JSON adapter
 uses Ravel JSON. The Raxum notification integration also exercises
 LISTEN/NOTIFY over a live connection.
 
+The [network tests](tests/portal.rt) follow the upstream
+[connection loop](https://github.com/rust-postgres/rust-postgres/blob/fba8a4ba40e3bda6cdee5b821c7ebc4e4e5e5d33/tokio-postgres/src/connect.rs).
+Both clients reached PostgreSQL 17 across an isolated network in six
+cases covering DNS, two addresses for one name, port fallback, numeric
+override, numeric addressing and failed lookup followed by a valid host.
+Each case also canceled a sleeping query, checked SQLSTATE 57014 and
+reused the session.
+
 ## Remaining differences
 
-* Built-in transport supports loopback TCP and local Unix sockets with
-  trusted authentication. Password authentication, TLS and remote host
-  resolution are unavailable. `connect_raw` accepts an existing stream
+* TCP beyond loopback and DNS require explicit network mode. Rokio's
+  bounded resolver differs from the system resolver. Password
+  authentication and TLS are unavailable. `connect_raw` accepts an existing stream
   and requires a separate caller-supplied stream for raw cancellation.
 * The client drives requests and borrows a connection for message polling.
   Use explicit pipelines. There is no independently spawned connection
