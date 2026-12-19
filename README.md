@@ -164,7 +164,7 @@ The [encoder](src/packet.rt) sends Parse, Bind, Describe, Execute and Sync for a
 
 These buffers also apply to `execute` when a statement returns rows. A row-count or result-byte overflow drains to ReadyForQuery and returns `Error::Capacity`. A frame or column overflow, cancellation during I/O, EOF, malformed reply or transport failure makes the client unavailable. Drop it and reconnect. Large chains of awaits can exhaust the stack. The tests drive separate operation groups on the same client with `block_on`.
 
-Missing features include passwords and TLS, remote hosts, automatic pipelining of independent futures, text-protocol streaming and a separate connection driver. No tracing or error-reporting library is required.
+Missing features include passwords and TLS, remote hosts, automatic pipelining of independent futures and a separate connection driver. No tracing or error-reporting library is required.
 
 ## Tests
 
@@ -213,7 +213,7 @@ local fixtures only.
 
 `Row::raw_size_bytes` includes each field's four-byte length and payload. `Error::sql_state` exposes the five-byte database code as `error::SqlState` for comparison with named constants using `equals`. Extension codes round-trip unchanged. `Error::code` remains available.
 
-`Config::from_str` parses local keyword/value pairs with ASCII whitespace, single quotes and backslash escapes. It accepts one optional local host, one port, user, dbname, application_name, options and `sslmode=disable`. Values must occupy 1 to 63 bytes. Unknown keys and multiple endpoints return `InvalidConfig` with the byte offset.
+`Config::from_str` parses local keyword/value pairs with ASCII whitespace, single quotes and backslash escapes. It accepts local host and port lists, user, dbname, application_name, options and `sslmode=disable`. Values must occupy 1 to 63 bytes. Unknown keys and incompatible endpoint counts return `InvalidConfig` with the byte offset.
 
 ### Server parameters
 
@@ -308,8 +308,8 @@ For Unix-domain sockets, use `config.host_path(b"/run/postgresql")`,
 `host=/run/postgresql` or `postgresql:///postgres?host=%2Frun%2Fpostgresql`.
 Supply a trusted absolute directory of at most 63 bytes. The client joins
 it with `.s.PGSQL.` and the decimal port for both sessions and cancellation.
-It does not fall back to TCP. Prepared statements and portals also check
-the directory. Relative paths and multiple endpoints are unsupported.
+A single directory has no implicit TCP fallback. Prepared statements and
+portals also check the directory. Relative paths are unsupported.
 These builds require Rokio with `SocketAddr::from_pathname_prefix`.
 
 To test Unix sockets, run the binary in the server's filesystem namespace
@@ -407,8 +407,28 @@ See [parser cases](tests/wire.rt) and [transport checks](tests/portal.rt).
 `target_session_attrs=any` (default), `read-only` and `read-write`.
 The latter two run `SHOW transaction_read_only` after startup and return
 `Error::SessionMismatch` if the server setting differs. This checks the
-session mode, including startup options. It does not change the setting or
-retry another host.
+session mode, including startup options. The client leaves that setting unchanged
+and tries the next configured endpoint after a mismatch.
+
+### Ordered local failover
+
+Use up to eight trusted local endpoints in a connection string. Examples
+include `host=/run/postgresql,127.0.0.1 port=5432,5433` and
+`postgresql://postgres@[::1]:5433,localhost:5432/postgres`. In keyword
+form one port applies to every host. Otherwise the counts must match.
+An empty entry in a comma-separated port list selects 5432. Each keyword
+value, including a list, is limited to 63 bytes.
+
+The client tries startup and session selection in order and returns the
+last error if all attempts fail. Cancellation and statement ownership use
+the selected endpoint. `host_count()` and `get_ports()` expose the effective
+host count and the array of ports with its active length. Single-endpoint
+getters describe the first entry. For compatibility the `host` and
+`host_path` setters replace the list, and `port` sets a common port.
+Repeated host or port keys remain invalid. Random load balancing and
+remote endpoints are unsupported.
+
+### Raw JSON
 
 The optional JSON adapter also provides `RawJson<N>`, wrapping
 `ravel_json::OwnedRawValue<N>`. It is the bounded equivalent of

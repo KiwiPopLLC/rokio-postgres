@@ -29,13 +29,17 @@ impl Name {
 #[derive(Copy, Drop)]
 pub enum TargetSessionAttrs { Any, ReadWrite, ReadOnly }
 
+#[derive(Copy, Drop)]
+struct Local { ipv6: bool, directory: Name }
+
 #[derive(Drop)]
 pub struct Config {
     target: TargetSessionAttrs,
     settings: SocketSettings,
-    port: u16,
-    ipv6: bool,
-    directory: Name,
+    hosts: [Local; 8],
+    count: usize,
+    ports: [u16; 8],
+    port_count: usize,
     pub(crate) user: Name,
     pub(crate) dbname: Name,
     pub(crate) application_name: Name,
@@ -48,13 +52,15 @@ impl Config {
         user.set(b"postgres");
         let mut dbname = Name::empty();
         dbname.set(b"postgres");
-        Config { target: TargetSessionAttrs::Any, settings: SocketSettings::new(), port: 5432, ipv6: false, directory: Name::empty(), user, dbname, application_name: Name::empty(), options: Name::empty() }
+        Config { target: TargetSessionAttrs::Any, settings: SocketSettings::new(), hosts: [Local { ipv6: false, directory: Name::empty() }; 8], count: 1, ports: [5432u16; 8], port_count: 1, user, dbname, application_name: Name::empty(), options: Name::empty() }
     }
 
     pub fn host<const N: usize>(&mut self, host: &[u8; N]) -> Result<(), Error> {
         let mut name = Name::empty();
         if let Err(e) = name.set(host) { return Err(e); }
-        if !local(self, &name) { return Err(Error::InvalidConfig(0)); }
+        self.hosts[0] = match local(&name) { Ok(v) => v, _ => return Err(Error::InvalidConfig(0)) };
+        self.count = 1;
+        self.port_count = 1;
         Ok(())
     }
 
@@ -64,26 +70,66 @@ impl Config {
     }
 
     pub fn get_host_path(&self) -> (&[u8; 64], usize) {
-        (&self.directory.bytes, self.directory.len)
+        (&self.hosts[0].directory.bytes, self.hosts[0].directory.len)
     }
 
-    pub(crate) fn address(&self) -> crate::transport::Address {
-        crate::transport::Address { tcp: self.endpoint(), directory: self.directory, settings: self.settings }
-    }
+    pub fn host_count(&self) -> usize { self.count }
+    pub fn get_ports(&self) -> (&[u16; 8], usize) { (&self.ports, self.port_count) }
 
-    /// TCP settings only. A configured host path takes priority over TCP.
-    pub fn endpoint(&self) -> rokio::net::SocketAddr {
-        if self.ipv6 {
+    pub(crate) fn address(&self, index: usize) -> crate::transport::Address {
+        let host = self.hosts[index];
+        let port = if self.port_count == 1 { self.ports[0] } else { self.ports[index] };
+        let tcp = if host.ipv6 {
             let mut ip = [0u8; 16];
             ip[15] = 1;
-            rokio::net::SocketAddr::new_v6(ip, self.port, 0)
+            rokio::net::SocketAddr::new_v6(ip, port, 0)
         } else {
-            rokio::net::SocketAddr::new([127u8, 0, 0, 1], self.port)
-        }
+            rokio::net::SocketAddr::new([127u8, 0, 0, 1], port)
+        };
+        crate::transport::Address { tcp, directory: host.directory, settings: self.settings }
     }
 
-    pub fn port(&mut self, port: u16) { self.port = port; }
-    pub fn get_port(&self) -> u16 { self.port }
+    /// First TCP endpoint. A host path takes priority over TCP.
+    pub fn endpoint(&self) -> rokio::net::SocketAddr { self.address(0).tcp }
+    pub fn port(&mut self, port: u16) { self.ports[0] = port; self.port_count = 1; }
+    pub fn get_port(&self) -> u16 { self.ports[0] }
+
+    fn validate_endpoints(self, offset: usize) -> Result<Self, Error> {
+        if self.port_count > 1 && self.port_count != self.count { return Err(Error::InvalidConfig(offset)); }
+        Ok(self)
+    }
+
+    fn list(&mut self, value: &Name, offset: usize, ports: bool) -> Result<(), Error> {
+        let mut first = 0usize;
+        let mut index = 0usize;
+        loop {
+            if index >= 8 { return Err(Error::InvalidConfig(offset + first)); }
+            let mut end = first;
+            while end < value.len && value.bytes[end] != 44 { end += 1; }
+            if ports {
+                self.ports[index] = if first == end { 5432 } else {
+                    match port_number(&value.bytes, first, end) {
+                        Ok(n) => n, Err(Error::InvalidConfig(i)) => return Err(Error::InvalidConfig(offset + i)),
+                        Err(e) => return Err(e),
+                    }
+                };
+            } else {
+                let mut part = Name::empty();
+                while first + part.len < end {
+                    part.bytes[part.len] = value.bytes[first + part.len];
+                    part.len += 1;
+                }
+                self.hosts[index] = match local(&part) {
+                    Ok(v) => v, _ => return Err(Error::InvalidConfig(offset + first)),
+                };
+            }
+            index += 1;
+            if end == value.len { break; }
+            first = end + 1;
+        }
+        if ports { self.port_count = index; } else { self.count = index; }
+        Ok(())
+    }
 
     pub fn user<const N: usize>(&mut self, value: &[u8; N]) -> Result<(), Error> {
         self.user.set(value)
@@ -145,7 +191,7 @@ impl Config {
         let mut i = 0usize;
         loop {
             while i < N && space(s[i]) { i += 1; }
-            if i == N { return Ok(config); }
+            if i == N { return config.validate_endpoints(i); }
             let start = i;
             while i < N && !space(s[i]) && s[i] != 61 { i += 1; }
             let end = i;
@@ -157,7 +203,6 @@ impl Config {
             if quoted { i += 1; }
             let first = i;
             let port = key(s, start, end, b"port");
-            let mut number = 0u32;
             let mut value = Name::empty();
             while i < N {
                 if (quoted && s[i] == 39) || (!quoted && space(s[i])) { break; }
@@ -166,11 +211,6 @@ impl Config {
                     if i == N { return Err(Error::InvalidConfig(i)); }
                 }
                 if s[i] == 0 || value.len == 63 { return Err(Error::InvalidConfig(i)); }
-                if port {
-                    if s[i] < 48 || s[i] > 57 { return Err(Error::InvalidConfig(i)); }
-                    number = number * 10 + (s[i] - 48) as u32;
-                    if number > 65535 { return Err(Error::InvalidConfig(i)); }
-                }
                 value.bytes[value.len] = s[i];
                 value.len += 1;
                 i += 1;
@@ -184,7 +224,7 @@ impl Config {
             if port {
                 if has_port { return Err(Error::InvalidConfig(start)); }
                 has_port = true;
-                config.port = number as u16;
+                if let Err(e) = config.list(&value, first, true) { return Err(e); }
             }
             else if key(s, start, end, b"user") { config.user = value; }
             else if key(s, start, end, b"dbname") { config.dbname = value; }
@@ -193,7 +233,7 @@ impl Config {
             else if key(s, start, end, b"host") {
                 if has_host { return Err(Error::InvalidConfig(start)); }
                 has_host = true;
-                if !local(&mut config, &value) { return Err(Error::InvalidConfig(first)); }
+                if let Err(e) = config.list(&value, first, false) { return Err(e); }
             }
             else if key(s, start, end, b"sslmode") && key(&value.bytes, 0, value.len, b"disable") {}
             else if config.connection_option(s, start, end, &value) {}
@@ -202,18 +242,12 @@ impl Config {
     }
 }
 
-fn local(config: &mut Config, host: &Name) -> bool {
-    if host.len > 0 && host.bytes[0] == 47 {
-        config.directory = *host;
-        config.ipv6 = false;
-        return true;
-    }
-    let v6 = key(&host.bytes, 0, host.len, b"::1");
-    if !v6 && !key(&host.bytes, 0, host.len, b"127.0.0.1")
-        && !key(&host.bytes, 0, host.len, b"localhost") { return false; }
-    config.directory = Name::empty();
-    config.ipv6 = v6;
-    true
+fn local(host: &Name) -> Result<Local, ()> {
+    if host.len > 0 && host.bytes[0] == 47 { return Ok(Local { directory: *host, ipv6: false }); }
+    let ipv6 = key(&host.bytes, 0, host.len, b"::1");
+    if !ipv6 && !key(&host.bytes, 0, host.len, b"127.0.0.1")
+        && !key(&host.bytes, 0, host.len, b"localhost") { return Err(()); }
+    Ok(Local { directory: Name::empty(), ipv6 })
 }
 
 fn hex(b: u8) -> u8 {
@@ -283,27 +317,43 @@ fn uri<const N: usize>(s: &[u8; N], start: usize) -> Result<Config, Error> {
         }
         i += 1;
     }
-    let mut end = host;
-    let bracket = host < i && s[host] == 91;
-    if bracket {
-        while end < i && s[end] != 93 { end += 1; }
-        if end == i { return Err(Error::InvalidConfig(host)); }
-        end += 1;
-        if end < i && s[end] != 58 { return Err(Error::InvalidConfig(end)); }
-    } else {
-        while end < i && s[end] != 58 { end += 1; }
+    let mut has_host = false;
+    let mut has_port = false;
+    let mut index = 0usize;
+    while host < i {
+        if index == 8 { return Err(Error::InvalidConfig(host)); }
+        let mut stop = host;
+        while stop < i && s[stop] != 44 { stop += 1; }
+        let mut end = host;
+        let bracket = s[host] == 91;
+        if bracket {
+            while end < stop && s[end] != 93 { end += 1; }
+            if end == stop { return Err(Error::InvalidConfig(host)); }
+            end += 1;
+            if end < stop && s[end] != 58 { return Err(Error::InvalidConfig(end)); }
+        } else {
+            while end < stop && s[end] != 58 { end += 1; }
+        }
+        if end > host {
+            let left = if bracket { host + 1 } else { host };
+            let right = if bracket { end - 1 } else { end };
+            let name = match component(s, left, right) { Ok(v) => v, Err(e) => return Err(e) };
+            let addr = match local(&name) { Ok(v) => v, _ => return Err(Error::InvalidConfig(host)) };
+            if bracket && !addr.ipv6 { return Err(Error::InvalidConfig(host)); }
+            config.hosts[index] = addr;
+            has_host = true;
+        } else if stop != i || index != 0 { return Err(Error::InvalidConfig(host)); }
+        if end < stop {
+            config.ports[index] = match port_number(s, end + 1, stop) { Ok(n) => n, Err(e) => return Err(e) };
+            has_port = true;
+        }
+        index += 1;
+        config.count = index;
+        if stop == i { break; }
+        host = stop + 1;
+        if host == i { return Err(Error::InvalidConfig(host)); }
     }
-    let mut has_host = end > host;
-    let mut has_port = end < i;
-    if has_host {
-        let left = if bracket { host + 1 } else { host };
-        let right = if bracket { end - 1 } else { end };
-        let name = match component(s, left, right) { Ok(v) => v, Err(e) => return Err(e) };
-        if !local(&mut config, &name) || (bracket && !config.ipv6) { return Err(Error::InvalidConfig(host)); }
-    }
-    if has_port {
-        config.port = match port_number(s, end + 1, i) { Ok(n) => n, Err(e) => return Err(e) };
-    }
+    if has_port { config.port_count = index; }
     if i < N && s[i] == 47 {
         i += 1;
         let db = i;
@@ -323,14 +373,15 @@ fn uri<const N: usize>(s: &[u8; N], start: usize) -> Result<Config, Error> {
         while i < N && s[i] != 38 { i += 1; }
         if key(&name.bytes, 0, name.len, b"port") {
             if has_port { return Err(Error::InvalidConfig(first)); }
-            config.port = match port_number(s, value_start, i) { Ok(n) => n, Err(e) => return Err(e) };
+            let ports = match component(s, value_start, i) { Ok(v) => v, Err(e) => return Err(e) };
+            if let Err(e) = config.list(&ports, value_start, true) { return Err(e); }
             has_port = true;
             continue;
         }
         let value = match component(s, value_start, i) { Ok(v) => v, Err(e) => return Err(e) };
         if key(&name.bytes, 0, name.len, b"host") {
             if has_host { return Err(Error::InvalidConfig(first)); }
-            if !local(&mut config, &value) { return Err(Error::InvalidConfig(value_start)); }
+            if let Err(e) = config.list(&value, value_start, false) { return Err(e); }
             has_host = true;
         } else if key(&name.bytes, 0, name.len, b"user") { config.user = value; }
         else if key(&name.bytes, 0, name.len, b"dbname") { config.dbname = value; }
@@ -340,7 +391,7 @@ fn uri<const N: usize>(s: &[u8; N], start: usize) -> Result<Config, Error> {
         else if config.connection_option(&name.bytes, 0, name.len, &value) {}
         else { return Err(Error::InvalidConfig(first)); }
     }
-    Ok(config)
+    config.validate_endpoints(N)
 }
 
 use rokio::time::Duration;

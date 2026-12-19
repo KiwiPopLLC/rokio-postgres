@@ -116,6 +116,7 @@ async fn aborted(client: &mut Client) -> u8 {
 }
 
 pub fn run(port: u16) -> u8 {
+    match rokio::block_on(failover(port)) { Ok(0) => {}, Ok(n) => return n, _ => return 207 }
     match rokio::block_on(url_connection(port)) { Ok(0) => {}, Ok(n) => return n, _ => return 181 }
     let mut config = Config::new();
     config.port(port);
@@ -331,4 +332,22 @@ async fn url_connection(port: u16) -> u8 {
     match client.query_one(sql, &Params::new()).await {
         Ok(r) => match r.int4(0) { Ok(2) => 0, _ => 186 }, _ => 187,
     }
+}
+
+async fn failover(port: u16) -> u8 {
+    let mut cfg = match Config::from_str(b"host=/nonexistent/rokio-test,localhost target_session_attrs=read-write") {
+        Ok(c) => c, _ => return 208,
+    };
+    cfg.port(port);
+    let mut c = match cfg.connect().await { Ok(c) => c, _ => return 209 };
+    if let Err(_) = c.check_connection().await { return 210; }
+    if let Err(_) = c.cancel_token().cancel_query().await { return 211; }
+    let mut cfg = match Config::from_str(b"postgresql://postgres@%2Fnonexistent%2Frokio-test,127.0.0.1/postgres") {
+        Ok(c) => c, _ => return 212,
+    };
+    cfg.port(port);
+    let mut c = match cfg.connect().await { Ok(c) => c, _ => return 213 };
+    if let Err(_) = c.check_connection().await { return 214; }
+    cfg.target_session_attrs(rokio_postgres::config::TargetSessionAttrs::ReadOnly);
+    match cfg.connect().await { Err(Error::SessionMismatch) => 0, _ => 215 }
 }

@@ -72,7 +72,20 @@ pub struct Client {
 
 /// Open a trusted local connection. The client owns and polls the socket directly.
 pub async fn connect(config: &Config) -> Result<Client, Error> {
-    let stream = match config.address().connect().await {
+    let mut index = 0usize;
+    loop {
+        match connect_one(config, config.address(index)).await {
+            Ok(client) => return Ok(client),
+            Err(e) => {
+                index += 1;
+                if index == config.host_count() { return Err(e); }
+            }
+        }
+    }
+}
+
+async fn connect_one(config: &Config, address: transport::Address) -> Result<Client, Error> {
+    let stream = match address.connect().await {
         Ok(s) => s,
         Err(code) => return Err(Error::Io(code)),
     };
@@ -81,7 +94,7 @@ pub async fn connect(config: &Config) -> Result<Client, Error> {
         inbox: Inbox::new(), read_buf: [0u8; 128], read_pos: 0, read_len: 0,
         stream, outbox: Packet::startup(config), decoder: Decoder::startup(),
         ready: true, status: 0, depth: 0, savepoints: [[0u8; 64]; 16],
-        lengths: [0usize; 16], cleanup: Packet::new(), address: config.address(), backend: 0, key: 0, last_id: 0,
+        lengths: [0usize; 16], cleanup: Packet::new(), address, backend: 0, key: 0, last_id: 0,
     };
     match client.request(false).await {
         Ok(_) => {

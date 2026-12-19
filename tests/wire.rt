@@ -256,7 +256,22 @@ fn urls() -> u8 {
     if let Ok(_) = Config::from_str(b"postgres://localhost:5432/db?port=5433") { return 167; }
     if let Ok(_) = Config::from_str(b"postgres:///bad%2") { return 168; }
     if let Ok(_) = Config::from_str(b"postgres:///bad%x1") { return 169; }
-    if let Ok(_) = Config::from_str(b"postgres://127.0.0.1,localhost/db") { return 170; }
+    let shared = match Config::from_str(b"postgres://127.0.0.1,localhost/db") { Ok(c) => c, _ => return 170 };
+    if shared.host_count() != 2 || shared.get_port() != 5432 { return 201; }
+    let mixed = match Config::from_str(b"postgres://[::1]:5433,localhost,127.0.0.1:5434/db") {
+        Ok(c) => c, _ => return 202,
+    };
+    let (ports, n) = mixed.get_ports();
+    if !mixed.endpoint().is_ipv6() || n != 3 || ports[0] != 5433 || ports[1] != 5432 || ports[2] != 5434 { return 203; }
+    let mixed = match Config::from_str(b"port=5400,,5402 host=localhost,::1,/tmp") { Ok(c) => c, _ => return 204 };
+    let (ports, n) = mixed.get_ports();
+    if n != 3 || ports[0] != 5400 || ports[1] != 5432 || ports[2] != 5402 { return 205; }
+    if let Ok(_) = Config::from_str(b"host=localhost,::1 port=1,2,3") { return 206; }
+    if let Ok(_) = Config::from_str(b"postgres://localhost,example.org/db") { return 207; }
+    if let Ok(_) = Config::from_str(b"postgres://localhost,/db") { return 208; }
+    if let Ok(_) = Config::from_str(b"host=::1,::1,::1,::1,::1,::1,::1,::1,::1") { return 209; }
+    if let Ok(_) = Config::from_str(b"host=/tmp,example.org") { return 210; }
+    if let Ok(_) = Config::from_str(b"postgres://localhost,localhost:65536/db") { return 211; }
     0
 }
 
