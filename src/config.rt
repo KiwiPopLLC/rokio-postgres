@@ -96,9 +96,11 @@ fn key<const N: usize, const K: usize>(s: &[u8; N], start: usize, end: usize, na
 }
 
 impl Config {
-    /// Parse local keyword/value connection strings. Refuse unknown keys so
+    /// Parse local keyword/value connection strings and PostgreSQL URLs. Refuse unknown keys so
     /// unsupported host, transport and authentication settings cannot be lost.
     pub fn from_str<const N: usize>(s: &[u8; N]) -> Result<Config, Error> {
+        if key(s, 0, 11, b"postgres://") { return uri(s, 11); }
+        if key(s, 0, 13, b"postgresql://") { return uri(s, 13); }
         let mut config = Config::new();
         let mut has_port = false;
         let mut has_host = false;
@@ -153,9 +155,130 @@ impl Config {
             else if key(s, start, end, b"host") {
                 if has_host { return Err(Error::InvalidConfig(start)); }
                 has_host = true;
-                if !key(&value.bytes, 0, value.len, b"127.0.0.1") { return Err(Error::InvalidConfig(first)); }
+                if !local(&value) { return Err(Error::InvalidConfig(first)); }
             }
+            else if key(s, start, end, b"sslmode") && key(&value.bytes, 0, value.len, b"disable") {}
             else { return Err(Error::InvalidConfig(start)); }
         }
     }
+}
+
+fn local(host: &Name) -> bool {
+    key(&host.bytes, 0, host.len, b"127.0.0.1") || key(&host.bytes, 0, host.len, b"localhost")
+}
+
+fn hex(b: u8) -> u8 {
+    if b >= 48 && b <= 57 { b - 48 }
+    else if b >= 65 && b <= 70 { b - 55 }
+    else if b >= 97 && b <= 102 { b - 87 }
+    else { 16 }
+}
+
+// Decode only after splitting delimiters. '+' remains a literal byte.
+fn component<const N: usize>(s: &[u8; N], start: usize, end: usize) -> Result<Name, Error> {
+    if start >= end || end > N { return Err(Error::InvalidConfig(start)); }
+    let mut out = Name::empty();
+    let mut i = start;
+    while i < end {
+        let at = i;
+        let mut b = s[i];
+        i += 1;
+        if b == 37 {
+            if end - i < 2 { return Err(Error::InvalidConfig(at)); }
+            let high = hex(s[i]);
+            let low = hex(s[i + 1]);
+            if high > 15 || low > 15 { return Err(Error::InvalidConfig(at)); }
+            b = high * 16 + low;
+            i += 2;
+        }
+        if b == 0 || out.len == 63 { return Err(Error::InvalidConfig(at)); }
+        out.bytes[out.len] = b;
+        out.len += 1;
+    }
+    Ok(out)
+}
+
+fn port_number<const N: usize>(s: &[u8; N], start: usize, end: usize) -> Result<u16, Error> {
+    if start >= end || end > N { return Err(Error::InvalidConfig(start)); }
+    let mut n = 0u32;
+    let mut i = start;
+    while i < end {
+        if s[i] < 48 || s[i] > 57 { return Err(Error::InvalidConfig(i)); }
+        n = n * 10 + (s[i] - 48) as u32;
+        if n > 65535 { return Err(Error::InvalidConfig(i)); }
+        i += 1;
+    }
+    Ok(n as u16)
+}
+
+fn uri<const N: usize>(s: &[u8; N], start: usize) -> Result<Config, Error> {
+    let mut config = Config::new();
+    let mut i = start;
+    while i < N {
+        if s[i] <= 32 || s[i] == 127 || s[i] == 35 { return Err(Error::InvalidConfig(i)); }
+        i += 1;
+    }
+    i = start;
+    let mut host = start;
+    while i < N && s[i] != 47 && s[i] != 63 {
+        if s[i] == 64 {
+            if host != start { return Err(Error::InvalidConfig(i)); }
+            let mut j = start;
+            while j < i {
+                // Never silently discard a password.
+                if s[j] == 58 { return Err(Error::InvalidConfig(j)); }
+                j += 1;
+            }
+            config.user = match component(s, start, i) { Ok(v) => v, Err(e) => return Err(e) };
+            host = i + 1;
+        }
+        i += 1;
+    }
+    let mut end = host;
+    while end < i && s[end] != 58 { end += 1; }
+    let mut has_host = end > host;
+    let mut has_port = end < i;
+    if has_host {
+        let name = match component(s, host, end) { Ok(v) => v, Err(e) => return Err(e) };
+        if !local(&name) { return Err(Error::InvalidConfig(host)); }
+    }
+    if has_port {
+        config.port = match port_number(s, end + 1, i) { Ok(n) => n, Err(e) => return Err(e) };
+    }
+    if i < N && s[i] == 47 {
+        i += 1;
+        let db = i;
+        while i < N && s[i] != 63 { i += 1; }
+        if i > db {
+            config.dbname = match component(s, db, i) { Ok(v) => v, Err(e) => return Err(e) };
+        }
+    }
+    while i < N {
+        i += 1;
+        let first = i;
+        while i < N && s[i] != 61 && s[i] != 38 { i += 1; }
+        if i == N || s[i] != 61 { return Err(Error::InvalidConfig(i)); }
+        let name = match component(s, first, i) { Ok(v) => v, Err(e) => return Err(e) };
+        i += 1;
+        let value_start = i;
+        while i < N && s[i] != 38 { i += 1; }
+        if key(&name.bytes, 0, name.len, b"port") {
+            if has_port { return Err(Error::InvalidConfig(first)); }
+            config.port = match port_number(s, value_start, i) { Ok(n) => n, Err(e) => return Err(e) };
+            has_port = true;
+            continue;
+        }
+        let value = match component(s, value_start, i) { Ok(v) => v, Err(e) => return Err(e) };
+        if key(&name.bytes, 0, name.len, b"host") {
+            if has_host { return Err(Error::InvalidConfig(first)); }
+            if !local(&value) { return Err(Error::InvalidConfig(value_start)); }
+            has_host = true;
+        } else if key(&name.bytes, 0, name.len, b"user") { config.user = value; }
+        else if key(&name.bytes, 0, name.len, b"dbname") { config.dbname = value; }
+        else if key(&name.bytes, 0, name.len, b"application_name") { config.application_name = value; }
+        else if key(&name.bytes, 0, name.len, b"options") { config.options = value; }
+        else if key(&name.bytes, 0, name.len, b"sslmode") && key(&value.bytes, 0, value.len, b"disable") {}
+        else { return Err(Error::InvalidConfig(first)); }
+    }
+    Ok(config)
 }

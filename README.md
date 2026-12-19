@@ -213,7 +213,7 @@ local fixtures only.
 
 `Row::raw_size_bytes` includes each field's four-byte length and payload. `Error::sql_state` exposes the five-byte database code as `error::SqlState` for comparison with named constants using `equals`. Extension codes round-trip unchanged. `Error::code` remains available.
 
-`Config::from_str` parses local keyword/value pairs with ASCII whitespace, single quotes and backslash escapes. It accepts one optional `host=127.0.0.1`, one port, user, dbname, application_name and options. Values must occupy 1 to 63 bytes. Unknown keys and multiple endpoints return `InvalidConfig` with the byte offset.
+`Config::from_str` parses local keyword/value pairs with ASCII whitespace, single quotes and backslash escapes. It accepts one optional loopback host, one port, user, dbname, application_name, options and `sslmode=disable`. Values must occupy 1 to 63 bytes. Unknown keys and multiple endpoints return `InvalidConfig` with the byte offset.
 
 ### Server parameters
 
@@ -293,3 +293,18 @@ call `finish().await` to discard remaining messages and check for errors.
 A server error is drained through ReadyForQuery. Dropping the stream
 early leaves this client unavailable for reuse. See the
 [live stream tests](tests/text.rt).
+
+### Connection URLs
+
+`Config::from_str` accepts `postgres://` and `postgresql://` URLs such as
+`postgresql://postgres@localhost:5432/postgres?application_name=job%20runner`.
+The local client maps localhost directly to 127.0.0.1. The path names
+the database. A query can supply any supported keyword. Repeated scalar
+settings use the last value. Multiple hosts or ports are rejected.
+
+URL components use percent escapes. A plus sign stays literal. Port
+numbers use plain decimal digits. Passwords, non-loopback hosts, TLS
+requirements, fragments, raw whitespace, malformed escapes and decoded
+NUL bytes return `InvalidConfig` with an input offset. This remains a
+trusted local client. See [URL cases](tests/wire.rt) and the
+[live startup check](tests/advanced.rt).

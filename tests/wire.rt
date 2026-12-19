@@ -130,6 +130,8 @@ fn bounds() -> u8 {
 }
 
 fn options() -> u8 {
+    let rc = urls();
+    if rc != 0 { return rc; }
     let input = b"host=127.0.0.1 port = 5433 user='a\\'b' dbname=my\\ db options='-c jit=off'";
     let config = match rokio_postgres::Config::from_str(input) { Ok(c) => c, _ => return 241 };
     if config.get_port() != 5433 || config.get_dbname().1 != 5 { return 242; }
@@ -176,5 +178,36 @@ fn diagnostics() -> u8 {
     match invalid.feed(b"E\x00\x00\x00\x11C22012\x00\x00extra", 18) {
         Err(Error::Protocol(_)) => {}, _ => return 211,
     }
+    0
+}
+
+fn urls() -> u8 {
+    use rokio_postgres::Config;
+    let uri = b"postgres://alice%40lab@127.0.0.1:5544/db%2Fone?application_name=one+two%20three&options=-c%20TimeZone%3DUTC&sslmode=disable";
+    let config = match Config::from_str(uri) { Ok(c) => c, _ => return 151 };
+    if config.get_user().1 != 9 || config.get_user().0[5] != 64 { return 152; }
+    if config.get_dbname().1 != 6 || config.get_dbname().0[2] != 47 { return 153; }
+    let (app, n) = config.get_application_name();
+    if n != 13 || app[3] != 43 || app[7] != 32 { return 154; }
+    if config.get_options().1 != 15 || config.get_port() != 5544 { return 155; }
+    let input = b"postgresql://localhost/postgres?user=pg&application_name=first&application_name=second";
+    let config = match Config::from_str(input) { Ok(v) => v, _ => return 156 };
+    if config.get_application_name().1 != 6 || config.get_user().1 != 2 { return 157; }
+    match Config::from_str(b"postgres:///postgres?host=127.0.0.1&port=1234") {
+        Ok(c) => if c.get_port() != 1234 { return 158; }, _ => return 159,
+    }
+    match Config::from_str(b"postgres://127.0.0.1:65536/db") {
+        Err(Error::InvalidConfig(25)) => {}, _ => return 160,
+    }
+    match Config::from_str(b"postgres:///a%00") { Err(Error::InvalidConfig(13)) => {}, _ => return 161 }
+    if let Ok(_) = Config::from_str(b"postgres://localhost/db?bogus=1") { return 162; }
+    if let Ok(_) = Config::from_str(b"postgres://user:pass@localhost/db") { return 163; }
+    if let Ok(_) = Config::from_str(b"postgres://example.org/db") { return 164; }
+    if let Ok(_) = Config::from_str(b"postgres://localhost/db?sslmode=require") { return 165; }
+    if let Ok(_) = Config::from_str(b"postgres://localhost/db?host=127.0.0.1") { return 166; }
+    if let Ok(_) = Config::from_str(b"postgres://localhost:5432/db?port=5433") { return 167; }
+    if let Ok(_) = Config::from_str(b"postgres:///bad%2") { return 168; }
+    if let Ok(_) = Config::from_str(b"postgres:///bad%x1") { return 169; }
+    if let Ok(_) = Config::from_str(b"postgres://127.0.0.1,localhost/db") { return 170; }
     0
 }

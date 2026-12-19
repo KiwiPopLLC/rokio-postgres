@@ -116,6 +116,7 @@ async fn aborted(client: &mut Client) -> u8 {
 }
 
 pub fn run(port: u16) -> u8 {
+    match rokio::block_on(url_connection(port)) { Ok(0) => {}, Ok(n) => return n, _ => return 181 }
     let mut config = Config::new();
     config.port(port);
     if let Err(_) = config.user(b"postgres") { return 102; }
@@ -307,4 +308,19 @@ async fn variable_arrays(client: &mut Client) -> u8 {
     if let Some(_) = &bytes[0] { return 168; }
     match &bytes[1] { Some(b) => if b.len() != 2 { return 169; }, _ => return 170 }
     0
+}
+
+async fn url_connection(port: u16) -> u8 {
+    let url = b"postgresql://postgres@localhost/postgres?application_name=uri%20check&options=-c%20extra_float_digits%3D2&sslmode=disable";
+    let mut config = match Config::from_str(url) { Ok(v) => v, _ => return 182 };
+    config.port(port);
+    let mut client = match config.connect().await { Ok(v) => v, _ => return 183 };
+    let mut app = [0u8; 9];
+    match client.parameter(b"application_name", &mut app) {
+        Ok(Some(9)) => if app[3] != 32 || app[8] != b'k' { return 184; }, _ => return 185,
+    }
+    let sql = b"SELECT current_setting('extra_float_digits')::int4";
+    match client.query_one(sql, &Params::new()).await {
+        Ok(r) => match r.int4(0) { Ok(2) => 0, _ => 186 }, _ => 187,
+    }
 }
