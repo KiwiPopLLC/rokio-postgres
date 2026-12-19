@@ -97,6 +97,11 @@ impl<'a> Transaction<'a> {
         Ok(self.client.decoder.messages.snapshot())
     }
 
+    pub async fn simple_query_raw<const N: usize>(&mut self, sql: &[u8; N])
+        -> Result<crate::SimpleQueryStream<'_>, Error> {
+        self.client.begin_simple(sql, self.depth).await
+    }
+
     /// Retain one row at a time until the stream is exhausted or finished.
     pub async fn query_raw<S: ToStatement>(&mut self, sql: &S, params: &Params)
         -> Result<crate::RowStream<'_>, Error> {

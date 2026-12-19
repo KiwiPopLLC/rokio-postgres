@@ -1,6 +1,8 @@
 use rokio_postgres::{Client, Error, SimpleQueryMessage, MaybeRow, Params};
 
 async fn simple(client: &mut Client) -> u8 {
+    let rc = streamed(client).await;
+    if rc != 0 { return rc; }
     let sql = b"SELECT 42 AS number, NULL AS blank; SELECT 'abc' AS label";
     let messages = match client.simple_query(sql).await {
         Ok(m) => m, Err(_) => return 173,
@@ -47,5 +49,87 @@ pub fn run(port: u16) -> u8 {
     match rokio::block_on(simple(&mut client)) {
         Ok(0) => {} Ok(n) => return n, _ => return 200,
     }
-    match rokio::block_on(typed(&mut client)) { Ok(n) => n, _ => 201 }
+    match rokio::block_on(typed(&mut client)) { Ok(0) => {}, Ok(n) => return n, _ => return 201 }
+    match rokio::block_on(abandon(&mut client)) { Ok(n) => n, _ => 202 }
+}
+
+async fn streamed(client: &mut Client) -> u8 {
+    use core::Option::{Some, None};
+    {
+        let sql = b"SELECT generate_series(1,1000) AS n; SELECT null as blank";
+        let mut stream = match client.simple_query_raw(sql).await { Ok(s) => s, _ => return 101 };
+        let mut count = 0usize;
+        let mut statements = 0usize;
+        let mut descriptions = 0usize;
+        loop {
+            match stream.next().await {
+                Ok(Some(SimpleQueryMessage::RowDescription(cols))) => {
+                    if cols.column_count() != 1 || descriptions != statements { return 102; }
+                    descriptions += 1;
+                }
+                Ok(Some(SimpleQueryMessage::Row(row))) => {
+                    count += 1;
+                    if statements == 0 {
+                        match row.column_index(b"n") { Ok(0) => {}, _ => return 103 }
+                        let mut bytes = [0u8; 4];
+                        let n = match row.try_get(0, &mut bytes) { Ok(n) => n, _ => return 104 };
+                        let mut v = 0usize;
+                        let mut i = 0usize;
+                        while i < n { v = 10 * v + (bytes[i] - 48) as usize; i += 1; }
+                        if v != count { return 105; }
+                    } else {
+                        match row.column_index(b"blank") { Ok(0) => {}, _ => return 106 }
+                        match row.is_null(0) { Ok(true) => {}, _ => return 107 }
+                    }
+                }
+                Ok(Some(SimpleQueryMessage::CommandComplete(n))) => {
+                    if (statements == 0 && n != 1000) || (statements == 1 && n != 1) { return 108; }
+                    statements += 1;
+                }
+                Ok(None) => break,
+                Err(_) => return 109,
+            }
+        }
+        if count != 1001 || descriptions != 2 || statements != 2 { return 110; }
+        match stream.next().await { Ok(None) => {}, _ => return 111 }
+    }
+    {
+        let mut stream = match client.simple_query_raw(b"SELECT 1; SELECT 1/0").await {
+            Ok(s) => s, _ => return 112,
+        };
+        match stream.next().await { Ok(Some(SimpleQueryMessage::RowDescription(_))) => {}, _ => return 113 }
+        match stream.next().await { Ok(Some(SimpleQueryMessage::Row(_))) => {}, _ => return 114 }
+        match stream.next().await { Ok(Some(SimpleQueryMessage::CommandComplete(1))) => {}, _ => return 115 }
+        match stream.next().await {
+            Err(e) => match e.sql_state() {
+                Ok(state) => if !state.equals(&rokio_postgres::SqlState::DIVISION_BY_ZERO) { return 116; },
+                _ => return 117,
+            }
+            _ => return 125,
+        }
+        match stream.next().await { Err(Error::NotReady) => {}, _ => return 118 }
+    }
+    if let Err(_) = client.check_connection().await { return 119; }
+    {
+        let mut empty = match client.simple_query_raw(b"").await { Ok(s) => s, _ => return 126 };
+        match empty.next().await { Ok(Some(SimpleQueryMessage::CommandComplete(0))) => {}, _ => return 127 }
+        if let Err(_) = empty.finish().await { return 128; }
+    }
+    let mut tx = match client.transaction().await { Ok(v) => v, _ => return 120 };
+    let mut stream = match tx.simple_query_raw(b"SELECT generate_series(1,100)").await {
+        Ok(s) => s, _ => return 121,
+    };
+    match stream.next().await { Ok(Some(SimpleQueryMessage::RowDescription(_))) => {}, _ => return 122 }
+    if let Err(_) = stream.finish().await { return 123; }
+    match tx.rollback().await { Ok(()) => 0, _ => 124 }
+}
+
+async fn abandon(client: &mut Client) -> u8 {
+    {
+        let mut stream = match client.simple_query_raw(b"SELECT 1").await { Ok(s) => s, _ => return 129 };
+        match stream.next().await {
+            Ok(core::Option::Some(SimpleQueryMessage::RowDescription(_))) => {}, _ => return 130,
+        }
+    }
+    match client.check_connection().await { Err(Error::NotReady) => 0, _ => 131 }
 }

@@ -360,7 +360,7 @@ impl Decoder {
                 }
                 if self.capture && self.overflow == 0 {
                     match self.messages.push(&self.frame, size) {
-                        Ok(()) => {}
+                        Ok(()) => if self.streaming { self.row_pending = true; },
                         Err(Error::Capacity(n)) => self.overflow = n,
                         Err(e) => return Err(e),
                     }
@@ -438,6 +438,18 @@ impl Decoder {
 
 
 impl Decoder {
+    pub(crate) fn text_stream() -> Decoder {
+        let mut decoder = Decoder::text();
+        decoder.streaming = true;
+        decoder
+    }
+
+    pub(crate) fn take_simple(&mut self) -> Result<crate::SimpleQueryMessage, Error> {
+        if !self.capture || !self.row_pending { return Err(Error::NotReady); }
+        self.row_pending = false;
+        self.messages.take_pending()
+    }
+
     pub(crate) fn stream(prepared: bool, portal: bool) -> Decoder {
         let mut decoder = if portal { Decoder::query_portal() }
             else if prepared { Decoder::prepared() }

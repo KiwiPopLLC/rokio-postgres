@@ -56,6 +56,7 @@ impl Packet {
         if N > 1536 { return Err(Error::InvalidQuery(1536)); }
         p.byte(b'Q');
         p.int(5 + N as u32);
+        if N == 0 { p.byte(0); return Ok(p); }
         if let Err(e) = p.sql(sql) { return Err(e); }
         Ok(p)
     }

@@ -276,3 +276,20 @@ severity. Optional fields include `detail`, `hint`, `where_`, `schema`,
 `position()` distinguishes original SQL from a server-generated query.
 The decoder preserves server values without converting positions to byte
 offsets. Diagnostic text can contain query data. Avoid logging it blindly.
+
+### Streaming simple queries
+
+Both `Client` and `Transaction` expose `simple_query_raw(sql).await`.
+Use trusted SQL only. Each `SimpleQueryStream::next().await` returns
+`Result<core::Option<SimpleQueryMessage>, Error>`. Row descriptions,
+text rows and command counts arrive in statement order. An empty query
+returns `CommandComplete(0)`. A later statement can fail after earlier
+rows have been delivered.
+
+The streaming decoder reuses storage after each message, so it can exceed
+the collected result's 64-message limit. A live row description and the
+current frame must fit together in 4,096 bytes. Read through None or
+call `finish().await` to discard remaining messages and check for errors.
+A server error is drained through ReadyForQuery. Dropping the stream
+early leaves this client unavailable for reuse. See the
+[live stream tests](tests/text.rt).
