@@ -230,7 +230,7 @@ terminators per pair. Replacing a value reclaims its storage.
 
 Bind a fixed array with `params.push(&[1i32, 2i32])`, use it in
 `SELECT 2 = ANY($1), $1`, and read the second column with
-`row.try_get::<[i32; 2]>(1)`. The element types are bool, i16, i32, i64,
+`row.try_get::<[i32; 2]>(1)`. The element types are bool, i8, i16, i32, i64,
 u32 (OID), f32 and f64. An empty array and SQL NULL are distinct.
 Use `core::Option<[i32; 2]>` for a nullable column.
 
@@ -442,3 +442,12 @@ capacity, SQL NULL, JSON null and normalization.
 The [JSONB integration test](tests/json.rt) sends a tagged enum wrapping
 a record, reads the tag using PostgreSQL's `->>` operator and decodes
 the result back into the enum. A missing required field yields `JsonData`.
+
+PostgreSQL `"char"` maps to signed `i8`, including nullable values and
+one-dimensional arrays. For nullable elements use `nullable_char_array`.
+SQL `char(n)` maps to `Text<N>` and retains trailing spaces. Text also
+decodes `name`, `varchar` and their arrays. Prepared statements accept
+text scalar parameters for these types. Prepared array parameters still
+require exact array OIDs. `Row::try_get` checks `FromSql::accepts` before
+decoding NULL, so a mismatched optional type returns `WrongType`. Custom
+decoders default to accepting any OID unless they override this method.

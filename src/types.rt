@@ -3,6 +3,13 @@ use crate::Error;
 
 pub const BOOL: u32 = 16;
 pub const BYTEA: u32 = 17;
+pub const CHAR: u32 = 18;
+pub const NAME: u32 = 19;
+pub const UNKNOWN: u32 = 705;
+pub const BPCHAR: u32 = 1042;
+pub const CHAR_ARRAY: u32 = 1002;
+pub const NAME_ARRAY: u32 = 1003;
+pub const BPCHAR_ARRAY: u32 = 1014;
 pub const INT8: u32 = 20;
 pub const INT2: u32 = 21;
 pub const INT4: u32 = 23;
@@ -20,6 +27,9 @@ pub trait ToSql {
 
 impl ToSql for bool {
     fn to_sql(&self, p: &mut Params) -> Result<(), Error> { p.boolean(*self) }
+}
+impl ToSql for i8 {
+    fn to_sql(&self, p: &mut Params) -> Result<(), Error> { p.number(CHAR, 1, *self as i64) }
 }
 impl ToSql for i16 {
     fn to_sql(&self, p: &mut Params) -> Result<(), Error> { p.int2(*self) }
@@ -131,20 +141,39 @@ impl Params {
     }
 }
 
+pub(crate) fn text_type(oid: u32) -> bool {
+    oid == TEXT || oid == VARCHAR || oid == BPCHAR || oid == NAME || oid == UNKNOWN
+}
+
+pub(crate) fn text_element(oid: u32) -> u32 {
+    match oid { 1009 => TEXT, 1015 => VARCHAR, 1014 => BPCHAR, 1003 => NAME, _ => 0 }
+}
+
 pub trait FromSql {
+    fn accepts(oid: u32) -> bool { true }
     fn from_sql(row: &crate::Row, column: usize) -> Result<Self, Error>;
 }
 
 impl FromSql for bool {
+    fn accepts(oid: u32) -> bool { oid == BOOL }
     fn from_sql(row: &crate::Row, column: usize) -> Result<bool, Error> { row.boolean(column) }
 }
+impl FromSql for i8 {
+    fn accepts(oid: u32) -> bool { oid == CHAR }
+    fn from_sql(row: &crate::Row, column: usize) -> Result<i8, Error> {
+        match row.number(column, CHAR, 1) { Ok(n) => Ok(n as i8), Err(e) => Err(e) }
+    }
+}
 impl FromSql for i16 {
+    fn accepts(oid: u32) -> bool { oid == INT2 }
     fn from_sql(row: &crate::Row, column: usize) -> Result<i16, Error> { row.int2(column) }
 }
 impl FromSql for i32 {
+    fn accepts(oid: u32) -> bool { oid == INT4 }
     fn from_sql(row: &crate::Row, column: usize) -> Result<i32, Error> { row.int4(column) }
 }
 impl FromSql for i64 {
+    fn accepts(oid: u32) -> bool { oid == INT8 }
     fn from_sql(row: &crate::Row, column: usize) -> Result<i64, Error> { row.int8(column) }
 }
 
@@ -155,6 +184,7 @@ impl ToSql for u32 {
 }
 
 impl FromSql for u32 {
+    fn accepts(oid: u32) -> bool { oid == OID }
     fn from_sql(row: &crate::Row, column: usize) -> Result<u32, Error> {
         match row.number(column, OID, 4) {
             Ok(bits) => Ok(bits as u32),
@@ -170,6 +200,7 @@ impl ToSql for f32 {
 }
 
 impl FromSql for f32 {
+    fn accepts(oid: u32) -> bool { oid == FLOAT4 }
     fn from_sql(row: &crate::Row, column: usize) -> Result<f32, Error> {
         match row.number(column, FLOAT4, 4) {
             Ok(bits) => Ok(f32::from_bits(bits as u32)),
@@ -185,6 +216,7 @@ impl ToSql for f64 {
 }
 
 impl FromSql for f64 {
+    fn accepts(oid: u32) -> bool { oid == FLOAT8 }
     fn from_sql(row: &crate::Row, column: usize) -> Result<f64, Error> {
         match row.number(column, FLOAT8, 8) {
             Ok(bits) => Ok(f64::from_bits(bits as u64)),
@@ -194,6 +226,7 @@ impl FromSql for f64 {
 }
 
 impl<T: FromSql> FromSql for core::Option<T> {
+    fn accepts(oid: u32) -> bool { T::accepts(oid) }
     fn from_sql(row: &crate::Row, column: usize) -> Result<Self, Error> {
         match row.is_null(column) {
             Ok(true) => Ok(core::Option::None),
@@ -209,6 +242,7 @@ impl<T: FromSql> FromSql for core::Option<T> {
 /// OID used when there is no value to encode.
 pub trait SqlType { fn oid() -> u32; }
 impl SqlType for bool { fn oid() -> u32 { BOOL } }
+impl SqlType for i8 { fn oid() -> u32 { CHAR } }
 impl SqlType for i16 { fn oid() -> u32 { INT2 } }
 impl SqlType for i32 { fn oid() -> u32 { INT4 } }
 impl SqlType for i64 { fn oid() -> u32 { INT8 } }
@@ -278,6 +312,7 @@ macro_rules! array_sql {
             }
         }
         impl<const N: usize> FromSql for [$ty; N] {
+            fn accepts(oid: u32) -> bool { oid == $oid }
             fn from_sql(row: &crate::Row, column: usize) -> Result<Self, Error> {
                 let mut values = [$zero; N];
                 match row.array(column, $oid, $element, &mut values) {
@@ -290,6 +325,7 @@ macro_rules! array_sql {
 }
 
 array_sql!(i32, 0i32, INT4_ARRAY, INT4);
+array_sql!(i8, 0i8, CHAR_ARRAY, CHAR);
 array_sql!(i16, 0i16, INT2_ARRAY, INT2);
 array_sql!(i64, 0i64, INT8_ARRAY, INT8);
 array_sql!(u32, 0u32, OID_ARRAY, OID);
@@ -330,9 +366,10 @@ macro_rules! variable_sql {
             }
         }
         impl<const B: usize> FromSql for $name<B> {
+            fn accepts(oid: u32) -> bool { oid == $oid || ($oid == TEXT && text_type(oid)) }
             fn from_sql(row: &crate::Row, column: usize) -> Result<Self, Error> {
                 let oid = match row.column_type(column) { Ok(v) => v, Err(e) => return Err(e) };
-                if oid != $oid && !($oid == TEXT && oid == VARCHAR) {
+                if !Self::accepts(oid) {
                     return Err(Error::WrongType(oid));
                 }
                 let mut bytes = [0u8; B];
@@ -355,6 +392,9 @@ macro_rules! variable_sql {
             }
         }
         impl<const B: usize, const N: usize> FromSql for [$name<B>; N] {
+            fn accepts(oid: u32) -> bool {
+                oid == $array || ($array == TEXT_ARRAY && text_element(oid) != 0)
+            }
             fn from_sql(row: &crate::Row, column: usize) -> Result<Self, Error> {
                 let mut values = [$name { bytes: [0u8; B], len: 0 }; N];
                 match row.array(column, $array, $oid, &mut values) {

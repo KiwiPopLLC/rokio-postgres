@@ -369,6 +369,8 @@ impl Row {
     }
 
     pub fn try_get<T: types::FromSql>(&self, column: usize) -> Result<T, Error> {
+        let oid = match self.column_type(column) { Ok(v) => v, Err(e) => return Err(e) };
+        if !T::accepts(oid) { return Err(Error::WrongType(oid)); }
         T::from_sql(self, column)
     }
 }
@@ -407,9 +409,10 @@ impl Row {
     pub(crate) fn array<T: types::FromSql + Drop, const N: usize>(&self, column: usize,
         oid: u32, element: u32, values: &mut [T; N]) -> Result<(), Error> {
         let size = match self.size(column) { Ok(n) => n, Err(e) => return Err(e) };
-        let varchar = oid == types::TEXT_ARRAY && self.oids[column] == types::VARCHAR_ARRAY;
-        if self.oids[column] != oid && !varchar { return Err(Error::WrongType(self.oids[column])); }
-        let element = if varchar { types::VARCHAR } else { element };
+        let actual = self.oids[column];
+        let element = if oid == types::TEXT_ARRAY && types::text_element(actual) != 0 {
+            types::text_element(actual)
+        } else if actual == oid { element } else { return Err(Error::WrongType(actual)); };
         let start = self.fields[column] + 4;
         let end = start + size;
         if size < 12 || integer(&self.bytes, start + 8) != element {
@@ -457,6 +460,7 @@ macro_rules! nullable_array {
     };
 }
 
+nullable_array!(nullable_char_array, i8, types::CHAR_ARRAY, types::CHAR);
 nullable_array!(nullable_int2_array, i16, types::INT2_ARRAY, types::INT2);
 nullable_array!(nullable_int4_array, i32, types::INT4_ARRAY, types::INT4);
 nullable_array!(nullable_int8_array, i64, types::INT8_ARRAY, types::INT8);

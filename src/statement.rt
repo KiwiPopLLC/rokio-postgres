@@ -48,7 +48,8 @@ impl Statement {
         if self.count != params.len() { return Err(Error::ParameterCount(self.count)); }
         let mut i = 0usize;
         while i < self.count {
-            if params.types[i] != self.params[i] { return Err(Error::WrongType(self.params[i])); }
+            let text = params.types[i] == crate::types::TEXT && crate::types::text_type(self.params[i]);
+            if params.types[i] != self.params[i] && !text { return Err(Error::WrongType(self.params[i])); }
             i += 1;
         }
         Ok(())

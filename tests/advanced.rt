@@ -5,6 +5,7 @@ use rokio_postgres::error::SqlState;
 use rokio_postgres::{Client, Config, Error, MaybeRow, Params, types};
 
 async fn typed(client: &mut Client) -> u8 {
+    let chars = characters(client).await; if chars != 0 { return chars; }
     let rc = variable_arrays(client).await;
     if rc != 0 { return rc; }
     let code = arrays(client).await;
@@ -350,4 +351,45 @@ async fn failover(port: u16) -> u8 {
     if let Err(_) = c.check_connection().await { return 214; }
     cfg.target_session_attrs(rokio_postgres::config::TargetSessionAttrs::ReadOnly);
     match cfg.connect().await { Err(Error::SessionMismatch) => 0, _ => 215 }
+}
+
+async fn characters(client: &mut Client) -> u8 {
+    let mut p = Params::new();
+    let min = -127i8 - 1;
+    if let Err(_) = p.push(&min) { return 101; }
+    if let Err(_) = p.push(&[Some(min), None, Some(127i8)]) { return 102; }
+    let r = match client.query_one(
+        b"SELECT $1, $2, NULL::int, 'a'::char(3), 'role'::name, ARRAY['x'::name], ARRAY['y'::char(2)]", &p).await {
+        Ok(v) => v, _ => return 103,
+    };
+    match r.try_get::<i8>(0) { Ok(v) => if v != min { return 104; }, _ => return 105 }
+    let mut out: [core::Option<i8>; 3] = [None, None, None];
+    if let Err(_) = r.nullable_char_array(1, &mut out) { return 106; }
+    match &out[0] { Some(v) => if *v != min { return 107; }, _ => return 108 }
+    if let Some(_) = &out[1] { return 109; }
+    match &out[2] { Some(v) => if *v != 127 { return 110; }, _ => return 111 }
+    match r.try_get::<core::Option<i8>>(2) { Err(Error::WrongType(23)) => {}, _ => return 112 }
+    match r.try_get::<core::Option<i32>>(2) { Ok(None) => {}, _ => return 113 }
+    match r.try_get::<Text<3>>(3) {
+        Ok(v) => if v.len() != 3 || v.bytes()[2] != 32 { return 114; }, _ => return 115,
+    }
+    match r.try_get::<Text<4>>(4) { Ok(v) => if v.len() != 4 { return 116; }, _ => return 117 }
+    match r.try_get::<[Text<2>; 1]>(5) {
+        Ok(a) => if a[0].bytes()[0] != b'x' { return 118; }, _ => return 119,
+    }
+    match r.try_get::<[Text<2>; 1]>(6) {
+        Ok(a) => if a[0].bytes()[1] != 32 { return 120; }, _ => return 121,
+    }
+    let stmt = match client.prepare(b"SELECT $1::varchar, $2::name, $3::char(3)").await {
+        Ok(s) => s, _ => return 122,
+    };
+    let mut args = Params::new();
+    if let Err(_) = args.text(b"a") { return 123; }
+    if let Err(_) = args.text(b"b") { return 124; }
+    if let Err(_) = args.text(b"c") { return 125; }
+    let row = match client.query_one(&stmt, &args).await { Ok(r) => r, _ => return 126 };
+    match row.try_get::<Text<3>>(2) {
+        Ok(v) => if v.bytes()[0] != b'c' || v.bytes()[2] != 32 { return 127; }, _ => return 128,
+    }
+    match client.close_statement(stmt).await { Ok(()) => 0, _ => 129 }
 }

@@ -63,6 +63,7 @@ impl<T: Deserialize> Json<T> {
 }
 
 impl<T: Deserialize> FromSql for Json<T> {
+    fn accepts(oid: u32) -> bool { oid == JSON || oid == JSONB }
     fn from_sql(row: &Row, column: usize) -> Result<Self, Error> {
         let oid = match row.column_type(column) { Ok(t) => t, Err(e) => return Err(e) };
         if oid != JSON && oid != JSONB { return Err(Error::WrongType(oid)); }
@@ -124,6 +125,7 @@ impl<const N: usize> ToSql for RawJson<N> {
 }
 
 impl<const N: usize> FromSql for RawJson<N> {
+    fn accepts(oid: u32) -> bool { oid == JSON || oid == JSONB }
     fn from_sql(row: &Row, column: usize) -> Result<Self, Error> {
         let oid = match row.column_type(column) { Ok(t) => t, Err(e) => return Err(e) };
         if oid != JSON && oid != JSONB { return Err(Error::WrongType(oid)); }
