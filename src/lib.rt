@@ -72,9 +72,10 @@ pub struct Client {
 
 /// Open a trusted local connection. The client owns and polls the socket directly.
 pub async fn connect(config: &Config) -> Result<Client, Error> {
+    let order = match config.order() { Ok(v) => v, Err(e) => return Err(e) };
     let mut index = 0usize;
     loop {
-        match connect_one(config, config.address(index)).await {
+        match connect_one(config, config.address(order[index])).await {
             Ok(client) => return Ok(client),
             Err(e) => {
                 index += 1;

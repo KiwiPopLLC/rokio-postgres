@@ -213,7 +213,7 @@ local fixtures only.
 
 `Row::raw_size_bytes` includes each field's four-byte length and payload. `Error::sql_state` exposes the five-byte database code as `error::SqlState` for comparison with named constants using `equals`. Extension codes round-trip unchanged. `Error::code` remains available.
 
-`Config::from_str` parses local keyword/value pairs with ASCII whitespace, single quotes and backslash escapes. It accepts local host and port lists, user, dbname, application_name, options and `sslmode=disable`. Values must occupy 1 to 63 bytes. Unknown keys and incompatible endpoint counts return `InvalidConfig` with the byte offset.
+`Config::from_str` parses local keyword/value pairs with ASCII whitespace, single quotes and backslash escapes. It accepts local host, hostaddr and port lists, load_balance_hosts, user, dbname, application_name, options and `sslmode=disable`. Values must occupy 1 to 63 bytes. Unknown keys and incompatible endpoint counts return `InvalidConfig` with the byte offset.
 
 ### Server parameters
 
@@ -409,7 +409,7 @@ The latter two run `SHOW transaction_read_only` after startup and return
 session mode, including startup options. The client leaves that setting unchanged
 and tries the next configured endpoint after a mismatch.
 
-### Ordered local failover
+### Local failover and load balancing
 
 Use up to eight trusted local endpoints in a connection string. Examples
 include `host=/run/postgresql,127.0.0.1 port=5432,5433` and
@@ -418,14 +418,28 @@ form one port applies to every host. Otherwise the counts must match.
 An empty entry in a comma-separated port list selects 5432. Each keyword
 value, including a list, is limited to 63 bytes.
 
-The client tries startup and session selection in order and returns the
+Use `host=db1,db2 hostaddr=::1,127.0.0.1 port=5432,5433` to pair host
+labels with numeric loopback addresses. A supplied address takes priority
+over the host and bypasses name resolution. Both lists must have equal
+length when supplied together. `Config::hostaddr` appends one
+`rokio::net::IpAddr`. `get_hosts()` and `get_hostaddrs()` return each
+explicit list and its active length.
+
+The default `load_balance_hosts=disable` preserves input order.
+`load_balance_hosts=random` or
+`config.load_balance_hosts(config::LoadBalanceHosts::Random)` shuffles
+the endpoints once per connection, keeping each address and port together.
+Include the Rokio bootstrap `os` crate as a direct dependency of
+`rokio_postgres` for Linux random bytes, as shown in both manifests.
+
+The client tries startup and session selection in the chosen order and returns the
 last error if all attempts fail. Cancellation and statement ownership use
 the selected endpoint. `host_count()` and `get_ports()` expose the effective
 host count and the array of ports with its active length. Single-endpoint
 getters describe the first entry. For compatibility the `host` and
 `host_path` setters replace the list, and `port` sets a common port.
-Repeated host or port keys remain invalid. Random load balancing and
-remote endpoints are unsupported.
+Repeated host or port keys remain invalid. Built-in connections
+support only loopback addresses and local Unix sockets.
 
 ### Raw JSON
 

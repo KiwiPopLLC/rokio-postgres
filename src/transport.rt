@@ -17,6 +17,13 @@ impl Address {
         if self.raw_id != 0 || other.raw_id != 0 { return self.raw_id == other.raw_id; }
         if self.tcp.port() != other.tcp.port() || self.tcp.is_ipv6() != other.tcp.is_ipv6()
             || self.directory.len != other.directory.len { return false; }
+        // The only accepted IPv6 address is ::1. IPv4 may be anywhere
+        // in 127/8, so equal families and ports alone are insufficient.
+        if self.directory.len == 0 && !self.tcp.is_ipv6() {
+            let a = self.tcp.ip();
+            let b = other.tcp.ip();
+            return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3];
+        }
         let mut i = 0usize;
         while i < self.directory.len {
             if self.directory.bytes[i] != other.directory.bytes[i] { return false; }

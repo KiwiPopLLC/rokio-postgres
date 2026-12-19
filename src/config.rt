@@ -1,13 +1,15 @@
 //! Bounded startup options for a trusted, local PostgreSQL instance.
 use crate::{Client, Error};
+use rokio::net::{IpAddr, ToSocketAddrs};
 
 #[derive(Copy, Drop)]
-pub(crate) struct Name {
+pub struct Name {
     pub(crate) bytes: [u8; 64],
     pub(crate) len: usize,
 }
 
 impl Name {
+    pub fn as_bytes(&self) -> (&[u8; 64], usize) { (&self.bytes, self.len) }
     fn empty() -> Name { Name { bytes: [0u8; 64], len: 0 } }
 
     fn set<const N: usize>(&mut self, value: &[u8; N]) -> Result<(), Error> {
@@ -30,13 +32,26 @@ impl Name {
 pub enum TargetSessionAttrs { Any, ReadWrite, ReadOnly }
 
 #[derive(Copy, Drop)]
-struct Local { ipv6: bool, directory: Name }
+pub enum Host { Tcp(Name), Unix(Name) }
+
+#[derive(Copy, Drop)]
+pub enum LoadBalanceHosts { Disable, Random }
+
+impl Host {
+    fn ipv6(&self) -> bool {
+        match self { Host::Tcp(n) => key(&n.bytes, 0, n.len, b"::1"), _ => false }
+    }
+}
 
 #[derive(Drop)]
 pub struct Config {
     target: TargetSessionAttrs,
     settings: SocketSettings,
-    hosts: [Local; 8],
+    hosts: [Host; 8],
+    addresses: [IpAddr; 8],
+    address_count: usize,
+    balance: LoadBalanceHosts,
+    needs_address: Option<usize>,
     count: usize,
     ports: [u16; 8],
     port_count: usize,
@@ -52,13 +67,18 @@ impl Config {
         user.set(b"postgres");
         let mut dbname = Name::empty();
         dbname.set(b"postgres");
-        Config { target: TargetSessionAttrs::Any, settings: SocketSettings::new(), hosts: [Local { ipv6: false, directory: Name::empty() }; 8], count: 1, ports: [5432u16; 8], port_count: 1, user, dbname, application_name: Name::empty(), options: Name::empty() }
+        Config { target: TargetSessionAttrs::Any, settings: SocketSettings::new(),
+            hosts: [Host::Tcp(Name::empty()); 8], count: 0,
+            addresses: [IpAddr::V4([127, 0, 0, 1]); 8], address_count: 0,
+            needs_address: None, balance: LoadBalanceHosts::Disable,
+            ports: [5432u16; 8], port_count: 1, user, dbname, application_name: Name::empty(), options: Name::empty() }
     }
 
     pub fn host<const N: usize>(&mut self, host: &[u8; N]) -> Result<(), Error> {
         let mut name = Name::empty();
         if let Err(e) = name.set(host) { return Err(e); }
         self.hosts[0] = match local(&name) { Ok(v) => v, _ => return Err(Error::InvalidConfig(0)) };
+        self.needs_address = None;
         self.count = 1;
         self.port_count = 1;
         Ok(())
@@ -70,33 +90,135 @@ impl Config {
     }
 
     pub fn get_host_path(&self) -> (&[u8; 64], usize) {
-        (&self.hosts[0].directory.bytes, self.hosts[0].directory.len)
+        match &self.hosts[0] {
+            Host::Unix(name) => name.as_bytes(),
+            Host::Tcp(name) => (&name.bytes, 0),
+        }
     }
 
-    pub fn host_count(&self) -> usize { self.count }
+    pub fn get_hosts(&self) -> (&[Host; 8], usize) { (&self.hosts, self.count) }
+    pub fn get_hostaddrs(&self) -> (&[IpAddr; 8], usize) { (&self.addresses, self.address_count) }
+
+    /// Append one numeric address. Reject non-loopback peers before mutation.
+    pub fn hostaddr(&mut self, addr: IpAddr) -> Result<(), Error> {
+        if self.address_count == 8 || !addr.is_loopback() { return Err(Error::InvalidConfig(0)); }
+        self.addresses[self.address_count] = addr;
+        self.address_count += 1;
+        Ok(())
+    }
+
+    pub fn load_balance_hosts(&mut self, mode: LoadBalanceHosts) { self.balance = mode; }
+    pub fn get_load_balance_hosts(&self) -> LoadBalanceHosts { self.balance }
+
+    // Keep the implicit local endpoint when no list was supplied.
+    pub fn host_count(&self) -> usize {
+        if self.address_count != 0 { self.address_count }
+        else if self.count != 0 { self.count } else { 1 }
+    }
     pub fn get_ports(&self) -> (&[u16; 8], usize) { (&self.ports, self.port_count) }
 
     pub(crate) fn address(&self, index: usize) -> crate::transport::Address {
         let host = self.hosts[index];
         let port = if self.port_count == 1 { self.ports[0] } else { self.ports[index] };
-        let tcp = if host.ipv6 {
+        let mut directory = Name::empty();
+        if self.address_count == 0 {
+            if let Host::Unix(name) = host { directory = name; }
+        }
+        let tcp = if self.address_count != 0 {
+            (self.addresses[index], port).to_socket_addrs()
+        } else if host.ipv6() {
             let mut ip = [0u8; 16];
             ip[15] = 1;
             rokio::net::SocketAddr::new_v6(ip, port, 0)
         } else {
             rokio::net::SocketAddr::new([127u8, 0, 0, 1], port)
         };
-        crate::transport::Address { raw_id: 0, tcp, directory: host.directory, settings: self.settings }
+        crate::transport::Address { raw_id: 0, tcp, directory, settings: self.settings }
     }
 
-    /// First TCP endpoint. A host path takes priority over TCP.
+    /// First TCP endpoint. An explicit numeric address takes priority over the host.
     pub fn endpoint(&self) -> rokio::net::SocketAddr { self.address(0).tcp }
     pub fn port(&mut self, port: u16) { self.ports[0] = port; self.port_count = 1; }
     pub fn get_port(&self) -> u16 { self.ports[0] }
 
+    fn compatible(&self) -> bool {
+        (self.count == 0 || self.address_count == 0 || self.count == self.address_count)
+            && (self.port_count == 1 || self.port_count == self.host_count())
+    }
+
+    // Names outside the built-in local set may label a numeric endpoint,
+    // but can never trigger a lookup or become an implicit loopback host.
+    fn parsed_host(&mut self, name: &Name, offset: usize) -> Result<Host, Error> {
+        if let Ok(host) = local(name) { return Ok(host); }
+        if name.len == 0 { return Err(Error::InvalidConfig(offset)); }
+        let mut i = 0usize;
+        while i < name.len {
+            let b = name.bytes[i];
+            if !(b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122
+                || b == 45 || b == 46 || b == 95) { return Err(Error::InvalidConfig(offset)); }
+            i += 1;
+        }
+        if let None = self.needs_address { self.needs_address = Some(offset); }
+        Ok(Host::Tcp(*name))
+    }
+
     fn validate_endpoints(self, offset: usize) -> Result<Self, Error> {
-        if self.port_count > 1 && self.port_count != self.count { return Err(Error::InvalidConfig(offset)); }
+        if self.address_count == 0 {
+            if let Some(at) = self.needs_address { return Err(Error::InvalidConfig(at)); }
+        }
+        if !self.compatible() { return Err(Error::InvalidConfig(offset)); }
         Ok(self)
+    }
+
+    pub(crate) fn order(&self) -> Result<[usize; 8], Error> {
+        if !self.compatible() { return Err(Error::InvalidConfig(0)); }
+        let mut indices = [0usize, 1, 2, 3, 4, 5, 6, 7];
+        if let LoadBalanceHosts::Disable = self.balance { return Ok(indices); }
+        // Shuffle endpoint indices, keeping each host, IP and port together.
+        // Rejection sampling gives every remaining index equal weight.
+        let mut left = self.host_count();
+        let mut bytes = [0u8; 16];
+        let mut pos = 0usize;
+        let mut end = 0usize;
+        while left > 1 {
+            if pos == end {
+                // Linux fills at most 16 bytes of live local storage.
+                let n = unsafe { os::getrandom(&raw mut bytes[0], 16, 1) };
+                if n == -4 { continue; }
+                if n < 0 { return Err(Error::Io(n)); }
+                if n == 0 || n > 16 { return Err(Error::Io(-5)); }
+                pos = 0;
+                end = n as usize;
+            }
+            let v = bytes[pos] as usize;
+            pos += 1;
+            if v >= 256 - 256 % left { continue; }
+            let j = v % left;
+            left -= 1;
+            let old = indices[left];
+            indices[left] = indices[j];
+            indices[j] = old;
+        }
+        Ok(indices)
+    }
+
+    fn address_list(&mut self, value: &Name, offset: usize) -> Result<(), Error> {
+        let mut first = 0usize;
+        loop {
+            let mut part = Name::empty();
+            let mut end = first;
+            while end < value.len && value.bytes[end] != 44 {
+                part.bytes[part.len] = value.bytes[end];
+                part.len += 1;
+                end += 1;
+            }
+            let addr = match IpAddr::from_slice(&part.bytes, part.len) {
+                Ok(ip) => ip, Err(_) => return Err(Error::InvalidConfig(offset + first)),
+            };
+            if let Err(_) = self.hostaddr(addr) { return Err(Error::InvalidConfig(offset + first)); }
+            if end == value.len { return Ok(()); }
+            first = end + 1;
+        }
     }
 
     fn list(&mut self, value: &Name, offset: usize, ports: bool) -> Result<(), Error> {
@@ -119,9 +241,10 @@ impl Config {
                     part.bytes[part.len] = value.bytes[first + part.len];
                     part.len += 1;
                 }
-                self.hosts[index] = match local(&part) {
-                    Ok(v) => v, _ => return Err(Error::InvalidConfig(offset + first)),
+                let host = match self.parsed_host(&part, offset + first) {
+                    Ok(v) => v, Err(e) => return Err(e),
                 };
+                self.hosts[index] = host;
             }
             index += 1;
             if end == value.len { break; }
@@ -243,6 +366,9 @@ impl Config {
             else if key(s, start, end, b"dbname") { config.dbname = value; }
             else if key(s, start, end, b"application_name") { config.application_name = value; }
             else if key(s, start, end, b"options") { config.options = value; }
+            else if key(s, start, end, b"hostaddr") {
+                if let Err(e) = config.address_list(&value, first) { return Err(e); }
+            }
             else if key(s, start, end, b"host") {
                 if has_host { return Err(Error::InvalidConfig(start)); }
                 has_host = true;
@@ -255,12 +381,12 @@ impl Config {
     }
 }
 
-fn local(host: &Name) -> Result<Local, ()> {
-    if host.len > 0 && host.bytes[0] == 47 { return Ok(Local { directory: *host, ipv6: false }); }
+fn local(host: &Name) -> Result<Host, ()> {
+    if host.len > 0 && host.bytes[0] == 47 { return Ok(Host::Unix(*host)); }
     let ipv6 = key(&host.bytes, 0, host.len, b"::1");
     if !ipv6 && !key(&host.bytes, 0, host.len, b"127.0.0.1")
         && !key(&host.bytes, 0, host.len, b"localhost") { return Err(()); }
-    Ok(Local { directory: Name::empty(), ipv6 })
+    Ok(Host::Tcp(*host))
 }
 
 fn hex(b: u8) -> u8 {
@@ -351,8 +477,8 @@ fn uri<const N: usize>(s: &[u8; N], start: usize) -> Result<Config, Error> {
             let left = if bracket { host + 1 } else { host };
             let right = if bracket { end - 1 } else { end };
             let name = match component(s, left, right) { Ok(v) => v, Err(e) => return Err(e) };
-            let addr = match local(&name) { Ok(v) => v, _ => return Err(Error::InvalidConfig(host)) };
-            if bracket && !addr.ipv6 { return Err(Error::InvalidConfig(host)); }
+            let addr = match config.parsed_host(&name, host) { Ok(v) => v, Err(e) => return Err(e) };
+            if bracket && !addr.ipv6() { return Err(Error::InvalidConfig(host)); }
             config.hosts[index] = addr;
             has_host = true;
         } else if stop != i || index != 0 { return Err(Error::InvalidConfig(host)); }
@@ -361,7 +487,7 @@ fn uri<const N: usize>(s: &[u8; N], start: usize) -> Result<Config, Error> {
             has_port = true;
         }
         index += 1;
-        config.count = index;
+        if has_host { config.count = index; }
         if stop == i { break; }
         host = stop + 1;
         if host == i { return Err(Error::InvalidConfig(host)); }
@@ -392,7 +518,9 @@ fn uri<const N: usize>(s: &[u8; N], start: usize) -> Result<Config, Error> {
             continue;
         }
         let value = match component(s, value_start, i) { Ok(v) => v, Err(e) => return Err(e) };
-        if key(&name.bytes, 0, name.len, b"host") {
+        if key(&name.bytes, 0, name.len, b"hostaddr") {
+            if let Err(e) = config.address_list(&value, value_start) { return Err(e); }
+        } else if key(&name.bytes, 0, name.len, b"host") {
             if has_host { return Err(Error::InvalidConfig(first)); }
             if let Err(e) = config.list(&value, value_start, false) { return Err(e); }
             has_host = true;
@@ -476,6 +604,12 @@ impl Config {
     pub fn get_target_session_attrs(&self) -> TargetSessionAttrs { self.target }
 
     fn connection_option<const N: usize>(&mut self, s: &[u8; N], a: usize, b: usize, value: &Name) -> bool {
+        if key(s, a, b, b"load_balance_hosts") {
+            self.balance = if key(&value.bytes, 0, value.len, b"random") { LoadBalanceHosts::Random }
+                else if key(&value.bytes, 0, value.len, b"disable") { LoadBalanceHosts::Disable }
+                else { return false; };
+            return true;
+        }
         if key(s, a, b, b"target_session_attrs") {
             self.target = if key(&value.bytes, 0, value.len, b"any") { TargetSessionAttrs::Any }
                 else if key(&value.bytes, 0, value.len, b"read-write") { TargetSessionAttrs::ReadWrite }

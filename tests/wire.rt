@@ -100,6 +100,7 @@ fn failures() -> u8 {
 }
 
 pub fn check() -> u8 {
+    let addresses = host_addresses(); if addresses != 0 { return addresses; }
     let options = socket_settings();
     if options != 0 { return options; }
     let status = diagnostics();
@@ -317,4 +318,35 @@ fn socket_settings() -> u8 {
     if let Ok(_) = Config::from_str(b"connect_timeout=9223372036854775808") { return 183; }
     if let Ok(_) = Config::from_str(b"postgres:///test?keepalives_idle=bad") { return 184; }
     0
+}
+
+// The paired host example follows tokio-postgres's config tests. The
+// implicit local endpoint does not count as an explicitly supplied name.
+fn host_addresses() -> u8 {
+    use rokio_postgres::{Config, config::{Host, LoadBalanceHosts}, types::IpAddr};
+    let cfg = match Config::from_str(b"user=pass_user dbname=postgres host=host1,host2 hostaddr=127.0.0.1,127.0.0.2 port=26257") {
+        Ok(c) => c, _ => return 101,
+    };
+    let (names, n) = cfg.get_hosts();
+    let (ips, m) = cfg.get_hostaddrs();
+    if n != 2 || m != 2 || cfg.host_count() != 2 || cfg.endpoint().port() != 26257 { return 102; }
+    match &names[0] { Host::Tcp(h) => if h.as_bytes().1 != 5 || h.as_bytes().0[4] != 49 { return 103; }, _ => return 104 }
+    match ips[1] { IpAddr::V4(ip) => if ip[3] != 2 { return 105; }, _ => return 106 }
+    match cfg.get_load_balance_hosts() { LoadBalanceHosts::Disable => {}, _ => return 107 }
+    let url = b"postgresql:///db?hostaddr=%3A%3A1,127.0.0.1&port=5433,5434&load_balance_hosts=random";
+    let c = match Config::from_str(url) { Ok(c) => c, _ => return 108 };
+    if c.get_hosts().1 != 0 || c.host_count() != 2 || !c.endpoint().is_ipv6() || c.get_port() != 5433 { return 109; }
+    match c.get_load_balance_hosts() { LoadBalanceHosts::Random => {}, _ => return 110 }
+    let mut manual = Config::new();
+    if let Err(_) = manual.hostaddr(IpAddr::V4([127, 2, 3, 4])) { return 111; }
+    if let Ok(_) = manual.hostaddr(IpAddr::V4([192, 0, 2, 1])) { return 112; }
+    if manual.get_hostaddrs().1 != 1 || manual.endpoint().ip()[3] != 4 { return 113; }
+    if let Ok(_) = Config::from_str(b"host=host1 hostaddr=127.0.0") { return 114; }
+    if let Ok(_) = Config::from_str(b"hostaddr=127.0.0.1 host=localhost,localhost") { return 115; }
+    if let Ok(_) = Config::from_str(b"hostaddr=127.0.0.1,::1 port=1,2,3") { return 116; }
+    if let Ok(_) = Config::from_str(b"hostaddr=::1,") { return 117; }
+    if let Ok(_) = Config::from_str(b"hostaddr=::1,::1,::1,::1,::1,::1,::1,::1,::1") { return 118; }
+    if let Ok(_) = Config::from_str(b"load_balance_hosts=roundrobin") { return 119; }
+    if let Ok(_) = Config::from_str(b"postgres://localhost/db?hostaddr=192.0.2.1") { return 120; }
+    match Config::from_str(b"hostaddr=::1,invalid") { Err(Error::InvalidConfig(13)) => 0, _ => 121 }
 }

@@ -430,8 +430,7 @@ pub const INET: u32 = 869;
 pub const UUID: u32 = 2950;
 
 /// Network-order octets. INET prefixes are discarded on read, like std::net::IpAddr.
-#[derive(Copy, Drop)]
-pub enum IpAddr { V4([u8; 4]), V6([u8; 16]) }
+pub use rokio::net::IpAddr;
 
 impl SqlType for IpAddr { fn oid() -> u32 { INET } }
 impl ToSql for IpAddr {

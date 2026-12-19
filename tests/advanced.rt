@@ -339,6 +339,7 @@ async fn url_connection(port: u16) -> u8 {
 }
 
 async fn failover(port: u16) -> u8 {
+    let code = numeric_hosts(port).await; if code != 0 { return code; }
     let mut cfg = match Config::from_str(b"host=/nonexistent/rokio-test,localhost target_session_attrs=read-write") {
         Ok(c) => c, _ => return 208,
     };
@@ -578,4 +579,26 @@ async fn typed_arrays(client: &mut Client) -> u8 {
     if let Some(_) = &chars[1] { return 69; }
     if let Err(_) = client.close_statement(stmt).await { return 70; }
     0
+}
+
+async fn numeric_hosts(port: u16) -> u8 {
+    use rokio_postgres::config::LoadBalanceHosts;
+    // Neither the label nor the socket directory identifies a live server.
+    // The numeric override must also be used for out-of-band cancellation.
+    let mut cfg = match Config::from_str(b"host=/nonexistent/rokio-test,db.invalid hostaddr=127.0.0.1,127.0.0.1") {
+        Ok(c) => c, _ => return 220,
+    };
+    cfg.port(port);
+    cfg.load_balance_hosts(LoadBalanceHosts::Random);
+    let mut client = match cfg.connect().await { Ok(c) => c, _ => return 221 };
+    if let Err(_) = client.check_connection().await { return 222; }
+    if let Err(_) = client.cancel_token().cancel_query().await { return 223; }
+    if let Err(_) = cfg.hostaddr(types::IpAddr::V4([127, 0, 0, 1])) { return 224; }
+    match cfg.connect().await { Err(Error::InvalidConfig(0)) => {}, _ => return 225 }
+    let mut cfg = match Config::from_str(b"postgres://db.invalid/postgres?hostaddr=127.0.0.1") {
+        Ok(c) => c, _ => return 226,
+    };
+    cfg.port(port);
+    let mut client = match cfg.connect().await { Ok(c) => c, _ => return 227 };
+    match client.check_connection().await { Ok(()) => 0, _ => 228 }
 }
