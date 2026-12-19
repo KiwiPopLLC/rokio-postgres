@@ -83,7 +83,7 @@ impl SimpleQueryMessages {
     }
 
     fn copy(&self, index: usize, frame: &mut [u8; 4096]) -> usize
-        requires { index < self.count }
+        requires { index < self.now.count }
     {
         let start = self.starts[index];
         let end = if index + 1 == self.count { self.used } else { self.starts[index + 1] };

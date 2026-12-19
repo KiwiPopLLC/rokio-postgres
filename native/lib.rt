@@ -1,0 +1,140 @@
+//! Optional native TLS and SCRAM-SHA-256 provider for OpenSSL 3.
+use rokio_postgres::{Client, Config, Error};
+use rokio_postgres::transport::{Security, Session, Transport};
+mod scram;
+mod mechanism;
+
+unsafe extern "C" {
+    fn TLS_client_method() -> *const u8;
+    fn SSL_CTX_new(method: *const u8) -> *mut u8;
+    fn SSL_CTX_free(ctx: *mut u8);
+    fn SSL_CTX_load_verify_locations(ctx: *mut u8, file: *const u8, dir: *const u8) -> i32;
+    fn SSL_CTX_set_verify(ctx: *mut u8, mode: i32, callback: *const u8);
+    fn SSL_new(ctx: *mut u8) -> *mut u8;
+    fn SSL_free(ssl: *mut u8);
+    fn SSL_set_fd(ssl: *mut u8, fd: i32) -> i32;
+    fn SSL_ctrl(ssl: *mut u8, cmd: i32, arg: i64, ptr: *mut u8) -> i64;
+    fn SSL_set1_host(ssl: *mut u8, name: *const u8) -> i32;
+    fn SSL_connect(ssl: *mut u8) -> i32;
+    fn SSL_read(ssl: *mut u8, data: *mut u8, len: i32) -> i32;
+    fn SSL_write(ssl: *mut u8, data: *const u8, len: i32) -> i32;
+    fn SSL_get_error(ssl: *mut u8, ret: i32) -> i32;
+    fn SSL_get0_peer_certificate(ssl: *const u8) -> *mut u8;
+    fn X509_get_signature_info(cert: *mut u8, hash: *mut i32, key: *mut i32,
+        bits: *mut i32, flags: *mut u32) -> i32;
+    fn OBJ_nid2sn(nid: i32) -> *const u8;
+    fn EVP_get_digestbyname(name: *const u8) -> *const u8;
+    fn EVP_MD_get_size(md: *const u8) -> i32;
+    fn X509_digest(cert: *const u8, md: *const u8, out: *mut u8, len: *mut u32) -> i32;
+    fn ERR_clear_error();
+}
+
+// RFC 5929 section 4.1 hashes the DER leaf using its signature digest,
+// upgrading MD5 and SHA-1 to SHA-256. Unknown algorithms fail closed.
+unsafe fn server_end_point(ssl: *mut u8, out: &mut [u8; 64]) -> Result<usize, Error> {
+    let mut hash = 0i32;
+    let mut key = 0i32;
+    let mut bits = 0i32;
+    let mut flags = 0u32;
+    let mut len = 0u32;
+    // SSL owns the verified leaf throughout this call. The short name and
+    // digest method are borrowed from OpenSSL. out holds EVP_MAX_MD_SIZE.
+    unsafe {
+        let cert = SSL_get0_peer_certificate(ssl);
+        if core::mem::addr(cert) == 0 ||
+            X509_get_signature_info(cert, &raw mut hash, &raw mut key, &raw mut bits, &raw mut flags) != 1
+            || hash <= 0 { return Err(Error::Tls); }
+        let name = OBJ_nid2sn(mechanism::binding_hash(hash as u32) as i32);
+        if core::mem::addr(name) == 0 { return Err(Error::Tls); }
+        let md = EVP_get_digestbyname(name);
+        if core::mem::addr(md) == 0 { return Err(Error::Tls); }
+        let size = EVP_MD_get_size(md);
+        if size <= 0 || size > 64 || X509_digest(cert, md, &raw mut out[0], &raw mut len) != 1
+            || len != size as u32 { return Err(Error::Tls); }
+    }
+    Ok(len as usize)
+}
+
+unsafe fn free(ssl: *mut u8) { unsafe { SSL_free(ssl); } }
+
+unsafe fn step(ssl: *mut u8, op: u8, data: *mut u8, len: usize) -> isize {
+    if len > 2147483647 { return -22; }
+    // Session exclusively owns ssl and retains the TCP socket. The adapter
+    // supplies a live buffer of len bytes for each synchronous SSL call.
+    unsafe {
+        ERR_clear_error();
+        let rc = if op == 0 { SSL_connect(ssl) }
+            else if op == 1 { SSL_read(ssl, data, len as i32) }
+            else { SSL_write(ssl, data, len as i32) };
+        if rc > 0 { return rc as isize; }
+        match SSL_get_error(ssl, rc) {
+            2 => -11, 3 => -115, 6 => 0, _ => -71,
+        }
+    }
+}
+
+fn start(fd: u32, name: &[u8; 256], ca: &[u8; 512]) -> Result<Session, Error> {
+    if name[255] != 0 || ca[511] != 0 || name[0] == 0 || ca[0] == 0 { return Err(Error::Tls); }
+    // Both inputs have terminators. OpenSSL copies the host and SNI, retains
+    // a context reference in SSL_new and borrows the nonblocking fd.
+    unsafe {
+        let ctx = SSL_CTX_new(TLS_client_method());
+        if core::mem::addr(ctx) == 0 { return Err(Error::Tls); }
+        SSL_CTX_set_verify(ctx, 1, 0 as *const u8);
+        if SSL_CTX_load_verify_locations(ctx, &raw const ca[0], 0 as *const u8) != 1 {
+            SSL_CTX_free(ctx);
+            return Err(Error::Tls);
+        }
+        let ssl = SSL_new(ctx);
+        SSL_CTX_free(ctx);
+        if core::mem::addr(ssl) == 0 { return Err(Error::Tls); }
+        // SSL_CTRL_SET_MIN_PROTO_VERSION (TLS 1.2), SSL_CTRL_SET_TLSEXT_HOSTNAME.
+        if SSL_ctrl(ssl, 123, 771, 0 as *mut u8) != 1
+            || SSL_ctrl(ssl, 55, 0, &raw const name[0] as *mut u8) != 1
+            || SSL_set1_host(ssl, &raw const name[0]) != 1 || SSL_set_fd(ssl, fd as i32) != 1 {
+            SSL_free(ssl);
+            return Err(Error::Tls);
+        }
+        Ok(Session::new(ssl, step, free).with_server_end_point(server_end_point))
+    }
+}
+
+fn copy<const N: usize, const M: usize>(input: &[u8; N], out: &mut [u8; M]) -> Result<(), Error> {
+    if N == 0 || N >= M { return Err(Error::InvalidConfig(N)); }
+    let mut i = 0usize;
+    while i < N {
+        if input[i] == 0 { return Err(Error::InvalidConfig(i)); }
+        out[i] = input[i];
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Prefer SCRAM-SHA-256-PLUS. Require verified TLS even for ordinary SCRAM.
+pub async fn connect<const H: usize, const C: usize, const P: usize>(
+    config: &Config, hostname: &[u8; H], ca_file: &[u8; C], password: &[u8; P],
+) -> Result<Client, Error> {
+    authenticate(config, hostname, ca_file, password, false).await
+}
+
+/// Require SCRAM-SHA-256-PLUS and verified TLS. Reject an unbound offer.
+pub async fn connect_plus<const H: usize, const C: usize, const P: usize>(
+    config: &Config, hostname: &[u8; H], ca_file: &[u8; C], password: &[u8; P],
+) -> Result<Client, Error> {
+    authenticate(config, hostname, ca_file, password, true).await
+}
+
+async fn authenticate<const H: usize, const C: usize, const P: usize>(
+    config: &Config, hostname: &[u8; H], ca_file: &[u8; C], password: &[u8; P], require_plus: bool,
+) -> Result<Client, Error> {
+    let mut name = [0u8; 256];
+    let mut ca = [0u8; 512];
+    if let Err(e) = copy(hostname, &mut name) { return Err(e); }
+    if let Err(e) = copy(ca_file, &mut ca) { return Err(e); }
+    let mut stream = match Transport::open(config.endpoint(), Security::Tls { name, ca, start }).await {
+        Ok(s) => s, Err(e) => return Err(e),
+    };
+    if let Err(e) = stream.startup(config).await { return Err(e); }
+    if let Err(e) = scram::login(&mut stream, password, require_plus).await { return Err(e); }
+    rokio_postgres::finish_startup(config, stream).await
+}

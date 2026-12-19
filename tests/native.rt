@@ -1,0 +1,46 @@
+// Isolated PostgreSQL fixture described in README.md.
+use rokio_postgres::{Config, Error};
+use rokio_postgres_native::{connect, connect_plus};
+
+async fn cancel(token: rokio_postgres::CancelToken) -> Result<(), Error> {
+    rokio::time::sleep(50).await;
+    token.cancel_query().await
+}
+
+async fn check() -> u8 {
+    let mut config = Config::new();
+    config.port(54921);
+    match connect(&config, b"mismatch.invalid", b"test-ca.pem", b"fixture-only").await {
+        Err(Error::Tls) => {}, _ => return 1,
+    }
+    match connect(&config, b"localhost", b"test-ca.pem", b"invalid").await {
+        Err(Error::Database(code)) => {
+            if code[0] != b'2' || code[1] != b'8' || code[2] != b'P' || code[3] != b'0' || code[4] != b'1' { return 9; }
+        }, _ => return 2,
+    }
+    let mut loopback = [0u8; 16];
+    loopback[15] = 1;
+    config.hostaddr_v6(loopback, 0);
+    let mut client = match connect_plus(&config, b"localhost", b"test-ca.pem", b"fixture-only").await {
+        Ok(c) => c, Err(Error::Tls) => return 3, Err(Error::Scram) => return 4, _ => return 5,
+    };
+    match client.query_int4(b"SELECT $1::int4 FROM pg_stat_ssl WHERE pid=pg_backend_pid() AND ssl", 42).await {
+        Ok(42) => {}, _ => return 6,
+    }
+    let token = client.cancel_token();
+    let (sent, query) = rokio::future::join(cancel(token),
+        client.query_int4(b"SELECT $1::int4 FROM pg_sleep(1)", 17)).await;
+    if let Err(_) = sent { return 10; }
+    match query {
+        Err(Error::Database(code)) => {
+            if code[0] != b'5' || code[1] != b'7' || code[2] != b'0' || code[3] != b'1' || code[4] != b'4' { return 11; }
+        }, _ => return 12,
+    }
+    match client.check_connection().await { Ok(()) => 0, _ => 7 }
+}
+
+fn main() -> u8 {
+    match rokio::block_on(rokio::time::timeout(10000, check())) {
+        Ok(Ok(n)) => n, _ => 8,
+    }
+}
