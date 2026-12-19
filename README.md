@@ -99,7 +99,7 @@ A pipeline does not make a group of statements atomic.
 
 ### Notifications
 
-Issue `LISTEN` with trusted SQL via `batch_execute`. The client queues notifications that arrive while it reads a response. Call `try_notification()` for a buffered notification or `Error::NoNotification`. Await `next_notification()` to read from the socket when the queue is empty. Each `Notification` exposes `process_id()` and copies the exact channel and payload bytes into caller buffers. Canceling a pending read leaves the connection unavailable.
+Issue `LISTEN` with trusted SQL via `batch_execute`. The client queues notifications that arrive while it reads a response. Call `try_notification()` for a buffered notification or `Error::NoNotification`. Await `next_notification()` to read from the socket when the queue is empty. Each `Notification` exposes `process_id()` and copies the exact channel and payload bytes into caller buffers. Canceling an idle notification wait preserves the connection. A later wait or query first finishes any partially received asynchronous frame. Cancellation after sending a query still requires the response to be drained or the connection discarded.
 
 See the runnable examples in [mixed parameters](tests/advanced.rt), [prepared statements](tests/prepared.rt), [nested transactions](tests/nested.rt), [text messages](tests/text.rt), [server-side cursors and cancellation](tests/portal.rt), [COPY](tests/copy.rt), [streaming rows and scalars](tests/streaming.rt), and [notifications](tests/notify.rt).
 
@@ -451,3 +451,19 @@ text scalar parameters for these types. Prepared array parameters still
 require exact array OIDs. `Row::try_get` checks `FromSql::accepts` before
 decoding NULL, so a mismatched optional type returns `WrongType`. Custom
 decoders default to accepting any OID unless they override this method.
+
+### Asynchronous messages
+
+Call `client.set_notices(true)` before issuing a query to retain server
+notices. `next_message().await` and `try_message()` return
+`AsyncMessage::Notice(DbError)` and `AsyncMessage::Notification(Notification)`
+in wire order. These calls run directly on the client in place of a
+separate Rust connection task. The nonblocking method only inspects
+buffered messages and returns `NoNotification` if there are none.
+Notification-only reads leave queued notices in order. Notices never
+replace the query's error diagnostic.
+
+Notice collection defaults to off. When enabled, notices share the
+4096-byte queue with notifications. Drain both regularly. Overflow is
+a terminal capacity error. Disabling collection leaves existing messages
+available. See [the notice and fragmented-read tests](tests/notify.rt).

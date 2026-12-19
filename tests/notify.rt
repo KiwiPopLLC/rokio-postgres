@@ -1,3 +1,4 @@
+use rokio_postgres::AsyncMessage;
 use rokio_postgres::{Client, Error, Notification};
 
 fn check(message: &Notification, byte: u8) -> bool {
@@ -22,6 +23,7 @@ async fn messages(listener: &mut Client, sender: &mut Client) -> u8 {
     if !check(&second, b'b') { return 9; }
     let third = match listener.next_notification().await { Ok(m) => m, _ => return 10 };
     if !check(&third, b'c') || second.process_id() != first.process_id() { return 11; }
+    let rc = notices(listener).await; if rc != 0 { return rc; }
     if let Err(_) = listener.batch_execute(b"UNLISTEN rokio").await { return 12; }
     match listener.try_notification() { Err(Error::NoNotification) => 0, _ => 13 }
 }
@@ -34,4 +36,87 @@ pub fn run(port: u16) -> u8 {
         Ok(Ok(c)) => c, _ => return 15,
     };
     match rokio::block_on(messages(&mut listener, &mut sender)) { Ok(n) => n, _ => 16 }
+}
+
+async fn notices(client: &mut Client) -> u8 {
+    if let Ok(_) = rokio::time::timeout(5, client.next_notification()).await { return 17; }
+    if client.is_closed() { return 18; }
+    client.set_notices(true);
+    if let Err(_) = client.batch_execute(
+        b"DO $$ BEGIN RAISE NOTICE 'queued' USING DETAIL='more'; END $$; NOTIFY rokio, 'd'"
+    ).await { return 19; }
+    if let Err(_) = client.check_connection().await { return 20; }
+    match client.next_message().await {
+        Ok(AsyncMessage::Notice(n)) => {
+            if !n.message().is(b"queued") || !n.code().equals(&rokio_postgres::SqlState::from_code(b"00000")) {
+                return 21;
+            }
+            match n.detail() { core::Option::Some(d) => if !d.is(b"more") { return 22; }, _ => return 23 }
+            match n.parsed_severity() {
+                core::Option::Some(rokio_postgres::error::Severity::Notice) => {}, _ => return 24,
+            }
+        },
+        _ => return 25,
+    }
+    match client.next_message().await {
+        Ok(AsyncMessage::Notification(n)) => if !check(&n, b'd') { return 26; }, _ => return 27,
+    }
+    if let Ok(_) = rokio::time::timeout(5, client.next_message()).await { return 28; }
+    if let Err(_) = client.batch_execute(
+        b"DO $$ BEGIN RAISE WARNING 'first'; RAISE NOTICE 'second'; END $$; NOTIFY rokio, 'e'"
+    ).await { return 29; }
+    match client.next_notification().await {
+        Ok(n) => if !check(&n, b'e') { return 30; }, _ => return 31,
+    }
+    match client.try_message() {
+        Ok(AsyncMessage::Notice(n)) => if !n.message().is(b"first") { return 32; }, _ => return 33,
+    }
+    match client.try_message() {
+        Ok(AsyncMessage::Notice(n)) => if !n.message().is(b"second") { return 34; }, _ => return 35,
+    }
+    if let core::Option::Some(_) = client.as_db_error() { return 36; }
+    client.set_notices(false);
+    if let Err(_) = client.batch_execute(b"DO $$ BEGIN RAISE NOTICE 'ignored'; END $$").await { return 37; }
+    match client.try_message() { Err(Error::NoNotification) => 0, _ => 38 }
+}
+
+// Exercise cancellation inside a backend frame, independently of database
+// timing. An idle client may receive the notification header immediately after
+// ReadyForQuery, before the next request has been issued.
+async fn peer(listener: &rokio::net::TcpListener) {
+    use rokio::io::AsyncReadExt;
+    let mut stream = match listener.accept().await { Ok(s) => s, _ => return };
+    let mut prefix = [0u8; 4];
+    if let Err(_) = stream.read_exact(&mut prefix).await { return; }
+    if prefix[0] != 0 || prefix[1] != 0 || prefix[2] != 0 || prefix[3] < 8 { return; }
+    let mut i = 4u8;
+    let mut byte = [0u8; 1];
+    while i < prefix[3] {
+        if let Err(_) = stream.read_exact(&mut byte).await { return; }
+        i += 1;
+    }
+    let first = b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05IA\0\0\0\x10\0\0\0\x01ro";
+    if let Err(_) = stream.write_all(first, 26).await { return; }
+    rokio::time::sleep(30).await;
+    if let Err(_) = stream.write_all(b"kio\0x\0", 6).await { return; }
+    let mut query = [0u8; 6];
+    if let Err(_) = stream.read_exact(&mut query).await { return; }
+    if query[0] != b'Q' { return; }
+    stream.write_all(b"I\0\0\0\x04Z\0\0\0\x05I", 11).await;
+}
+
+async fn resume(port: u16) -> u8 {
+    let mut client = match Client::connect_loopback(port).await { Ok(c) => c, _ => return 41 };
+    if let Ok(_) = rokio::time::timeout(2, client.next_message()).await { return 42; }
+    if client.is_closed() { return 43; }
+    if let Err(_) = client.check_connection().await { return 44; }
+    match client.try_notification() { Ok(v) => if check(&v, b'x') { 0 } else { 45 }, _ => 46 }
+}
+
+pub fn fragmented() -> u8 {
+    let listener = match rokio::net::TcpListener::bind_loopback(0) { Ok(l) => l, _ => return 47 };
+    let port = match listener.local_addr() { Ok(a) => a.port(), _ => return 48 };
+    match rokio::Runtime::new().spawn(peer(&listener)).block_on(rokio::time::timeout(2000, resume(port))) {
+        Ok(Ok(rc)) => rc, _ => 49,
+    }
 }

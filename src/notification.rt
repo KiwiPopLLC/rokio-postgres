@@ -1,7 +1,11 @@
 //! Ordered PostgreSQL LISTEN/NOTIFY events, including notifications that
 //! arrive between DataRow messages or after ReadyForQuery.
 use crate::{Client, Error, Decoder};
+use crate::error::DbError;
 use crate::wire::integer;
+
+#[derive(Drop)]
+pub enum AsyncMessage { Notice(DbError), Notification(Notification) }
 
 #[derive(Drop)]
 pub struct Notification {
@@ -33,14 +37,18 @@ impl Notification {
 }
 
 #[derive(Drop)]
-pub(crate) struct Inbox { bytes: [u8; 4096], used: usize }
+pub(crate) struct Inbox { bytes: [u8; 4096], used: usize, notices: bool }
 
 impl Inbox {
-    pub(crate) fn new() -> Inbox { Inbox { bytes: [0u8; 4096], used: 0 } }
+    pub(crate) fn new() -> Inbox { Inbox { bytes: [0u8; 4096], used: 0, notices: false } }
 
     pub(crate) fn push(&mut self, frame: &[u8; 4096], end: usize) -> Result<(), Error>
         requires { end ≤ 4096 }
     {
+        if frame[0] == b'N' {
+            if !self.notices { return Ok(()); }
+            return self.append(frame, end);
+        }
         // Tag, length, process ID, nonempty channel, NUL, payload, NUL.
         if end < 12 || frame[9] == 0 || frame[end - 1] != 0 { return Err(Error::Protocol(9)); }
         let mut i = 9usize;
@@ -51,47 +59,93 @@ impl Inbox {
             if frame[i] == 0 { return Err(Error::Protocol(i)); }
             i += 1;
         }
+        self.append(frame, end)
+    }
+
+    fn append(&mut self, frame: &[u8; 4096], end: usize) -> Result<(), Error>
+        requires { end ≤ 4096 }
+    {
+        let mut i = 0usize;
         if self.used + end > 4096 { return Err(Error::Capacity(4096)); }
-        i = 0;
         while i < end { self.bytes[self.used + i] = frame[i]; i += 1; }
         self.used += end;
         Ok(())
     }
 
-    fn pop(&mut self) -> Result<Notification, Error> {
-        if self.used == 0 { return Err(Error::NoNotification); }
-        let end = integer(&self.bytes, 1) as usize + 1;
+    // Frames are validated before enqueue. Removing a notification from
+    // behind a notice preserves the order of all remaining messages.
+    fn pop(&mut self, notifications_only: bool) -> Result<AsyncMessage, Error> {
+        let mut start = 0usize;
+        let end = loop {
+            if start == self.used { return Err(Error::NoNotification); }
+            if start > 4091 || self.used > 4096 || start + 5 > self.used {
+                return Err(Error::Protocol(start));
+            }
+            let size = integer(&self.bytes, start + 1) as usize + 1;
+            if size < 5 || size > self.used - start { return Err(Error::Protocol(start)); }
+            if !notifications_only || self.bytes[start] != b'N' { break size; }
+            start += size;
+        };
         let mut frame = [0u8; 4096];
         let mut i = 0usize;
-        while i < end { frame[i] = self.bytes[i]; i += 1; }
+        while i < end { frame[i] = self.bytes[start + i]; i += 1; }
+        self.used -= end;
+        i = start;
+        while i < self.used { self.bytes[i] = self.bytes[end + i]; i += 1; }
+        if frame[0] == b'N' {
+            let state = match crate::wire::sqlstate(&frame, end) { Ok(c) => c, Err(e) => return Err(e) };
+            return Ok(AsyncMessage::Notice(DbError::capture(&frame, end, &state)));
+        }
         let mut split = 9usize;
         while split < end && frame[split] != 0 { split += 1; }
-        self.used -= end;
-        i = 0;
-        while i < self.used { self.bytes[i] = self.bytes[end + i]; i += 1; }
-        Ok(Notification { frame, split, end })
+        Ok(AsyncMessage::Notification(Notification { frame, split, end }))
     }
 }
 
 impl Client {
-    /// Only inspect the notifications already buffered during earlier I/O.
+    /// Opt into retaining NoticeResponse before sending the relevant query.
+    pub fn set_notices(&mut self, enabled: bool) { self.inbox.notices = enabled; }
+
+    pub fn try_message(&mut self) -> Result<AsyncMessage, Error> { self.inbox.pop(false) }
+
     pub fn try_notification(&mut self) -> Result<Notification, Error> {
-        self.inbox.pop()
+        match self.inbox.pop(true) {
+            Ok(AsyncMessage::Notification(n)) => Ok(n),
+            Ok(_) => Err(Error::Protocol(0)),
+            Err(e) => Err(e),
+        }
     }
 
-    /// Wait on the connection when the local notification queue is empty.
+    // Idle reads send no query and leave ReadyForQuery valid on cancellation.
+    // A terminal framing or socket error still prevents reusing the client.
+    pub(crate) async fn read_idle(&mut self) -> Result<(), Error> {
+        if !self.decoder.is_waiting() { self.decoder = Decoder::waiting(); }
+        match self.read_event().await {
+            Ok(true) => Ok(()),
+            Ok(false) => { self.ready = false; Err(Error::Protocol(0)) },
+            Err(e) => { self.ready = false; Err(e) },
+        }
+    }
+
+    pub async fn next_message(&mut self) -> Result<AsyncMessage, Error> {
+        if let Err(e) = self.restore(0).await { return Err(e); }
+        loop {
+            match self.try_message() {
+                Err(Error::NoNotification) => {},
+                other => return other,
+            }
+            if let Err(e) = self.read_idle().await { return Err(e); }
+        }
+    }
+
     pub async fn next_notification(&mut self) -> Result<Notification, Error> {
         if let Err(e) = self.restore(0).await { return Err(e); }
-        if self.inbox.used != 0 { return self.inbox.pop(); }
-        self.ready = false;
-        self.decoder = Decoder::waiting();
-        match self.read_event().await {
-            Ok(true) => {
-                self.ready = true;
-                self.inbox.pop()
+        loop {
+            match self.try_notification() {
+                Err(Error::NoNotification) => {},
+                other => return other,
             }
-            Ok(false) => Err(Error::Protocol(0)),
-            Err(e) => Err(e),
+            if let Err(e) = self.read_idle().await { return Err(e); }
         }
     }
 }

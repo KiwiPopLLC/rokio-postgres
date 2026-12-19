@@ -6,7 +6,7 @@ pub mod pipeline;
 pub use pipeline::{Pipeline, PipelineResponses};
 pub mod config;
 pub mod notification;
-pub use notification::Notification;
+pub use notification::{Notification, AsyncMessage};
 use notification::Inbox;
 pub mod copy;
 pub mod binary_copy;
@@ -307,6 +307,11 @@ impl Client {
     // Roll back to the nearest abandoned savepoint before using its parent.
     async fn restore(&mut self, depth: usize) -> Result<(), Error> {
         if !self.ready { return Err(Error::NotReady); }
+        // A canceled idle wait may have consumed part of a backend frame.
+        // Finish exactly that frame before replacing the decoder.
+        if self.decoder.is_waiting() && self.decoder.partial_len() != 0 {
+            if let Err(e) = self.read_idle().await { return Err(e); }
+        }
         if depth > self.depth { return Err(Error::TransactionAborted); }
         if self.depth == depth { return Ok(()); }
         if depth == 0 {
@@ -411,9 +416,13 @@ impl Client {
                     }
                     Ok(false) => {
                         if let Err(e) = self.decoder.store_parameter(&mut self.parameters) { return Err(e); }
-                        if self.decoder.has_notification() {
+                        if self.decoder.has_message() {
                             if let Err(e) = self.decoder.enqueue(&mut self.inbox) { return Err(e); }
-                            if self.decoder.is_waiting() { return Ok(true); }
+                        }
+                        // A complete idle ParameterStatus also ends this read.
+                        // A subsequent query can now replace the decoder.
+                        if self.decoder.is_waiting() && self.decoder.partial_len() == 0 {
+                            return Ok(true);
                         }
                         if self.decoder.event_pending() { return Ok(true); }
                     }

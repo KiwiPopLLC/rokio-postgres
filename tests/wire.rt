@@ -17,6 +17,10 @@ fn packets() -> u8 {
     if col.type_() != 23 || col.type_modifier() != -1 { return 219; }
     let mut short = [0u8; 0];
     match col.name(&mut short) { Err(Error::Capacity(0)) => {}, _ => return 220 }
+    let mut notice = Decoder::simple();
+    match notice.feed(b"N\0\0\0\x09C12\0\0", 10) {
+        Err(Error::Protocol(6)) => {}, _ => return 239,
+    }
     let mut malformed = Decoder::startup();
     match malformed.feed(b"S\0\0\0\x07x\0a", 8) {
         Err(Error::Protocol(8)) => {}, _ => return 250,
