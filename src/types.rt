@@ -294,3 +294,79 @@ array_sql!(u32, 0u32, OID_ARRAY, OID);
 array_sql!(bool, false, BOOL_ARRAY, BOOL);
 array_sql!(f32, 0.0f32, FLOAT4_ARRAY, FLOAT4);
 array_sql!(f64, 0.0f64, FLOAT8_ARRAY, FLOAT8);
+
+pub const BYTEA_ARRAY: u32 = 1001;
+pub const TEXT_ARRAY: u32 = 1009;
+pub const VARCHAR_ARRAY: u32 = 1015;
+
+// Byte-backed scalars keep SQL type identity even for empty values.
+// Text uses the connection encoding. PostgreSQL validates input on Bind.
+macro_rules! variable_sql {
+    ($name:ident, $oid:expr, $array:expr, $nullable:ident) => {
+        #[derive(Copy, Drop)]
+        pub struct $name<const B: usize> { bytes: [u8; B], len: usize }
+
+        impl<const B: usize> $name<B> {
+            pub fn new<const M: usize>(data: &[u8; M]) -> Result<Self, Error> {
+                if M > B { return Err(Error::Capacity(B)); }
+                let mut bytes = [0u8; B];
+                let mut i = 0usize;
+                while i < M { bytes[i] = data[i]; i += 1; }
+                Ok($name { bytes, len: M })
+            }
+            pub fn len(&self) -> usize { self.len }
+            pub fn is_empty(&self) -> bool { self.len == 0 }
+            pub fn bytes(&self) -> &[u8; B] { &self.bytes }
+        }
+
+        impl<const B: usize> SqlType for $name<B> {
+            fn oid() -> u32 { $oid }
+        }
+        impl<const B: usize> ToSql for $name<B> {
+            fn to_sql(&self, params: &mut Params) -> Result<(), Error> {
+                params.raw($oid, &self.bytes, self.len)
+            }
+        }
+        impl<const B: usize> FromSql for $name<B> {
+            fn from_sql(row: &crate::Row, column: usize) -> Result<Self, Error> {
+                let oid = match row.column_type(column) { Ok(v) => v, Err(e) => return Err(e) };
+                if oid != $oid && !($oid == TEXT && oid == VARCHAR) {
+                    return Err(Error::WrongType(oid));
+                }
+                let mut bytes = [0u8; B];
+                match row.bytes(column, &mut bytes) {
+                    Ok(len) => Ok($name { bytes, len }), Err(e) => Err(e),
+                }
+            }
+        }
+        impl<const B: usize, const N: usize> SqlType for [$name<B>; N] {
+            fn oid() -> u32 { $array }
+        }
+        impl<const B: usize, const N: usize> ToSql for [$name<B>; N] {
+            fn to_sql(&self, params: &mut Params) -> Result<(), Error> {
+                params.array(self, $array, $oid)
+            }
+        }
+        impl<const B: usize, const N: usize> ToSql for [core::Option<$name<B>>; N] {
+            fn to_sql(&self, params: &mut Params) -> Result<(), Error> {
+                params.array(self, $array, $oid)
+            }
+        }
+        impl<const B: usize, const N: usize> FromSql for [$name<B>; N] {
+            fn from_sql(row: &crate::Row, column: usize) -> Result<Self, Error> {
+                let mut values = [$name { bytes: [0u8; B], len: 0 }; N];
+                match row.array(column, $array, $oid, &mut values) {
+                    Ok(()) => Ok(values), Err(e) => Err(e),
+                }
+            }
+        }
+        impl crate::Row {
+            pub fn $nullable<const B: usize, const N: usize>(&self, column: usize,
+                values: &mut [core::Option<$name<B>>; N]) -> Result<(), Error> {
+                self.array(column, $array, $oid, values)
+            }
+        }
+    };
+}
+variable_sql!(Text, TEXT, TEXT_ARRAY, nullable_text_array);
+variable_sql!(Bytea, BYTEA, BYTEA_ARRAY, nullable_bytea_array);

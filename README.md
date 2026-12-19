@@ -242,7 +242,19 @@ the output on error. Reading NULL as a scalar returns `Error::Null`.
 Unlike Rust's Vec, these arrays require an exact length. A length mismatch
 returns `Error::Capacity`. Multidimensional input returns `Error::Protocol`.
 The existing parameter budget includes 20 bytes per array plus four bytes
-per element and the non-null payloads. Text arrays remain unsupported.
+per element and the non-null payloads.
+
+Use `types::Text::<32>::new(b"hello")` for a text value of up to 32
+bytes and `types::Bytea::<32>::new(b"hello")` for binary data. Both
+implement ToSql and FromSql individually and in fixed-length arrays.
+Read the first `len()` bytes of `bytes()`. Text binds as TEXT and can
+also read VARCHAR. It uses the connection encoding and relies on the
+server for validation. Bytea preserves arbitrary bytes including zeros.
+
+Use `row.nullable_text_array` or `row.nullable_bytea_array` for arrays
+with NULL elements. Each element has the same byte capacity but its own
+length. Empty values are distinct from NULL. A value too large for its
+slot returns `Error::Capacity`. See [live examples](tests/advanced.rt).
 
 ### Server diagnostics
 

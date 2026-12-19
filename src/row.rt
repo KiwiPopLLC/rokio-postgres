@@ -322,7 +322,9 @@ impl Row {
     pub(crate) fn array<T: types::FromSql + Drop, const N: usize>(&self, column: usize,
         oid: u32, element: u32, values: &mut [T; N]) -> Result<(), Error> {
         let size = match self.size(column) { Ok(n) => n, Err(e) => return Err(e) };
-        if self.oids[column] != oid { return Err(Error::WrongType(self.oids[column])); }
+        let varchar = oid == types::TEXT_ARRAY && self.oids[column] == types::VARCHAR_ARRAY;
+        if self.oids[column] != oid && !varchar { return Err(Error::WrongType(self.oids[column])); }
+        let element = if varchar { types::VARCHAR } else { element };
         let start = self.fields[column] + 4;
         let end = start + size;
         if size < 12 || integer(&self.bytes, start + 8) != element {
