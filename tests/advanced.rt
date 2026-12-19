@@ -5,6 +5,7 @@ use rokio_postgres::error::SqlState;
 use rokio_postgres::{Client, Config, Error, MaybeRow, Params, types};
 
 async fn typed(client: &mut Client) -> u8 {
+    let ips = addresses(client).await; if ips != 0 { return ips; }
     let chars = characters(client).await; if chars != 0 { return chars; }
     let rc = variable_arrays(client).await;
     if rc != 0 { return rc; }
@@ -392,4 +393,45 @@ async fn characters(client: &mut Client) -> u8 {
         Ok(v) => if v.bytes()[0] != b'c' || v.bytes()[2] != 32 { return 127; }, _ => return 128,
     }
     match client.close_statement(stmt).await { Ok(()) => 0, _ => 129 }
+}
+
+async fn addresses(client: &mut Client) -> u8 {
+    let mut p = Params::new();
+    let a = types::IpAddr::V4([192, 0, 2, 17]);
+    let b = types::IpAddr::V6([32, 1, 13, 184, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 15]);
+    let id = types::Uuid::from_bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 255]);
+    let missing: core::Option<types::IpAddr> = None;
+    if let Err(_) = p.push(&a) { return 131; }
+    if let Err(_) = p.push(&b) { return 132; }
+    if let Err(_) = p.push(&id) { return 133; }
+    if let Err(_) = p.push(&missing) { return 134; }
+    let r = match client.query_one(
+        b"SELECT $1, $2, $3, $4, masklen($1), masklen($2), '192.0.2.17/24'::inet, '2001:db8::f/64'::inet, $3::text", &p).await {
+        Ok(v) => v, _ => return 135,
+    };
+    let mut i = 0usize;
+    while i <= 6 {
+        match r.try_get::<types::IpAddr>(i) {
+            Ok(types::IpAddr::V4(v)) => if v[0] != 192 || v[1] != 0 || v[2] != 2 || v[3] != 17 { return 136; },
+            _ => return 137,
+        }
+        match r.try_get::<types::IpAddr>(i + 1) {
+            Ok(types::IpAddr::V6(v)) => if v[0] != 32 || v[1] != 1 || v[2] != 13 || v[3] != 184 || v[15] != 15 { return 138; },
+            _ => return 139,
+        }
+        i += 6;
+    }
+    let uuid = match r.try_get::<types::Uuid>(2) { Ok(v) => v, _ => return 140 };
+    i = 0;
+    while i < 16 { if uuid.as_bytes()[i] != id.as_bytes()[i] { return 141; } i += 1; }
+    match r.try_get::<core::Option<types::IpAddr>>(3) { Ok(None) => {}, _ => return 142 }
+    match r.try_get::<i32>(4) { Ok(32) => {}, _ => return 143 }
+    match r.try_get::<i32>(5) { Ok(128) => {}, _ => return 144 }
+    match r.try_get::<types::IpAddr>(2) { Err(Error::WrongType(2950)) => {}, _ => return 145 }
+    match r.try_get::<core::Option<types::Uuid>>(3) { Err(Error::WrongType(869)) => {}, _ => return 146 }
+    let mut text = [0u8; 36];
+    match r.bytes(8, &mut text) { Ok(36) => {}, _ => return 147 }
+    i = 0;
+    while i < 36 { if text[i] != b"00010203-0405-0607-0809-0a0b0c0d0eff"[i] { return 148; } i += 1; }
+    0
 }

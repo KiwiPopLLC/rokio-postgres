@@ -468,3 +468,41 @@ nullable_array!(nullable_oid_array, u32, types::OID_ARRAY, types::OID);
 nullable_array!(nullable_bool_array, bool, types::BOOL_ARRAY, types::BOOL);
 nullable_array!(nullable_float4_array, f32, types::FLOAT4_ARRAY, types::FLOAT4);
 nullable_array!(nullable_float8_array, f64, types::FLOAT8_ARRAY, types::FLOAT8);
+
+impl types::FromSql for types::IpAddr {
+    fn accepts(oid: u32) -> bool { oid == types::INET }
+    fn from_sql(row: &Row, column: usize) -> Result<Self, Error> {
+        let n = match row.size(column) { Ok(n) => n, Err(e) => return Err(e) };
+        if row.oids[column] != types::INET { return Err(Error::WrongType(row.oids[column])); }
+        let at = row.fields[column] + 4;
+        if n != 8 && n != 20 { return Err(Error::Protocol(at)); }
+        let family = row.bytes[at];
+        let mask = row.bytes[at + 1];
+        let len = row.bytes[at + 3];
+        let mut i = 0usize;
+        if family == 2 && n == 8 && mask <= 32 && len == 4 {
+            let mut addr = [0u8; 4];
+            while i < 4 { addr[i] = row.bytes[at + 4 + i]; i += 1; }
+            return Ok(types::IpAddr::V4(addr));
+        }
+        if family == 3 && n == 20 && mask <= 128 && len == 16 {
+            let mut addr = [0u8; 16];
+            while i < 16 { addr[i] = row.bytes[at + 4 + i]; i += 1; }
+            return Ok(types::IpAddr::V6(addr));
+        }
+        Err(Error::Protocol(at))
+    }
+}
+
+impl types::FromSql for types::Uuid {
+    fn accepts(oid: u32) -> bool { oid == types::UUID }
+    fn from_sql(row: &Row, column: usize) -> Result<Self, Error> {
+        let n = match row.size(column) { Ok(n) => n, Err(e) => return Err(e) };
+        if row.oids[column] != types::UUID { return Err(Error::WrongType(row.oids[column])); }
+        if n != 16 { return Err(Error::Protocol(row.fields[column] + 4)); }
+        let mut bytes = [0u8; 16];
+        match row.bytes(column, &mut bytes) {
+            Ok(_) => Ok(types::Uuid::from_bytes(bytes)), Err(e) => Err(e),
+        }
+    }
+}

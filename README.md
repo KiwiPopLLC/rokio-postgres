@@ -467,3 +467,13 @@ Notice collection defaults to off. When enabled, notices share the
 4096-byte queue with notifications. Drain both regularly. Overflow is
 a terminal capacity error. Disabling collection leaves existing messages
 available. See [the notice and fragmented-read tests](tests/notify.rt).
+
+### INET and UUID
+
+`types::IpAddr::V4([u8; 4])` and `V6([u8; 16])` use network order.
+Like [postgres-types](https://github.com/rust-postgres/rust-postgres/blob/master/postgres-types/src/lib.rs),
+writes use full host masks and reads discard the prefix length. Select
+`masklen(address)` separately to retain it. CIDR has a different OID and
+is rejected. `types::Uuid::from_bytes` and `as_bytes` use 16 bytes in wire
+order. Both types support `Params::push`, `Row::try_get` and nullable
+scalars. Array codecs and textual parsing are outside these adapters.

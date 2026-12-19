@@ -412,3 +412,45 @@ macro_rules! variable_sql {
 }
 variable_sql!(Text, TEXT, TEXT_ARRAY, nullable_text_array);
 variable_sql!(Bytea, BYTEA, BYTEA_ARRAY, nullable_bytea_array);
+
+pub const INET: u32 = 869;
+pub const UUID: u32 = 2950;
+
+/// Network-order octets. INET prefixes are discarded on read, like std::net::IpAddr.
+#[derive(Copy, Drop)]
+pub enum IpAddr { V4([u8; 4]), V6([u8; 16]) }
+
+impl SqlType for IpAddr { fn oid() -> u32 { INET } }
+impl ToSql for IpAddr {
+    fn to_sql(&self, p: &mut Params) -> Result<(), Error> {
+        let mut bytes = [0u8; 20];
+        let mut i = 0usize;
+        match self {
+            IpAddr::V4(addr) => {
+                bytes[0] = 2;
+                bytes[1] = 32;
+                while i < 4 { bytes[4 + i] = addr[i]; i += 1; }
+            },
+            IpAddr::V6(addr) => {
+                bytes[0] = 3;
+                bytes[1] = 128;
+                while i < 16 { bytes[4 + i] = addr[i]; i += 1; }
+            },
+        }
+        bytes[3] = i as u8;
+        p.raw(INET, &bytes, i + 4)
+    }
+}
+
+#[derive(Copy, Drop)]
+pub struct Uuid { bytes: [u8; 16] }
+
+impl Uuid {
+    pub fn from_bytes(bytes: [u8; 16]) -> Self { Uuid { bytes } }
+    pub fn as_bytes(&self) -> &[u8; 16] { &self.bytes }
+}
+
+impl SqlType for Uuid { fn oid() -> u32 { UUID } }
+impl ToSql for Uuid {
+    fn to_sql(&self, p: &mut Params) -> Result<(), Error> { p.raw(UUID, &self.bytes, 16) }
+}
