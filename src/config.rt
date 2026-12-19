@@ -27,8 +27,7 @@ impl Name {
 
 #[derive(Drop)]
 pub struct Config {
-    port: u16,
-    host: [u8; 4],
+    endpoint: rokio::net::SocketAddr,
     pub(crate) password: Name,
     pub(crate) user: Name,
     pub(crate) dbname: Name,
@@ -41,13 +40,19 @@ impl Config {
         user.set(b"postgres");
         let mut dbname = Name::empty();
         dbname.set(b"postgres");
-        Config { host: [127, 0, 0, 1], password: Name::empty(), port: 5432, user, dbname, application_name: Name::empty() }
+        Config {
+            endpoint: rokio::net::SocketAddr::new([127, 0, 0, 1], 5432),
+            password: Name::empty(), user, dbname, application_name: Name::empty(),
+        }
     }
 
-    pub fn hostaddr(&mut self, ip: [u8; 4]) { self.host = ip; }
-    pub fn get_hostaddr(&self) -> [u8; 4] { self.host }
+    pub fn hostaddr(&mut self, ip: [u8; 4]) { self.endpoint = rokio::net::SocketAddr::new(ip, self.get_port()); }
+    pub fn hostaddr_v6(&mut self, ip: [u8; 16], scope: u32) {
+        self.endpoint = rokio::net::SocketAddr::new_v6(ip, self.get_port(), scope);
+    }
+    pub fn get_hostaddr(&self) -> [u8; 4] { self.endpoint.ip() }
     pub fn endpoint(&self) -> rokio::net::SocketAddr {
-        rokio::net::SocketAddr::new(self.host, self.port)
+        self.endpoint
     }
 
     /// Opt into AuthenticationCleartextPassword on trusted loopback only.
@@ -55,8 +60,8 @@ impl Config {
         self.password.set(bytes)
     }
 
-    pub fn port(&mut self, port: u16) { self.port = port; }
-    pub fn get_port(&self) -> u16 { self.port }
+    pub fn port(&mut self, port: u16) { self.endpoint = self.endpoint.with_port(port); }
+    pub fn get_port(&self) -> u16 { self.endpoint.port() }
 
     pub fn user<const N: usize>(&mut self, value: &[u8; N]) -> Result<(), Error> {
         self.user.set(value)

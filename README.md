@@ -1,6 +1,6 @@
 # rokio-postgres
 
-An experimental asynchronous PostgreSQL client for [Rattle](https://github.com/anthropics/rattle) on [Rokio](https://github.com/KiwiPopLLC/rokio). The API follows [tokio-postgres](https://docs.rs/tokio-postgres/latest/tokio_postgres/) where Rattle's bootstrap core permits it. Each client owns an IPv4 socket. Awaiting a request drives that connection directly.
+An experimental asynchronous PostgreSQL client for [Rattle](https://github.com/anthropics/rattle) on [Rokio](https://github.com/KiwiPopLLC/rokio). The API follows [tokio-postgres](https://docs.rs/tokio-postgres/latest/tokio_postgres/) where Rattle's bootstrap core permits it. Each client owns an IP socket. Awaiting a request drives that connection directly.
 
 ```rattle
 use rokio_postgres::{Client, Error, Params};
@@ -23,21 +23,50 @@ async fn example(port: u16) -> Result<i32, Error> {
 ## Endpoints and authentication
 
 `Config::hostaddr([127, 0, 0, 1])` selects the default address explicitly.
-Set `port` independently. `endpoint()` returns the resulting numeric IPv4
-socket address. Statements, portals and cancel tokens retain the complete
-endpoint. Direct PostgreSQL v3 connections are **unencrypted**. Use direct
+For IPv6, call `hostaddr_v6(bytes, scope_id)`. Set `port` independently.
+`endpoint()` returns the resulting numeric socket address. Statements, portals and cancel tokens retain the complete
+endpoint. The default `Config::connect` is **unencrypted**. Use direct
 remote addresses only over a separately protected, authenticated network.
 
 `Config::password` copies 1–63 nonzero bytes and permits one PostgreSQL
-cleartext password challenge on trusted loopback. A configured password
+cleartext password challenge on trusted IPv4 loopback. A configured password
 with a non-loopback address fails before opening the socket. The client
 does not authenticate the local server. Use only a trusted, isolated host
 and a separate local password. Secrets are not zeroized. Unhandled
 challenges return `UnsupportedAuth`. The default sends no password.
 
+### Native TLS and SCRAM-SHA-256
+
+Use the optional `rokio_postgres_native` crate with OpenSSL 3 and
+[Rokio PR 18](https://github.com/KiwiPopLLC/rokio/pull/18) or its merged
+revision. The ordinary manifest still requires no foreign library.
+
+```rattle
+let client = rokio_postgres_native::connect(
+    &config, b"db.example.org", b"/etc/ssl/certs/ca-certificates.crt", &password,
+).await;
+```
+
+Supply the trusted DNS identity independently of the numeric endpoint,
+a PEM CA file and the exact password bytes. This entry point ignores
+`Config::password`. It requires PostgreSQL SSLRequest acceptance, TLS
+1.2 or newer, a certificate chain valid for the configured hostname,
+and SCRAM-SHA-256 with a verified server signature. It sends SNI.
+There is no fallback to plaintext, trust or password authentication.
+Cancellation opens another verified TLS session to the original endpoint.
+The returned `Client` supports the regular query and streaming methods.
+
+Limits are 255 hostname bytes, 511 CA path bytes, 1–1024 password bytes,
+2048-byte SCRAM messages and 4096–1000000 PBKDF2 rounds. Supply a
+SASLprep-normalized password when applicable. The provider does not
+implement SASLprep, SCRAM-PLUS, client certificates or secret zeroization.
+CA loading and password derivation are synchronous. The socket is
+nonblocking. Wrap the connect future in a timeout. The connector uses
+OpenSSL through Rattle's C ABI and has no independent security audit.
+
 ### Verified TLS and SCRAM through PgBouncer
 
-For remote databases use a trusted local PgBouncer in session mode.
+An alternative deployment uses a trusted local PgBouncer in session mode.
 Restrict the listener to the application and configure separate local and
 upstream credentials. The following settings apply to the **upstream**
 connection. Use a host matching the database certificate and a trusted CA.
@@ -58,7 +87,7 @@ server_tls_sslmode = verify-full
 server_tls_ca_file = /etc/pgbouncer/database-ca.pem
 ```
 
-The local hop is still plaintext. Native TLS and SCRAM are unavailable.
+The local hop is still plaintext.
 For the optional `crates-auth` integration test, use an isolated disposable
 pool with these settings, a test backend user, and the synthetic local
 user and password from [tests/auth.rt](tests/auth.rt). It exercises a
@@ -206,7 +235,7 @@ The [encoder](src/packet.rt) sends Parse, Bind, Describe, Execute and Sync for a
 
 These buffers also apply to `execute` when a statement returns rows. A row-count or result-byte overflow drains to ReadyForQuery and returns `Error::Capacity`. A frame or column overflow, cancellation during I/O, EOF, malformed reply or transport failure makes the client unavailable. Drop it and reconnect. Large chains of awaits can exhaust the stack. The tests drive separate operation groups on the same client with `block_on`.
 
-Missing features include native SCRAM and TLS, automatic pipelining of independent futures, text-protocol streaming and a separate connection driver. No tracing or error-reporting library is required.
+Missing features include automatic pipelining of independent futures, text-protocol streaming and a separate connection driver. No tracing or error-reporting library is required.
 
 ## Tests
 
@@ -236,3 +265,41 @@ rattle build --unproved --library-crates core,os --crate-name app --output ./tes
 ```
 
 Run `./test-app` on x86-64 Linux or `qemu-x86_64-static -cpu max ./test-app` on ARM64 Linux. Use empty stdin for the wire tests or pipe the disposable cluster’s port into the program for the full suite. A successful test exits with zero. This build skips proofs. Use trusted local inputs only.
+
+
+### Native integration test
+
+Install a C linker and OpenSSL 3 development libraries. With the compiler
+on PATH, run these Bash commands from this repository to build [the native
+fixture](tests/native.rt). All application code is Rattle. The system
+linker resolves the OpenSSL imports for the hosted image.
+
+```bash
+set -e
+out=$(mktemp -d)
+compiler=rattle
+libs=core,os
+objects=()
+exports=()
+while read -r crate root deps; do
+  params=(--crate-name "$crate" --library-crates "$libs")
+  direct=()
+  for dep in $deps; do direct+=(--interface "$out/$dep.rti" --codegen-interface "$out/$dep.rtc"); done
+  "$compiler" interface "${params[@]}" "${direct[@]}" --output "$out/$crate.rti" --codegen-output "$out/$crate.rtc" "$root"
+  "$compiler" bodies "${params[@]}" "${direct[@]}" --output "$out/$crate.rtb" --export-output "$out/$crate.rtg" "$root"
+  "$compiler" object "${params[@]}" --output "$out/$crate.rto" "$out/$crate.rtb" "${exports[@]}"
+  objects+=("$out/$crate.rto")
+  exports+=("$out/$crate.rtg")
+done < crates-native
+"$compiler" imports --crate-name app --output "$out/imports.o" "${objects[@]}"
+cc "$out/imports.o" -lssl -lcrypto -o "$out/image"
+"$compiler" link --unproved --crate-name app --output "$out/test" --image "$out/image" "${objects[@]}"
+```
+
+Run `"$out/test"` from a directory containing `test-ca.pem`, the CA for
+a disposable PostgreSQL server with a certificate for `localhost`.
+Listen on 127.0.0.1 and ::1 port 54921. Require `hostssl` with
+`scram-sha-256` on both. Set the isolated test role `postgres` to the
+synthetic password in the fixture. The test checks a hostname mismatch,
+SQLSTATE 28P01, the session's `pg_stat_ssl` row, encrypted cancellation
+with SQLSTATE 57014 and connection reuse. Success exits zero.

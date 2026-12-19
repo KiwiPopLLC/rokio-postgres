@@ -5,6 +5,8 @@ pub use crate::packet::Packet;
 /// Linux errors retain their negative errno. Query and frame offsets start at zero.
 #[derive(Drop)]
 pub enum Error {
+    Tls,
+    Scram,
     Io(isize),
     Eof(usize),
     Protocol(usize),

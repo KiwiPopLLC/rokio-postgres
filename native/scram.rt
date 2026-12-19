@@ -1,0 +1,202 @@
+use rokio_postgres::{Error, transport::Transport};
+unsafe extern "C" {
+    fn RAND_bytes(buf: *mut u8, len: i32) -> i32;
+    fn EVP_sha256() -> *const u8;
+    fn EVP_EncodeBlock(out: *mut u8, data: *const u8, len: i32) -> i32;
+    fn EVP_DecodeBlock(out: *mut u8, data: *const u8, len: i32) -> i32;
+    fn PKCS5_PBKDF2_HMAC(pass: *const u8, n: i32, salt: *const u8, size: i32,
+        rounds: i32, md: *const u8, len: i32, out: *mut u8) -> i32;
+    fn HMAC(md: *const u8, key: *const u8, n: i32, data: *const u8, len: usize,
+        out: *mut u8, size: *mut u32) -> *mut u8;
+    fn SHA256(data: *const u8, len: usize, out: *mut u8) -> *mut u8;
+    fn CRYPTO_memcmp(a: *const u8, b: *const u8, len: usize) -> i32;
+}
+
+#[derive(Drop)]
+struct Message { data: [u8; 2048], len: usize }
+impl Message {
+    fn new() -> Message { Message { data: [0u8; 2048], len: 0 } }
+    fn append<const N: usize>(&mut self, src: &[u8; N], n: usize) -> Result<(), Error> {
+        if n > N || n > 2048 - self.len { return Err(Error::Scram); }
+        let mut i = 0usize;
+        while i < n { self.data[self.len] = src[i]; self.len += 1; i += 1; }
+        Ok(())
+    }
+    fn matches<const N: usize>(&self, pos: usize, token: &[u8; N]) -> bool {
+        if pos > self.len || N > self.len - pos { return false; }
+        let mut i = 0usize;
+        while i < N { if self.data[pos + i] != token[i] { return false; } i += 1; }
+        true
+    }
+
+    async fn send(&mut self, s: &mut Transport) -> Result<(), Error> {
+        let n = self.len - 1;
+        self.data[3] = (n / 256) as u8;
+        self.data[4] = (n % 256) as u8;
+        match s.write_all(&self.data, self.len).await { Ok(()) => Ok(()), Err(e) => Err(Error::Io(e)) }
+    }
+}
+
+// Read exactly one authentication frame. Do not consume the AuthenticationOk
+// that the ordinary startup decoder expects after SASLFinal.
+async fn receive(s: &mut Transport, expected: u8) -> Result<Message, Error> {
+    let mut msg = Message::new();
+    let mut target = 5usize;
+    let mut i = 0usize;
+    let mut header = [0u8; 9];
+    while i < target {
+        let mut byte = [0u8; 1];
+        match s.read(&mut byte).await {
+            Ok(1) => {}, Ok(_) => return Err(Error::Eof(i)), Err(e) => return Err(Error::Io(e)),
+        }
+        if i < 9 { header[i] = byte[0]; }
+        else { msg.data[i - 9] = byte[0]; }
+        i += 1;
+        if i == 5 {
+            if header[0] == b'E' {
+                // Delegate ErrorResponse decoding to the same wire decoder
+                // used after startup so SQLSTATE is never lost.
+                let mut decoder = rokio_postgres::wire::Decoder::startup();
+                if let Err(e) = decoder.feed(&header, 5) { return Err(e); }
+                loop {
+                    match s.read(&mut byte).await {
+                        Ok(1) => {}, Ok(_) => return Err(Error::Eof(i)), Err(e) => return Err(Error::Io(e)),
+                    }
+                    if let Err(e) = decoder.feed(&byte, 1) { return Err(e); }
+                    i += 1;
+                }
+            }
+            if header[0] != b'R' || header[1] != 0 || header[2] != 0 { return Err(Error::Scram); }
+            target = 1 + (header[3] as usize) * 256 + header[4] as usize;
+            if target < 9 || target > 2057 { return Err(Error::Scram); }
+        }
+    }
+    if header[5] != 0 || header[6] != 0 || header[7] != 0 || header[8] != expected {
+        return Err(Error::Scram);
+    }
+    msg.len = target - 9;
+    Ok(msg)
+}
+
+fn mac<const N: usize>(key: &[u8; 32], data: &[u8; N], len: usize) -> Result<[u8; 32], Error> {
+    if len > N { return Err(Error::Scram); }
+    let mut out = [0u8; 32];
+    let mut size = 0u32;
+    // Fixed SHA-256 output and caller-owned key and message, all live through HMAC.
+    let result = unsafe { HMAC(EVP_sha256(), &raw const key[0], 32, &raw const *data as *const u8,
+        len, &raw mut out[0], &raw mut size) };
+    if core::mem::addr(result) == 0 || size != 32 { return Err(Error::Scram); }
+    Ok(out)
+}
+
+macro_rules! checked {
+    ($e:expr) => { match $e { Ok(v) => v, Err(e) => return Err(e) } };
+}
+
+pub(crate) async fn login<const P: usize>(s: &mut Transport, password: &[u8; P]) -> Result<(), Error> {
+    if P == 0 || P > 1024 { return Err(Error::InvalidConfig(P)); }
+    let list = checked!(receive(s, 10).await);
+    let mut pos = 0usize;
+    let mut offered = false;
+    while pos < list.len && list.data[pos] != 0 {
+        if list.matches(pos, b"SCRAM-SHA-256\0") { offered = true; }
+        while pos < list.len && list.data[pos] != 0 { pos += 1; }
+        pos += 1;
+    }
+    if !offered || pos + 1 != list.len { return Err(Error::Scram); }
+    let mut random = [0u8; 18];
+    let mut nonce = [0u8; 25];
+    // 18 bytes encode to 24 characters and one terminator.
+    unsafe {
+        if RAND_bytes(&raw mut random[0], 18) != 1
+            || EVP_EncodeBlock(&raw mut nonce[0], &raw const random[0], 18) != 24 {
+            return Err(Error::Scram);
+        }
+    }
+    let mut first = Message::new();
+    checked!(first.append(b"p\0\0\0\0SCRAM-SHA-256\0\0\0\0\x20n,,n=,r=", 31));
+    checked!(first.append(&nonce, 24));
+    checked!(first.send(s).await);
+    let challenge = checked!(receive(s, 11).await);
+    if !challenge.matches(0, b"r=") { return Err(Error::Scram); }
+    pos = 2;
+    while pos < challenge.len && challenge.data[pos] != b',' {
+        let b = challenge.data[pos];
+        if b < 33 || b > 126 || (pos < 26 && b != nonce[pos - 2]) { return Err(Error::Scram); }
+        pos += 1;
+    }
+    if pos <= 26 || !challenge.matches(pos, b",s=") { return Err(Error::Scram); }
+    let mut last = Message::new();
+    checked!(last.append(b"c=biws,", 7));
+    checked!(last.append(&challenge.data, pos));
+    pos += 3;
+    let salt_start = pos;
+    while pos < challenge.len && challenge.data[pos] != b',' { pos += 1; }
+    let encoded = pos - salt_start;
+    if encoded == 0 || encoded > 256 || encoded % 4 != 0 || !challenge.matches(pos, b",i=") {
+        return Err(Error::Scram);
+    }
+    let mut salt = [0u8; 192];
+    // Each complete quartet decodes to at most three bytes.
+    let n = unsafe { EVP_DecodeBlock(&raw mut salt[0], &raw const challenge.data[salt_start], encoded as i32) };
+    if n <= 0 { return Err(Error::Scram); }
+    let mut salt_len = n;
+    if challenge.data[pos - 1] == b'=' { salt_len -= 1; }
+    if challenge.data[pos - 2] == b'=' { salt_len -= 1; }
+    if salt_len <= 0 { return Err(Error::Scram); }
+    pos += 3;
+    let mut rounds = 0i32;
+    while pos < challenge.len {
+        let b = challenge.data[pos];
+        if b < 48 || b > 57 || rounds > 100000 { return Err(Error::Scram); }
+        rounds = rounds * 10 + (b - 48) as i32;
+        pos += 1;
+    }
+    if rounds < 4096 || rounds > 1000000 { return Err(Error::Scram); }
+    let mut auth = Message::new();
+    checked!(auth.append(b"n=,r=", 5));
+    checked!(auth.append(&nonce, 24));
+    checked!(auth.append(b",", 1));
+    checked!(auth.append(&challenge.data, challenge.len));
+    checked!(auth.append(b",", 1));
+    checked!(auth.append(&last.data, last.len));
+    let mut salted = [0u8; 32];
+    // Validated sizes, nonempty password, and 32 writable output bytes.
+    unsafe {
+        if PKCS5_PBKDF2_HMAC(&raw const password[0], P as i32, &raw const salt[0], salt_len,
+            rounds, EVP_sha256(), 32, &raw mut salted[0]) != 1 { return Err(Error::Scram); }
+    }
+    let client = checked!(mac(&salted, b"Client Key", 10));
+    let server = checked!(mac(&salted, b"Server Key", 10));
+    let mut stored = [0u8; 32];
+    // Input and output are distinct SHA-256-sized arrays.
+    if core::mem::addr(unsafe { SHA256(&raw const client[0], 32, &raw mut stored[0]) }) == 0 {
+        return Err(Error::Scram);
+    }
+    let mut proof = checked!(mac(&stored, &auth.data, auth.len));
+    let signature = checked!(mac(&server, &auth.data, auth.len));
+    let mut i = 0usize;
+    while i < 32 { proof[i] = proof[i] ^ client[i]; i += 1; }
+    let mut encoded_proof = [0u8; 45];
+    let mut expected = [0u8; 45];
+    // 32-byte digests encode to 44 bytes plus the C terminator.
+    unsafe {
+        if EVP_EncodeBlock(&raw mut encoded_proof[0], &raw const proof[0], 32) != 44
+            || EVP_EncodeBlock(&raw mut expected[0], &raw const signature[0], 32) != 44 {
+            return Err(Error::Scram);
+        }
+    }
+    let mut reply = Message::new();
+    checked!(reply.append(b"p\0\0\0\0", 5));
+    checked!(reply.append(&last.data, last.len));
+    checked!(reply.append(b",p=", 3));
+    checked!(reply.append(&encoded_proof, 44));
+    checked!(reply.send(s).await);
+    let result = checked!(receive(s, 12).await);
+    if result.len != 46 || !result.matches(0, b"v=") { return Err(Error::Scram); }
+    // Compare all 44 bytes of the server proof in constant time.
+    if unsafe { CRYPTO_memcmp(&raw const expected[0], &raw const result.data[2], 44) } != 0 {
+        return Err(Error::Scram);
+    }
+    Ok(())
+}

@@ -1,0 +1,6 @@
+core ../rokio/bootstrap/core/lib.rt
+os ../rokio/bootstrap/os/lib.rt core
+rokio ../rokio/src/lib.rt core os
+rokio_postgres src/lib.rt core rokio
+rokio_postgres_native native/lib.rt core rokio_postgres
+app tests/native.rt core os rokio rokio_postgres rokio_postgres_native
