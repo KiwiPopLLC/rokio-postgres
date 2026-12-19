@@ -2,6 +2,9 @@
 use rokio_postgres::wire::{Decoder, Error, encode};
 
 fn packets() -> u8 {
+    let state = rokio_postgres::SqlState::from_code(b"ZX001");
+    if state.code()[0] != 90 || state.equals(&rokio_postgres::SqlState::UNIQUE_VIOLATION) { return 240; }
+    if let Ok(_) = Error::NotReady.sql_state() { return 241; }
     let mut first = [0u8; 512];
     let mut second = [0u8; 512];
     match encode(&mut first, b"SELECT $1::int4", -1) {

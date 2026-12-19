@@ -1,4 +1,6 @@
 //! Single exchanges and ordered pipelines on exclusively borrowed streams.
+pub mod error;
+pub use error::SqlState;
 pub mod pipeline;
 pub use pipeline::{Pipeline, PipelineResponses};
 pub mod config;

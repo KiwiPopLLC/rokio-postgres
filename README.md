@@ -210,3 +210,5 @@ A successful test exits with zero. This build skips proofs. Use trusted
 local fixtures only.
 
 `Params::push` accepts `Option<T>` for the built-in binary scalar types. `None` binds a typed SQL NULL using `SqlType::oid`, even when the SQL supplies no cast.
+
+`Row::raw_size_bytes` includes each field's four-byte length and payload. `Error::sql_state` exposes the five-byte database code as `error::SqlState` for comparison with named constants using `equals`. Extension codes round-trip unchanged. `Error::code` remains available.

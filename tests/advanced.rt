@@ -1,3 +1,4 @@
+use rokio_postgres::error::SqlState;
 use rokio_postgres::{Client, Config, Error, MaybeRow, Params, types};
 
 async fn typed(client: &mut Client) -> u8 {
@@ -95,7 +96,10 @@ async fn aborted(client: &mut Client) -> u8 {
     }
     let mut tx = match client.transaction().await { Ok(tx) => tx, Err(_) => return 96 };
     match tx.query_one(b"SELECT 1 / 0", &p).await {
-        Err(e) => if let Err(_) = e.code() { return 97; },
+        Err(e) => match e.sql_state() {
+            Ok(state) => if !state.equals(&SqlState::DIVISION_BY_ZERO) { return 97; },
+            _ => return 214,
+        },
         _ => return 98,
     }
     match tx.commit().await { Err(Error::TransactionAborted) => {} _ => return 99, }
@@ -138,6 +142,7 @@ async fn numbers(client: &mut Client) -> u8 {
     if let Err(_) = p.push(&missing) { return 212; }
     let sql = b"SELECT $1 AS \"Value\", $2 AS value, $3, $4";
     let row = match client.query_one(sql, &p).await { Ok(r) => r, Err(_) => return 204 };
+    if row.raw_size_bytes() != 32 { return 213; }
     match row.try_get_named::<f32, 5>(b"VALUE") {
         Ok(v) => if v.to_bits() != 0x80000000 { return 205; }, _ => return 206,
     }

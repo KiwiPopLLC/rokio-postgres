@@ -175,6 +175,17 @@ pub struct Row {
 }
 
 impl Row {
+    /// Bytes in the DataRow after its column count, including length words.
+    pub fn raw_size_bytes(&self) -> usize {
+        let mut n = self.cols * 4;
+        let mut i = 0usize;
+        while i < self.cols {
+            if let Ok(size) = self.size(i) { n += size; }
+            i += 1;
+        }
+        n
+    }
+
     pub fn len(&self) -> usize { self.cols }
     pub fn is_empty(&self) -> bool { self.cols == 0 }
 
