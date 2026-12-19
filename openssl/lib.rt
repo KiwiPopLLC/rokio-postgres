@@ -1,11 +1,12 @@
-//! PostgreSQL SCRAM-SHA-256 without channel binding. The transport is
+//! PostgreSQL SCRAM-SHA-256 with optional channel binding. The transport is
 //! unchanged. This adapter provides authentication, not encryption.
 mod crypto;
+pub mod tls;
 use rokio_postgres::{Config, Error, auth::{Step, State, Failure}};
 
 pub fn enable(config: &mut Config) { config.scram_sha256(scram_sha256); }
 
-fn offered(frame: &[u8; 4096], n: usize) -> bool {
+fn offered<const N: usize>(frame: &[u8; 4096], n: usize, mechanism: &[u8; N]) -> bool {
     let mut start = 9usize;
     let mut found = false;
     while start < n {
@@ -13,10 +14,10 @@ fn offered(frame: &[u8; 4096], n: usize) -> bool {
         while end < n && frame[end] != 0 { end += 1; }
         if end == n { return false; }
         if end == start { return found && end + 1 == n; }
-        if end - start == 13 {
+        if end - start == N {
             let mut i = 0usize;
-            while i < 13 && frame[start + i] == b"SCRAM-SHA-256"[i] { i += 1; }
-            if i == 13 { found = true; }
+            while i < N && frame[start + i] == mechanism[i] { i += 1; }
+            if i == N { found = true; }
         }
         start = end + 1;
     }
@@ -29,6 +30,17 @@ fn put<const N: usize, const M: usize>(out: &mut [u8; N], at: usize,
     let mut i = 0usize;
     while i < n { out[at + i] = input[start + i]; i += 1; }
     true
+}
+
+fn header(state: &State, out: &mut [u8; 88]) -> usize {
+    if state.plus {
+        if !put(out, 0, b"p=tls-server-end-point,,", 0, 24) { return 0; }
+        return 24;
+    }
+    out[0] = if state.endpoint_len == 0 { b'n' } else { b'y' };
+    out[1] = 44;
+    out[2] = 44;
+    3
 }
 
 fn respond(state: &mut State, config: &Config, frame: &[u8; 4096], n: usize) -> Result<usize, Failure> {
@@ -73,10 +85,23 @@ fn respond(state: &mut State, config: &Config, frame: &[u8; 4096], n: usize) -> 
         i += 1;
     }
     let mut transcript = [0u8; 1024];
-    let prefix = 9 + nonce_len;
+    let mut data = [0u8; 88];
+    let mut bytes = header(state, &mut data);
+    if state.plus {
+        if state.endpoint_len == 0 || !put(&mut data, bytes, &state.endpoint, 0, state.endpoint_len) {
+            return Err(Failure::ChannelBinding);
+        }
+        bytes += state.endpoint_len;
+    }
+    let mut binding = [0u8; 121];
+    let size64 = crypto::channel(&data, bytes, &mut binding);
+    if size64 == 0 { return Err(Failure::Crypto); }
+    let prefix = 5 + size64 + nonce_len;
     let first = n - 9;
-    if !put(&mut state.output, 0, b"c=biws,r=", 0, 9)
-        || !put(&mut state.output, 9, frame, 11, nonce_len)
+    if !put(&mut state.output, 0, b"c=", 0, 2)
+        || !put(&mut state.output, 2, &binding, 0, size64)
+        || !put(&mut state.output, 2 + size64, b",r=", 0, 3)
+        || !put(&mut state.output, 5 + size64, frame, 11, nonce_len)
         || !put(&mut transcript, 0, b"n=,r=", 0, 5)
         || !put(&mut transcript, 5, &state.nonce, 0, 24)
         || !put(&mut transcript, 29, b",", 0, 1)
@@ -97,11 +122,18 @@ fn exchange(step: Step, state: &mut State, config: &Config, frame: &[u8; 4096], 
     if n < 9 || n > 4096 { return Err(Failure::Challenge); }
     match step {
         Step::Initial => {
-            if !offered(frame, n) { return Err(Failure::Mechanism); }
+            state.plus = state.endpoint_len != 0 && offered(frame, n, b"SCRAM-SHA-256-PLUS");
+            if !state.plus && !offered(frame, n, b"SCRAM-SHA-256") { return Err(Failure::Mechanism); }
+            if let rokio_postgres::config::ChannelBinding::Require = config.get_channel_binding() {
+                if !state.plus { return Err(Failure::ChannelBinding); }
+            }
             if !crypto::nonce(&mut state.nonce) { return Err(Failure::Crypto); }
-            if !put(&mut state.output, 0, b"n,,n=,r=", 0, 8)
-                || !put(&mut state.output, 8, &state.nonce, 0, 24) { return Err(Failure::Challenge); }
-            Ok(32)
+            let mut gs2 = [0u8; 88];
+            let len = header(state, &mut gs2);
+            if !put(&mut state.output, 0, &gs2, 0, len)
+                || !put(&mut state.output, len, b"n=,r=", 0, 5)
+                || !put(&mut state.output, len + 5, &state.nonce, 0, 24) { return Err(Failure::Challenge); }
+            Ok(len + 29)
         }
         Step::Continue => respond(state, config, frame, n),
         Step::Final => {

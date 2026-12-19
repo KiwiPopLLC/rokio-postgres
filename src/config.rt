@@ -29,6 +29,15 @@ impl Name {
 }
 
 #[derive(Copy, Drop)]
+pub enum SslMode { Disable, Prefer, Require }
+
+#[derive(Copy, Drop)]
+pub enum SslNegotiation { Postgres, Direct }
+
+#[derive(Copy, Drop)]
+pub enum ChannelBinding { Disable, Prefer, Require }
+
+#[derive(Copy, Drop)]
 pub enum TargetSessionAttrs { Any, ReadWrite, ReadOnly }
 
 #[derive(Copy, Drop)]
@@ -49,6 +58,9 @@ impl Host {
 #[derive(Drop)]
 pub struct Config {
     network: bool,
+    binding: ChannelBinding,
+    ssl: SslMode,
+    negotiation: SslNegotiation,
     password: [u8; 256],
     password_len: usize,
     pub(crate) provider: Option<crate::auth::Provider>,
@@ -74,7 +86,8 @@ impl Config {
         user.set(b"postgres");
         let mut dbname = Name::empty();
         dbname.set(b"postgres");
-        Config { network: false, password: [0u8; 256], password_len: 0, provider: Option::None,
+        Config { network: false, binding: ChannelBinding::Prefer,
+            ssl: SslMode::Prefer, negotiation: SslNegotiation::Postgres, password: [0u8; 256], password_len: 0, provider: Option::None,
             target: TargetSessionAttrs::Any, settings: SocketSettings::new(),
             hosts: [Host::Tcp(Name::empty()); 8], count: 0,
             addresses: [IpAddr::V4([127, 0, 0, 1]); 8], address_count: 0,
@@ -324,7 +337,24 @@ impl Config {
         if self.password_len == 0 { Option::None } else { Option::Some((&self.password, self.password_len)) }
     }
 
-    pub(crate) fn check_auth(&self) -> Result<(), Error> {
+    pub fn ssl_mode(&mut self, mode: SslMode) { self.ssl = mode; }
+    pub fn get_ssl_mode(&self) -> SslMode { self.ssl }
+    pub fn ssl_negotiation(&mut self, mode: SslNegotiation) { self.negotiation = mode; }
+    pub fn get_ssl_negotiation(&self) -> SslNegotiation { self.negotiation }
+
+    pub(crate) fn check_plain(&self) -> Result<(), Error> {
+        if let SslMode::Require = self.ssl { return Err(Error::TlsRequired); }
+        if let SslNegotiation::Direct = self.negotiation { return Err(Error::TlsRequired); }
+        self.check_auth(false)
+    }
+
+    pub fn channel_binding(&mut self, policy: ChannelBinding) { self.binding = policy; }
+    pub fn get_channel_binding(&self) -> ChannelBinding { self.binding }
+
+    pub(crate) fn check_auth(&self, bound: bool) -> Result<(), Error> {
+        if let ChannelBinding::Require = self.binding {
+            if !bound || self.password_len == 0 { return Err(Error::Authentication(crate::auth::Failure::ChannelBinding)); }
+        }
         match &self.provider {
             Option::Some(_) => if self.password_len == 0 {
                 return Err(Error::Authentication(crate::auth::Failure::MissingPassword));
@@ -376,13 +406,30 @@ impl Config {
     pub async fn connect_raw<S: rokio::io::AsyncRead + rokio::io::AsyncWrite + Drop + 'static>(
         &self, stream: S,
     ) -> Result<Client, Error> {
-        if let Err(e) = self.check_auth() { return Err(e); }
+        if let Err(e) = self.check_plain() { return Err(e); }
+        self.start_raw(stream, &[0u8; 64], 0).await
+    }
+
+    /// The caller must obtain the digest from this stream's verified
+    /// certificate. Zero length indicates that binding is unavailable.
+    pub async fn connect_raw_with_binding<S: rokio::io::AsyncRead + rokio::io::AsyncWrite + Drop + 'static>(
+        &self, stream: S, endpoint: &[u8; 64], len: usize,
+    ) -> Result<Client, Error> {
+        if let SslMode::Disable = self.ssl { return Err(Error::InvalidConfig(0)); }
+        self.start_raw(stream, endpoint, len).await
+    }
+
+    async fn start_raw<S: rokio::io::AsyncRead + rokio::io::AsyncWrite + Drop + 'static>(
+        &self, stream: S, endpoint: &[u8; 64], len: usize,
+    ) -> Result<Client, Error> {
+        if len > 64 { return Err(Error::InvalidConfig(0)); }
+        if let Err(e) = self.check_auth(len != 0) { return Err(e); }
         let (stream, id) = match crate::transport::Stream::custom(stream) {
             Ok(pair) => pair, Err(e) => return Err(Error::Io(e)),
         };
         let mut address = self.address(0);
         address.raw_id = id;
-        crate::startup(self, address, stream).await
+        crate::startup(self, address, stream, *endpoint, len).await
     }
 
     pub async fn connect(&self) -> Result<Client, Error> { crate::connect(self).await }
@@ -472,7 +519,6 @@ impl Config {
                 has_host = true;
                 if let Err(e) = config.list(&value, first, false) { return Err(e); }
             }
-            else if key(s, start, end, b"sslmode") && key(&value.bytes, 0, value.len, b"disable") {}
             else if config.connection_option(s, start, end, &value) {}
             else { return Err(Error::InvalidConfig(start)); }
         }
@@ -630,7 +676,6 @@ fn uri<const N: usize>(s: &[u8; N], start: usize, network: bool) -> Result<Confi
         else if key(&name.bytes, 0, name.len, b"dbname") { config.dbname = value; }
         else if key(&name.bytes, 0, name.len, b"application_name") { config.application_name = value; }
         else if key(&name.bytes, 0, name.len, b"options") { config.options = value; }
-        else if key(&name.bytes, 0, name.len, b"sslmode") && key(&value.bytes, 0, value.len, b"disable") {}
         else if config.connection_option(&name.bytes, 0, name.len, &value) {}
         else { return Err(Error::InvalidConfig(first)); }
     }
@@ -709,6 +754,26 @@ impl Config {
         if key(s, a, b, b"load_balance_hosts") {
             self.balance = if key(&value.bytes, 0, value.len, b"random") { LoadBalanceHosts::Random }
                 else if key(&value.bytes, 0, value.len, b"disable") { LoadBalanceHosts::Disable }
+                else { return false; };
+            return true;
+        }
+        if key(s, a, b, b"sslmode") {
+            self.ssl = if key(&value.bytes, 0, value.len, b"require") { SslMode::Require }
+                else if key(&value.bytes, 0, value.len, b"prefer") { SslMode::Prefer }
+                else if key(&value.bytes, 0, value.len, b"disable") { SslMode::Disable }
+                else { return false; };
+            return true;
+        }
+        if key(s, a, b, b"sslnegotiation") {
+            self.negotiation = if key(&value.bytes, 0, value.len, b"postgres") { SslNegotiation::Postgres }
+                else if key(&value.bytes, 0, value.len, b"direct") { SslNegotiation::Direct }
+                else { return false; };
+            return true;
+        }
+        if key(s, a, b, b"channel_binding") {
+            self.binding = if key(&value.bytes, 0, value.len, b"require") { ChannelBinding::Require }
+                else if key(&value.bytes, 0, value.len, b"prefer") { ChannelBinding::Prefer }
+                else if key(&value.bytes, 0, value.len, b"disable") { ChannelBinding::Disable }
                 else { return false; };
             return true;
         }

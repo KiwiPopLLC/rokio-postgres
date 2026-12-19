@@ -13,6 +13,7 @@ pub enum Error {
     Database([u8; 5]),
     SessionMismatch,
     UnsupportedAuth(u32),
+    TlsRequired,
     Authentication(crate::auth::Failure),
     NotReady,
     NoNotification,

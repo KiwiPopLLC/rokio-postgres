@@ -94,3 +94,10 @@ pub fn verify(signature: &[u8; 32], frame: &[u8; 4096]) -> bool {
     // The caller checked for an exact 44-byte verifier after "v=".
     unsafe { CRYPTO_memcmp(&raw const expected[0], &raw const frame[11], 44) == 0 }
 }
+
+pub fn channel(input: &[u8; 88], n: usize, out: &mut [u8; 121]) -> usize {
+    if n == 0 || n > 88 { return 0; }
+    // At most 24 header + 64 digest bytes, 120 encoded bytes plus NUL.
+    let written = unsafe { EVP_EncodeBlock(&raw mut out[0], &raw const input[0], n as i32) };
+    if written <= 0 || written > 120 { 0 } else { written as usize }
+}

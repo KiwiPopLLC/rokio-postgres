@@ -198,7 +198,7 @@ fn options() -> u8 {
     if let Ok(_) = rokio_postgres::Config::from_str(b"host=example.org") { return 246; }
     if let Ok(_) = rokio_postgres::Config::from_str(b"dbname='bad") { return 247; }
     if let Ok(_) = rokio_postgres::Config::from_str(b"port=12 port=34") { return 249; }
-    if let Ok(_) = rokio_postgres::Config::from_str(b"sslmode=require") { return 248; }
+    if encrypted_options() != 0 { return 248; }
     0
 }
 
@@ -289,7 +289,10 @@ fn urls() -> u8 {
     if let Ok(_) = Config::from_str(b"postgres://localhost/db?bogus=1") { return 162; }
     if passwords() != 0 { return 163; }
     if let Ok(_) = Config::from_str(b"postgres://example.org/db") { return 164; }
-    if let Ok(_) = Config::from_str(b"postgres://localhost/db?sslmode=require") { return 165; }
+    let secure = match Config::from_str(b"postgres://localhost/db?sslmode=require") {
+        Ok(c) => c, _ => return 165,
+    };
+    match rokio::block_on(secure.connect()) { Ok(Err(Error::TlsRequired)) => {}, _ => return 165 }
     if let Ok(_) = Config::from_str(b"postgres://localhost/db?host=127.0.0.1") { return 166; }
     if let Ok(_) = Config::from_str(b"postgres://localhost:5432/db?port=5433") { return 167; }
     if let Ok(_) = Config::from_str(b"postgres:///bad%2") { return 168; }
@@ -401,7 +404,10 @@ fn network() -> u8 {
     }
     if let Ok(_) = Config::from_network_str(b"host=a..b") { return 8; }
     if let Ok(_) = Config::from_network_str(b"host=999.0.0.1") { return 9; }
-    if let Ok(_) = Config::from_network_str(b"host=db sslmode=require") { return 10; }
+    let secure = match Config::from_network_str(b"host=db sslmode=require") {
+        Ok(c) => c, _ => return 10,
+    };
+    match rokio::block_on(secure.connect()) { Ok(Err(Error::TlsRequired)) => {}, _ => return 10 }
     let protected = match Config::from_network_str(b"postgres://user:secret@db/db") {
         Ok(cfg) => cfg, _ => return 11,
     };
@@ -459,5 +465,28 @@ fn passwords() -> u8 {
     };
     match cfg.get_password() { core::Option::Some((v, 7)) => if v[3] != 43 { return 16; }, _ => return 17 }
     if let Ok(_) = Config::from_str(b"postgres://a:%00@localhost/db") { return 18; }
+    0
+}
+
+fn encrypted_options() -> u8 {
+    use rokio_postgres::{Config, config::{SslMode, SslNegotiation, ChannelBinding}};
+    let mut cfg = Config::new();
+    match cfg.get_ssl_mode() { SslMode::Prefer => {}, _ => return 1 }
+    match cfg.get_ssl_negotiation() { SslNegotiation::Postgres => {}, _ => return 2 }
+    match cfg.get_channel_binding() { ChannelBinding::Prefer => {}, _ => return 3 }
+    cfg.channel_binding(ChannelBinding::Require);
+    match rokio::block_on(cfg.connect()) {
+        Ok(Err(Error::Authentication(rokio_postgres::auth::Failure::ChannelBinding))) => {},
+        _ => return 4,
+    }
+    let cfg = match Config::from_str(b"sslmode=require channel_binding=require sslnegotiation=direct") {
+        Ok(c) => c, _ => return 5,
+    };
+    match cfg.get_ssl_mode() { SslMode::Require => {}, _ => return 6 }
+    match cfg.get_ssl_negotiation() { SslNegotiation::Direct => {}, _ => return 7 }
+    match cfg.get_channel_binding() { ChannelBinding::Require => {}, _ => return 8 }
+    if let Ok(_) = Config::from_str(b"sslmode=ignore") { return 9; }
+    if let Ok(_) = Config::from_str(b"sslnegotiation=unknown") { return 10; }
+    if let Ok(_) = Config::from_str(b"channel_binding=none") { return 11; }
     0
 }

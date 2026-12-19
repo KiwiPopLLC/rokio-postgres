@@ -17,15 +17,18 @@ async fn live(port: u16) -> u8 {
 fn main() -> u8 {
     let vector = exchange(); if vector != 0 { return vector; }
     let mut port = 0u16;
+    let mut mode = 0u8;
     loop {
         let mut b = 0u8;
         // One live writable byte for the optional loopback port.
         let n = unsafe { os::read(0, &raw mut b, 1) };
         if n == 0 || b == 10 { break; }
+        if port == 0 && mode == 0 && (b == b't' || b == b'n') { mode = b; continue; }
         if n != 1 || b < 48 || b > 57 || port > 6553 || (port == 6553 && b > 53) { return 6; }
         port = port * 10 + (b - 48) as u16;
     }
     if port == 0 { return 0; }
+    if mode != 0 { return match rokio::block_on(tls_checks(port, mode == b'n')) { Ok(n) => n, _ => 45 }; }
     match rokio::block_on(live(port)) { Ok(code) => code, _ => 7 }
 }
 
@@ -78,5 +81,64 @@ fn exchange() -> u8 {
         Err(Error::Authentication(Failure::Iterations)) => {}, _ => return 21,
     }
     if let Ok(_) = step(Step::Continue, &mut state, &cfg, b"r=9IZ2O01zb9IgiIZ1WJ/zgpJBx,s=YWJj,i=4095") { return 22; }
+    state.endpoint_len = 32;
+    match step(Step::Initial, &mut state, &cfg, b"SCRAM-SHA-256\0\0") {
+        Ok(32) => if state.plus || state.output[0] != b'y' { return 23; },
+        _ => return 24,
+    }
+    cfg.channel_binding(rokio_postgres::config::ChannelBinding::Require);
+    match step(Step::Initial, &mut state, &cfg, b"SCRAM-SHA-256\0\0") {
+        Err(Error::Authentication(Failure::ChannelBinding)) => {}, _ => return 25,
+    }
+    match step(Step::Initial, &mut state, &cfg, b"SCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0\0") {
+        Ok(53) => if !state.plus || state.output[0] != b'p' { return 26; },
+        _ => return 27,
+    }
     0
+}
+
+use rokio_postgres_openssl::tls::{self, SslConnector};
+use rokio::net::TcpStream;
+
+async fn encrypted<const N: usize>(port: u16, domain: &[u8; N], connector: &SslConnector, direct: bool) -> u8 {
+    let mut cfg = Config::new();
+    if let Err(_) = cfg.password(b"synthetic-test-only") { return 31; }
+    enable(&mut cfg);
+    cfg.ssl_mode(rokio_postgres::config::SslMode::Require);
+    if direct { cfg.ssl_negotiation(rokio_postgres::config::SslNegotiation::Direct); }
+    cfg.channel_binding(rokio_postgres::config::ChannelBinding::Require);
+    let tcp = match TcpStream::connect_loopback(port).await { Ok(v) => v, _ => return 32 };
+    let mut c = match tls::connect_raw(&cfg, tcp, domain, connector).await {
+        Ok(c) => c,
+        Err(tls::Error::Tls(rokio_openssl::Error::Verification(_))) => return 33,
+        Err(tls::Error::Refused) => return 34,
+        Err(tls::Error::Postgres(_)) => return 35,
+        _ => return 36,
+    };
+    let mut i = 0i32;
+    while i < 8 {
+        let sql = b"SELECT $1::int4 FROM pg_stat_ssl WHERE pid = pg_backend_pid() AND ssl";
+        match c.query_int4(sql, i).await {
+            Ok(v) => if v != i { return 37; }, _ => return 38,
+        }
+        i += 1;
+    }
+    0
+}
+
+async fn tls_checks(port: u16, refusal: bool) -> u8 {
+    let system = match SslConnector::new() { Ok(c) => c, _ => return 39 };
+    if refusal {
+        return if encrypted(port, b"localhost", &system, false).await == 34 { 0 } else { 40 };
+    }
+    let custom = match SslConnector::with_ca_file(b"ca.pem") { Ok(c) => c, _ => return 41 };
+    if encrypted(port, b"db.example.test", &system, false).await != 33 { return 42; }
+    if encrypted(port, b"wrong.example.test", &custom, false).await != 33 { return 43; }
+    if encrypted(port, b"127.0.0.2", &custom, false).await != 33 { return 44; }
+    let code = encrypted(port, b"db.example.test", &custom, false).await;
+    if code != 0 { return code; }
+    let ip = encrypted(port, b"127.0.0.1", &custom, false).await;
+    if ip != 0 { return ip; }
+    if encrypted(port, b"wrong.example.test", &custom, true).await != 33 { return 46; }
+    encrypted(port, b"db.example.test", &custom, true).await
 }

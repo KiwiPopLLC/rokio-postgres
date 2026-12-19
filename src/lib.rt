@@ -74,7 +74,7 @@ pub struct Client {
 
 /// Open a trusted connection. The client owns and polls the socket directly.
 pub async fn connect(config: &Config) -> Result<Client, Error> {
-    if let Err(e) = config.check_auth() { return Err(e); }
+    if let Err(e) = config.check_plain() { return Err(e); }
     let order = match config.order() { Ok(v) => v, Err(e) => return Err(e) };
     let mut index = 0usize;
     loop {
@@ -121,10 +121,11 @@ async fn connect_one(config: &Config, address: transport::Address) -> Result<Cli
         Ok(s) => s,
         Err(code) => return Err(Error::Io(code)),
     };
-    startup(config, address, transport::Stream::Local(stream)).await
+    startup(config, address, transport::Stream::Local(stream), [0u8; 64], 0).await
 }
 
-async fn startup(config: &Config, address: transport::Address, stream: transport::Stream)
+async fn startup(config: &Config, address: transport::Address, stream: transport::Stream,
+    endpoint: [u8; 64], len: usize)
     -> Result<Client, Error> {
     let mut client = Client {
         parameters: parameters::Parameters::new(),
@@ -133,7 +134,7 @@ async fn startup(config: &Config, address: transport::Address, stream: transport
         ready: true, status: 0, depth: 0, savepoints: [[0u8; 64]; 16],
         lengths: [0usize; 16], cleanup: Packet::new(), address, backend: 0, key: 0, last_id: 0,
     };
-    match client.start_session(config).await {
+    match client.start_session(config, endpoint, len).await {
         Ok(_) => {
             client.backend = client.decoder.backend;
             client.key = client.decoder.key;

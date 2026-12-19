@@ -67,13 +67,25 @@ PostgreSQL 17 with SCRAM required, both returned SQLSTATE `28P01` for
 an incorrect password and then logged in and read the integer 42 using
 a bound parameter. The default builds still require no foreign libraries.
 
+## TLS and channel binding
+
+Compared [PostgreSQL TLS negotiation](openssl/tls.rt) against
+[postgres-openssl](https://github.com/rust-postgres/rust-postgres/tree/fba8a4ba40e3bda6cdee5b821c7ebc4e4e5e5d33/postgres-openssl)
+and tokio-postgres. Both clients ran 24 parameterized queries on
+PostgreSQL 17 with channel binding required. Each query checked
+`pg_stat_ssl`. Standard negotiation worked with DNS and IP identities.
+Direct negotiation required PostgreSQL ALPN. Both clients rejected a
+server without TLS, an untrusted root, a mismatched IP and a mismatched
+DNS name in each negotiation mode.
+
 ## Remaining differences
 
 * TCP beyond loopback and DNS require explicit network mode. Rokio's
   bounded resolver differs from the system resolver. Password
   authentication requires the SCRAM adapter, printable ASCII and 4,096
-  to 100,000 iterations. TLS, channel binding, MD5 and cleartext password
-  authentication are unavailable. `connect_raw` accepts an existing stream
+  to 100,000 iterations. MD5 and cleartext passwords are unsupported.
+  TLS uses a separate connector and an owned TCP stream. It has no
+  automatic host selection, client certificate or plaintext fallback. `connect_raw` accepts an existing stream
   and requires a separate caller-supplied stream for raw cancellation.
 * The client drives requests and borrows a connection for message polling.
   Use explicit pipelines. There is no independently spawned connection
