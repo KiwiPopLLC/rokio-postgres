@@ -20,6 +20,7 @@ pub use simple_query::{SimpleQueryMessage, SimpleQueryMessages, SimpleQueryStrea
 pub mod statement;
 pub use statement::{Statement, ToStatement};
 pub mod row;
+pub use row::{Column, Columns};
 pub mod row_stream;
 pub use row_stream::RowStream;
 pub mod scalar;

@@ -26,7 +26,12 @@ pub struct Statement {
 impl Statement {
     pub fn param_count(&self) -> usize { self.count }
     pub fn params(&self) -> &[u32; 16] { &self.params }
+    pub fn column_iter(&self) -> crate::Columns<'_> { self.columns.columns() }
     pub fn columns(&self) -> usize { self.columns.column_count() }
+
+    pub fn column(&self, index: usize) -> Result<crate::Column<'_>, Error> {
+        self.columns.column(index)
+    }
 
     pub fn column_type(&self, column: usize) -> Result<u32, Error> {
         self.columns.column_type(column)

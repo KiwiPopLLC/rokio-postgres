@@ -9,12 +9,76 @@ fn short(frame: &[u8; 4096], i: usize) -> usize
     (frame[i] as usize) * 256 + frame[i + 1] as usize
 }
 
+#[derive(Copy, Drop)]
+struct Origin { table: u32, id: i16, modifier: i32 }
+
+/// A borrowed view over a result's validated column name and wire metadata.
+#[derive(Copy, Drop)]
+pub struct Column<'a> {
+    bytes: &'a [u8; 4096],
+    start: usize,
+    oid: u32,
+    origin: Origin,
+}
+
+impl<'a> Column<'a> {
+    pub fn name<const N: usize>(&self, out: &mut [u8; N]) -> Result<usize, Error> {
+        let mut len = 0usize;
+        while self.start + len < 4096 && self.bytes[self.start + len] != 0 { len += 1; }
+        if len > N { return Err(Error::Capacity(N)); }
+        let mut i = 0usize;
+        while i < len { out[i] = self.bytes[self.start + i]; i += 1; }
+        Ok(len)
+    }
+    pub fn table_oid(&self) -> core::Option<u32> {
+        if self.origin.table == 0 { core::Option::None } else { core::Option::Some(self.origin.table) }
+    }
+    pub fn column_id(&self) -> core::Option<i16> {
+        if self.origin.id == 0 { core::Option::None } else { core::Option::Some(self.origin.id) }
+    }
+    pub fn type_modifier(&self) -> i32 { self.origin.modifier }
+    pub fn type_(&self) -> u32 { self.oid }
+}
+
+#[derive(Drop)]
+pub struct Columns<'a> {
+    bytes: &'a [u8; 4096],
+    names: &'a [usize; 16],
+    oids: &'a [u32; 16],
+    origins: &'a [Origin; 16],
+    front: usize,
+    back: usize,
+}
+
+impl<'a> Columns<'a> {
+    pub fn len(&self) -> usize { self.back - self.front }
+    pub fn is_empty(&self) -> bool { self.front == self.back }
+
+    fn at(&self, i: usize) -> Column<'a> {
+        Column { bytes: self.bytes, start: self.names[i], oid: self.oids[i], origin: self.origins[i] }
+    }
+
+    pub fn next(&mut self) -> core::Option<Column<'a>> {
+        if self.is_empty() { return core::Option::None; }
+        let i = self.front;
+        self.front += 1;
+        core::Option::Some(self.at(i))
+    }
+
+    pub fn next_back(&mut self) -> core::Option<Column<'a>> {
+        if self.is_empty() { return core::Option::None; }
+        self.back -= 1;
+        core::Option::Some(self.at(self.back))
+    }
+}
+
 /// A result set owns its column names, field lengths and payloads.
 #[derive(Drop)]
 pub struct Rows {
     bytes: [u8; 4096],
     names: [usize; 16],
     oids: [u32; 16],
+    origins: [Origin; 16],
     starts: [usize; 64],
     used: usize,
     cols: usize,
@@ -25,6 +89,7 @@ pub struct Rows {
 impl Rows {
     pub(crate) fn new() -> Rows {
         Rows { bytes: [0u8; 4096], names: [0usize; 16], oids: [0u32; 16],
+            origins: [Origin { table: 0, id: 0, modifier: -1 }; 16],
             starts: [0usize; 64], used: 0, cols: 0, count: 0, affected: 0 }
     }
 
@@ -45,19 +110,22 @@ impl Rows {
     pub fn len(&self) -> usize { self.count }
     pub fn is_empty(&self) -> bool { self.count == 0 }
     pub fn column_count(&self) -> usize { self.cols }
+    pub fn columns(&self) -> Columns<'_> {
+        Columns { bytes: &self.bytes, names: &self.names, oids: &self.oids,
+            origins: &self.origins, front: 0, back: self.cols }
+    }
+
+    pub fn column(&self, index: usize) -> Result<Column<'_>, Error> {
+        if index >= self.cols { return Err(Error::Column(index)); }
+        Ok(self.columns().at(index))
+    }
+
     pub fn column_type(&self, column: usize) -> Result<u32, Error> {
         if column >= self.cols { return Err(Error::Column(column)); }
         Ok(self.oids[column])
     }
     pub fn column_name<const N: usize>(&self, column: usize, out: &mut [u8; N]) -> Result<usize, Error> {
-        if column >= self.cols { return Err(Error::Column(column)); }
-        let start = self.names[column];
-        let mut len = 0usize;
-        while self.bytes[start + len] != 0 { len += 1; }
-        if len > N { return Err(Error::Capacity(N)); }
-        let mut i = 0usize;
-        while i < len { out[i] = self.bytes[start + i]; i += 1; }
-        Ok(len)
+        match self.column(column) { Ok(c) => c.name(out), Err(e) => Err(e) }
     }
 
     pub fn rows_affected(&self) -> u64 { self.affected }
@@ -79,8 +147,14 @@ impl Rows {
                 i += 1;
             }
             if i + 19 > end { return Err(Error::Protocol(i)); }
+            self.bytes[self.used] = 0;
             self.used += 1;
             i += 1;
+            self.origins[c] = Origin {
+                table: integer(frame, i),
+                id: short(frame, i + 4) as i16,
+                modifier: integer(frame, i + 12) as i32,
+            };
             self.oids[c] = integer(frame, i + 6);
             if short(frame, i + 16) != format { return Err(Error::Protocol(i + 16)); }
             i += 18;
@@ -158,7 +232,7 @@ impl Rows {
             if size != 4294967295 { i += size as usize; }
             c += 1;
         }
-        Ok(Row { bytes: self.bytes, names: self.names, oids: self.oids, fields, cols: self.cols })
+        Ok(Row { bytes: self.bytes, names: self.names, oids: self.oids, origins: self.origins, fields, cols: self.cols })
     }
 }
 
@@ -170,6 +244,7 @@ pub struct Row {
     bytes: [u8; 4096],
     names: [usize; 16],
     oids: [u32; 16],
+    origins: [Origin; 16],
     fields: [usize; 16],
     cols: usize,
 }
@@ -188,6 +263,16 @@ impl Row {
 
     pub fn len(&self) -> usize { self.cols }
     pub fn is_empty(&self) -> bool { self.cols == 0 }
+
+    pub fn columns(&self) -> Columns<'_> {
+        Columns { bytes: &self.bytes, names: &self.names, oids: &self.oids,
+            origins: &self.origins, front: 0, back: self.cols }
+    }
+
+    pub fn column(&self, index: usize) -> Result<Column<'_>, Error> {
+        if index >= self.cols { return Err(Error::Column(index)); }
+        Ok(self.columns().at(index))
+    }
 
     pub fn column_type(&self, column: usize) -> Result<u32, Error> {
         if column >= self.cols { return Err(Error::Column(column)); }
@@ -309,7 +394,7 @@ impl Rows {
     }
 
     pub(crate) fn snapshot(&self) -> Rows {
-        Rows { bytes: self.bytes, names: self.names, oids: self.oids, starts: self.starts,
+        Rows { bytes: self.bytes, names: self.names, oids: self.oids, origins: self.origins, starts: self.starts,
             used: self.used, cols: self.cols, count: self.count, affected: self.affected }
     }
 }
@@ -335,7 +420,7 @@ impl Row {
         if dimensions != 1 || size < 20 { return Err(Error::Protocol(start)); }
         if integer(&self.bytes, start + 12) as usize != N { return Err(Error::Capacity(N)); }
         // Reuse scalar FromSql, including its width, boolean and NULL checks.
-        let mut view = Row { bytes: self.bytes, names: self.names, oids: self.oids,
+        let mut view = Row { bytes: self.bytes, names: self.names, oids: self.oids, origins: self.origins,
             fields: self.fields, cols: self.cols };
         view.oids[column] = element;
         let mut at = start + 20;

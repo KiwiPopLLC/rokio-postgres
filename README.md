@@ -332,3 +332,19 @@ requirements, fragments, raw whitespace, malformed escapes and decoded
 NUL bytes return `InvalidConfig` with an input offset. This remains a
 trusted local client. See [URL cases](tests/wire.rt) and the
 [live startup check](tests/advanced.rt).
+
+### Column metadata
+
+`Row`, `Rows` and `Statement` expose `column(index)` even when a result
+has no data rows. The borrowed `Column` copies its name into a caller
+buffer with `name(&mut out)`. `type_()` returns the PostgreSQL type OID.
+`table_oid()` and `column_id()` return optional table and signed attribute
+identifiers. Computed values usually have neither. System attributes
+can have negative IDs. `type_modifier()` is the signed server value.
+
+Use `row.columns()` or `rows.columns()` for a double-ended cursor with
+`len`, `next` and `next_back`. `Statement::columns()` retains its existing
+count result, with `column_iter()` for traversal. Binary COPY rows lack
+a RowDescription, so their names are empty, origins are absent and
+modifiers default to -1. See [the live metadata tests](tests/prepared.rt)
+and [the fragmented response test](tests/wire.rt).
