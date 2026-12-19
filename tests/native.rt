@@ -1,6 +1,6 @@
 // Isolated PostgreSQL fixture described in README.md.
 use rokio_postgres::{Config, Error};
-use rokio_postgres_native::connect;
+use rokio_postgres_native::{connect, connect_plus};
 
 async fn cancel(token: rokio_postgres::CancelToken) -> Result<(), Error> {
     rokio::time::sleep(50).await;
@@ -21,7 +21,7 @@ async fn check() -> u8 {
     let mut loopback = [0u8; 16];
     loopback[15] = 1;
     config.hostaddr_v6(loopback, 0);
-    let mut client = match connect(&config, b"localhost", b"test-ca.pem", b"fixture-only").await {
+    let mut client = match connect_plus(&config, b"localhost", b"test-ca.pem", b"fixture-only").await {
         Ok(c) => c, Err(Error::Tls) => return 3, Err(Error::Scram) => return 4, _ => return 5,
     };
     match client.query_int4(b"SELECT $1::int4 FROM pg_stat_ssl WHERE pid=pg_backend_pid() AND ssl", 42).await {

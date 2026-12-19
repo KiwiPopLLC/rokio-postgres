@@ -93,17 +93,44 @@ macro_rules! checked {
     ($e:expr) => { match $e { Ok(v) => v, Err(e) => return Err(e) } };
 }
 
-pub(crate) async fn login<const P: usize>(s: &mut Transport, password: &[u8; P]) -> Result<(), Error> {
+pub(crate) async fn login<const P: usize>(s: &mut Transport, password: &[u8; P], require_plus: bool) -> Result<(), Error> {
     if P == 0 || P > 1024 { return Err(Error::InvalidConfig(P)); }
     let list = checked!(receive(s, 10).await);
     let mut pos = 0usize;
-    let mut offered = false;
+    let mut plain = false;
+    let mut plus = false;
     while pos < list.len && list.data[pos] != 0 {
-        if list.matches(pos, b"SCRAM-SHA-256\0") { offered = true; }
+        if list.matches(pos, b"SCRAM-SHA-256\0") { plain = true; }
+        if list.matches(pos, b"SCRAM-SHA-256-PLUS\0") { plus = true; }
         while pos < list.len && list.data[pos] != 0 { pos += 1; }
         pos += 1;
     }
-    if !offered || pos + 1 != list.len { return Err(Error::Scram); }
+    if pos + 1 != list.len { return Err(Error::Scram); }
+    let mut first = Message::new();
+    checked!(first.append(b"p\0\0\0\0", 5));
+    // Use the same GS2 header on the wire and in the authenticated c= field.
+    // The ordinary mechanism signals binding support so a capable server
+    // can detect that PLUS was removed from the offer (RFC 5802).
+    let mut binding = Message::new();
+    let mut digest = [0u8; 64];
+    let digest_len = match crate::mechanism::select(plus, plain, require_plus) {
+        2 => {
+            checked!(first.append(b"SCRAM-SHA-256-PLUS\0", 19));
+            checked!(binding.append(b"p=tls-server-end-point,,", 24));
+            checked!(s.tls_server_end_point(&mut digest))
+        }
+        1 => {
+            checked!(first.append(b"SCRAM-SHA-256\0", 14));
+            checked!(binding.append(b"y,,", 3));
+            0
+        }
+        _ => return Err(Error::Scram),
+    };
+    // Initial response = GS2 header + n=,r= + 24-byte nonce.
+    checked!(first.append(&[0u8, 0, 0, (binding.len + 29) as u8], 4));
+    checked!(first.append(&binding.data, binding.len));
+    checked!(first.append(b"n=,r=", 5));
+    checked!(binding.append(&digest, digest_len));
     let mut random = [0u8; 18];
     let mut nonce = [0u8; 25];
     // 18 bytes encode to 24 characters and one terminator.
@@ -113,8 +140,6 @@ pub(crate) async fn login<const P: usize>(s: &mut Transport, password: &[u8; P])
             return Err(Error::Scram);
         }
     }
-    let mut first = Message::new();
-    checked!(first.append(b"p\0\0\0\0SCRAM-SHA-256\0\0\0\0\x20n,,n=,r=", 31));
     checked!(first.append(&nonce, 24));
     checked!(first.send(s).await);
     let challenge = checked!(receive(s, 11).await);
@@ -127,7 +152,14 @@ pub(crate) async fn login<const P: usize>(s: &mut Transport, password: &[u8; P])
     }
     if pos <= 26 || !challenge.matches(pos, b",s=") { return Err(Error::Scram); }
     let mut last = Message::new();
-    checked!(last.append(b"c=biws,", 7));
+    checked!(last.append(b"c=", 2));
+    let mut channel = [0u8; 121];
+    // Base64 of at most 24 + 64 bytes is at most 120 bytes plus NUL.
+    if binding.len > 88 { return Err(Error::Scram); }
+    let n = unsafe { EVP_EncodeBlock(&raw mut channel[0], &raw const binding.data[0], binding.len as i32) };
+    if n <= 0 || n > 120 { return Err(Error::Scram); }
+    checked!(last.append(&channel, n as usize));
+    checked!(last.append(b",", 1));
     checked!(last.append(&challenge.data, pos));
     pos += 3;
     let salt_start = pos;

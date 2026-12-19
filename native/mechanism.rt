@@ -1,0 +1,21 @@
+// 0 rejects the offer, 1 selects SCRAM-SHA-256, 2 selects SCRAM-SHA-256-PLUS.
+#[total]
+pub(crate) fn select(plus: bool, plain: bool, require_plus: bool) -> u8
+    ensures { result ≤ 2 }
+    ensures { result ≡ 2 ↔ plus ≡ true }
+    ensures { result ≡ 1 ↔ (plus ≡ false) × (plain ≡ true) × (require_plus ≡ false) }
+    ensures { require_plus ≡ true → plus ≡ false → result ≡ 0 }
+{
+    if plus { 2 } else if plain && !require_plus { 1 } else { 0 }
+}
+
+// OpenSSL NID_md5, NID_sha1 and NID_sha256. RFC 5929 section 4.1
+// substitutes SHA-256 only for MD5 and SHA-1 signatures.
+#[total]
+pub(crate) fn binding_hash(signature: u32) -> u32
+    ensures { signature ≡ 4 → result ≡ 672 }
+    ensures { signature ≡ 64 → result ≡ 672 }
+    ensures { signature ≢ 4 → signature ≢ 64 → result ≡ signature }
+{
+    if signature == 4 || signature == 64 { 672 } else { signature }
+}

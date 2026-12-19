@@ -1,0 +1,22 @@
+// PostgreSQL-compatible TLS endpoint advertising only ordinary SCRAM.
+use rokio_postgres::{Config, Error};
+use rokio_postgres_native::{connect, connect_plus};
+
+async fn check() -> u8 {
+    let mut config = Config::new();
+    config.port(54924);
+    if let Err(_) = config.user(b"fixture") { return 1; }
+    match connect_plus(&config, b"localhost", b"test-ca.pem", b"fixture-only").await {
+        Err(Error::Scram) => {}, _ => return 2,
+    }
+    let mut client = match connect(&config, b"localhost", b"test-ca.pem", b"fixture-only").await {
+        Ok(c) => c, Err(Error::Tls) => return 3, Err(Error::Scram) => return 4, _ => return 5,
+    };
+    match client.query_int4(b"SELECT $1::int4", 42).await { Ok(42) => 0, _ => 6 }
+}
+
+fn main() -> u8 {
+    match rokio::block_on(rokio::time::timeout(10000, check())) {
+        Ok(Ok(n)) => n, _ => 7,
+    }
+}

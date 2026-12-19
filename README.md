@@ -35,7 +35,7 @@ does not authenticate the local server. Use only a trusted, isolated host
 and a separate local password. Secrets are not zeroized. Unhandled
 challenges return `UnsupportedAuth`. The default sends no password.
 
-### Native TLS and SCRAM-SHA-256
+### Native TLS and SCRAM-SHA-256-PLUS
 
 Use the optional `rokio_postgres_native` crate with OpenSSL 3 and
 [Rokio PR 18](https://github.com/KiwiPopLLC/rokio/pull/18) or its merged
@@ -51,15 +51,25 @@ Supply the trusted DNS identity independently of the numeric endpoint,
 a PEM CA file and the exact password bytes. This entry point ignores
 `Config::password`. It requires PostgreSQL SSLRequest acceptance, TLS
 1.2 or newer, a certificate chain valid for the configured hostname,
-and SCRAM-SHA-256 with a verified server signature. It sends SNI.
-There is no fallback to plaintext, trust or password authentication.
+and SCRAM with a verified server signature. It sends SNI.
+
+`connect` prefers SCRAM-SHA-256-PLUS. It binds the exchange to the
+verified leaf certificate of this connection using `tls-server-end-point`
+(RFC 5929). If the offer includes only ordinary SCRAM-SHA-256, the client
+signals binding support with the GS2 `y,,` header. For mandatory binding,
+call `rokio_postgres_native::connect_plus` with the same arguments.
+It returns `Error::Scram` when PLUS is absent. Neither connector retries
+an unsuccessful PLUS exchange or falls back to plaintext, trust or
+cleartext password authentication. An unavailable certificate digest
+fails with `Error::Tls`.
+
 Cancellation opens another verified TLS session to the original endpoint.
 The returned `Client` supports the regular query and streaming methods.
 
 Limits are 255 hostname bytes, 511 CA path bytes, 1–1024 password bytes,
 2048-byte SCRAM messages and 4096–1000000 PBKDF2 rounds. Supply a
 SASLprep-normalized password when applicable. The provider does not
-implement SASLprep, SCRAM-PLUS, client certificates or secret zeroization.
+implement SASLprep, client certificates or secret zeroization.
 CA loading and password derivation are synchronous. The socket is
 nonblocking. Wrap the connect future in a timeout. The connector uses
 OpenSSL through Rattle's C ABI and has no independent security audit.
@@ -301,5 +311,25 @@ a disposable PostgreSQL server with a certificate for `localhost`.
 Listen on 127.0.0.1 and ::1 port 54921. Require `hostssl` with
 `scram-sha-256` on both. Set the isolated test role `postgres` to the
 synthetic password in the fixture. The test checks a hostname mismatch,
-SQLSTATE 28P01, the session's `pg_stat_ssl` row, encrypted cancellation
+SQLSTATE 28P01, mandatory PLUS over IPv6, the session's `pg_stat_ssl` row, encrypted cancellation
 with SQLSTATE 57014 and connection reuse. Success exits zero.
+
+To exercise a SCRAM-only server, substitute `crates-native-fallback` for
+`crates-native` in the same build. Use an isolated PgBouncer 1.24
+listener at 127.0.0.1 port 54924, `client_tls_sslmode = require`, the
+localhost certificate and key, and `auth_type = scram-sha-256`. Use the
+test user from [the fallback fixture](tests/native_fallback.rt) and a
+working postgres database mapping. Run from the directory with
+`test-ca.pem`. The test checks that strict mode refuses the offer and
+the default connector authenticates and runs a query.
+
+### Formal checks
+
+After checking contracts in the dependency order in `crates-native`,
+pass `--only mechanism --antt Lib.antt=native/proofs/Lib.antt` to the
+native crate's theorem step and run typing with the dependencies'
+contracts. The focused checks use Rattle `3237c1496` and
+`--max-type-depth 12`. The [selection contracts](native/mechanism.rt)
+cover PLUS preference, strict rejection and the RFC 5929 digest mapping.
+The full theorem remains open. The checks do not establish the OpenSSL
+FFI contracts, TLS handshake or SCRAM transcript correctness.

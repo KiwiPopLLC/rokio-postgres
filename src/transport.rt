@@ -15,6 +15,7 @@ pub struct Session {
     state: *mut u8,
     step: unsafe fn(*mut u8, u8, *mut u8, usize) -> isize,
     free: unsafe fn(*mut u8),
+    binding: core::Option<unsafe fn(*mut u8, &mut [u8; 64]) -> Result<usize, Error>>,
 }
 
 impl Session {
@@ -24,7 +25,17 @@ impl Session {
     /// free must release state exactly once without closing the borrowed fd.
     pub unsafe fn new(state: *mut u8, step: unsafe fn(*mut u8, u8, *mut u8, usize) -> isize,
         free: unsafe fn(*mut u8)) -> Session {
-        Session { state, step, free }
+        Session { state, step, free, binding: core::Option::None }
+    }
+
+    /// Safety: the callback must accept this session's state after handshake,
+    /// copy the authenticated peer's tls-server-end-point digest into out,
+    /// and retain neither pointer.
+    pub unsafe fn with_server_end_point(mut self,
+        binding: unsafe fn(*mut u8, &mut [u8; 64]) -> Result<usize, Error>,
+    ) -> Self {
+        self.binding = core::Option::Some(binding);
+        self
     }
 
     async fn drive(&mut self, tcp: &mut TcpStream, op: u8, buf: *mut u8, n: usize) -> Result<usize, isize> {
@@ -83,6 +94,23 @@ impl Transport {
                 }
                 Ok(Transport(Inner::Encrypted(session, tcp, security)))
             }
+        }
+    }
+
+    /// Obtain the RFC 5929 channel binding for this exact TLS connection.
+    pub fn tls_server_end_point(&mut self, out: &mut [u8; 64]) -> Result<usize, Error> {
+        match &mut self.0 {
+            Inner::Plain(_) => Err(Error::Tls),
+            Inner::Encrypted(session, _, _) => match &session.binding {
+                core::Option::None => Err(Error::Tls),
+                core::Option::Some(get) => {
+                    // Only a completed handshake constructs Encrypted.
+                    let n = match unsafe { (*get)(session.state, out) } {
+                        Ok(n) => n, Err(e) => return Err(e),
+                    };
+                    if n == 0 || n > 64 { Err(Error::Tls) } else { Ok(n) }
+                }
+            },
         }
     }
 

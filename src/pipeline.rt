@@ -67,8 +67,8 @@ pub struct PipelineResponses<'a> {
 
 impl<'a> PipelineResponses<'a> {
     pub fn remaining(&self) -> usize
-        requires { self.index ≤ self.count }
-        ensures { result ≡ self.count - self.index }
+        requires { self.now.index ≤ self.now.count }
+        ensures { result ≡ self.now.count - self.now.index }
     { self.count - self.index }
 
     /// A canceled read leaves its decoder and buffered tail intact for retry.

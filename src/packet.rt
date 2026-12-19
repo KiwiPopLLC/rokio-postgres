@@ -38,7 +38,7 @@ impl Packet {
 
     fn raw<const N: usize>(&mut self, input: &[u8; N], len: usize)
         requires { len ≤ N }
-        requires { self.used + len ≤ 4096 }
+        requires { self.old.used + len ≤ 4096 }
     {
         let mut i = 0usize;
         while i < len {
@@ -183,7 +183,7 @@ pub(crate) enum Savepoint { Create, Release, Rollback }
 
 impl Packet {
     fn literal<const N: usize>(&mut self, text: &[u8; N])
-        requires { self.used + N ≤ 4096 }
+        requires { self.old.used + N ≤ 4096 }
     {
         self.raw(text, N);
     }
@@ -196,8 +196,8 @@ impl Packet {
     }
 
     fn end_sql(&mut self)
-        requires { self.used ≥ 5 }
-        requires { self.used < 4096 }
+        requires { self.old.used ≥ 5 }
+        requires { self.old.used < 4096 }
     {
         let len = self.used;
         self.byte(0);
