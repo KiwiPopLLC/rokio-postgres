@@ -27,7 +27,7 @@ fn convert(e: ravel_json::Error) -> Error {
     }
 }
 
-impl<T: Serialize> Json<T> {
+impl<T: Serialize + Drop> Json<T> {
     /// Select the exact OID expected by a prepared statement.
     pub fn to_sql_as(&self, oid: u32, params: &mut Params) -> Result<(), Error> {
         if oid != JSON && oid != JSONB { return Err(Error::WrongType(oid)); }
@@ -46,7 +46,7 @@ impl<T: Serialize> Json<T> {
     }
 }
 
-impl<T: Serialize> ToSql for Json<T> {
+impl<T: Serialize + Drop> ToSql for Json<T> {
     fn to_sql(&self, params: &mut Params) -> Result<(), Error> { self.to_sql_as(JSONB, params) }
 }
 
