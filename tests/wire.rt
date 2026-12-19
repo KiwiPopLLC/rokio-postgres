@@ -200,6 +200,24 @@ fn urls() -> u8 {
         Err(Error::InvalidConfig(25)) => {}, _ => return 160,
     }
     match Config::from_str(b"postgres:///a%00") { Err(Error::InvalidConfig(13)) => {}, _ => return 161 }
+    let mut v6 = match Config::from_str(b"postgresql://[::1]:5433/database") {
+        Ok(v) => v, _ => return 171,
+    };
+    if !v6.endpoint().is_ipv6() || v6.get_port() != 5433 { return 172; }
+    if let Ok(_) = v6.host(b"::2") { return 173; }
+    if !v6.endpoint().is_ipv6() { return 174; }
+    if let Err(_) = v6.host(b"localhost") { return 175; }
+    if !v6.endpoint().is_ipv4() { return 176; }
+    match Config::from_str(b"host=::1 port=5433") {
+        Ok(v) => if !v.endpoint().is_ipv6() { return 177; }, _ => return 178,
+    }
+    match Config::from_str(b"postgres:///postgres?host=%3A%3A1") {
+        Ok(v) => if !v.endpoint().is_ipv6() { return 179; }, _ => return 180,
+    }
+    if let Ok(_) = Config::from_str(b"postgres://[::1/db") { return 181; }
+    if let Ok(_) = Config::from_str(b"postgres://[::1]x/db") { return 182; }
+    if let Ok(_) = Config::from_str(b"postgres://[localhost]/db") { return 183; }
+    if let Ok(_) = Config::from_str(b"postgres://[2001:db8::1234]/db") { return 184; }
     if let Ok(_) = Config::from_str(b"postgres://localhost/db?bogus=1") { return 162; }
     if let Ok(_) = Config::from_str(b"postgres://user:pass@localhost/db") { return 163; }
     if let Ok(_) = Config::from_str(b"postgres://example.org/db") { return 164; }

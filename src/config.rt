@@ -29,6 +29,7 @@ impl Name {
 #[derive(Drop)]
 pub struct Config {
     port: u16,
+    ipv6: bool,
     pub(crate) user: Name,
     pub(crate) dbname: Name,
     pub(crate) application_name: Name,
@@ -41,7 +42,24 @@ impl Config {
         user.set(b"postgres");
         let mut dbname = Name::empty();
         dbname.set(b"postgres");
-        Config { port: 5432, user, dbname, application_name: Name::empty(), options: Name::empty() }
+        Config { port: 5432, ipv6: false, user, dbname, application_name: Name::empty(), options: Name::empty() }
+    }
+
+    pub fn host<const N: usize>(&mut self, host: &[u8; N]) -> Result<(), Error> {
+        let mut name = Name::empty();
+        if let Err(e) = name.set(host) { return Err(e); }
+        if !local(self, &name) { return Err(Error::InvalidConfig(0)); }
+        Ok(())
+    }
+
+    pub fn endpoint(&self) -> rokio::net::SocketAddr {
+        if self.ipv6 {
+            let mut ip = [0u8; 16];
+            ip[15] = 1;
+            rokio::net::SocketAddr::new_v6(ip, self.port, 0)
+        } else {
+            rokio::net::SocketAddr::new([127u8, 0, 0, 1], self.port)
+        }
     }
 
     pub fn port(&mut self, port: u16) { self.port = port; }
@@ -155,7 +173,7 @@ impl Config {
             else if key(s, start, end, b"host") {
                 if has_host { return Err(Error::InvalidConfig(start)); }
                 has_host = true;
-                if !local(&value) { return Err(Error::InvalidConfig(first)); }
+                if !local(&mut config, &value) { return Err(Error::InvalidConfig(first)); }
             }
             else if key(s, start, end, b"sslmode") && key(&value.bytes, 0, value.len, b"disable") {}
             else { return Err(Error::InvalidConfig(start)); }
@@ -163,8 +181,12 @@ impl Config {
     }
 }
 
-fn local(host: &Name) -> bool {
-    key(&host.bytes, 0, host.len, b"127.0.0.1") || key(&host.bytes, 0, host.len, b"localhost")
+fn local(config: &mut Config, host: &Name) -> bool {
+    let v6 = key(&host.bytes, 0, host.len, b"::1");
+    if !v6 && !key(&host.bytes, 0, host.len, b"127.0.0.1")
+        && !key(&host.bytes, 0, host.len, b"localhost") { return false; }
+    config.ipv6 = v6;
+    true
 }
 
 fn hex(b: u8) -> u8 {
@@ -235,12 +257,22 @@ fn uri<const N: usize>(s: &[u8; N], start: usize) -> Result<Config, Error> {
         i += 1;
     }
     let mut end = host;
-    while end < i && s[end] != 58 { end += 1; }
+    let bracket = host < i && s[host] == 91;
+    if bracket {
+        while end < i && s[end] != 93 { end += 1; }
+        if end == i { return Err(Error::InvalidConfig(host)); }
+        end += 1;
+        if end < i && s[end] != 58 { return Err(Error::InvalidConfig(end)); }
+    } else {
+        while end < i && s[end] != 58 { end += 1; }
+    }
     let mut has_host = end > host;
     let mut has_port = end < i;
     if has_host {
-        let name = match component(s, host, end) { Ok(v) => v, Err(e) => return Err(e) };
-        if !local(&name) { return Err(Error::InvalidConfig(host)); }
+        let left = if bracket { host + 1 } else { host };
+        let right = if bracket { end - 1 } else { end };
+        let name = match component(s, left, right) { Ok(v) => v, Err(e) => return Err(e) };
+        if !local(&mut config, &name) || (bracket && !config.ipv6) { return Err(Error::InvalidConfig(host)); }
     }
     if has_port {
         config.port = match port_number(s, end + 1, i) { Ok(n) => n, Err(e) => return Err(e) };
@@ -271,7 +303,7 @@ fn uri<const N: usize>(s: &[u8; N], start: usize) -> Result<Config, Error> {
         let value = match component(s, value_start, i) { Ok(v) => v, Err(e) => return Err(e) };
         if key(&name.bytes, 0, name.len, b"host") {
             if has_host { return Err(Error::InvalidConfig(first)); }
-            if !local(&value) { return Err(Error::InvalidConfig(value_start)); }
+            if !local(&mut config, &value) { return Err(Error::InvalidConfig(value_start)); }
             has_host = true;
         } else if key(&name.bytes, 0, name.len, b"user") { config.user = value; }
         else if key(&name.bytes, 0, name.len, b"dbname") { config.dbname = value; }

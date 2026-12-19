@@ -20,7 +20,7 @@ async fn example(port: u16) -> Result<i32, Error> {
 }
 ```
 
-Use a disposable local cluster with trusted local users. The client speaks protocol 3.0 over IPv4 loopback and requires immediate AuthenticationOk. Only use an isolated database configured for this test.
+Use a disposable local cluster with trusted local users. The client speaks protocol 3.0 over IPv4 or IPv6 loopback and requires immediate AuthenticationOk. Only use an isolated database configured for this test.
 
 ## Supported operations
 
@@ -29,7 +29,7 @@ Use a disposable local cluster with trusted local users. The client speaks proto
 - `query_int4` and `wire::encode` keep the original one-parameter API with a 448-byte SQL limit.
 - `query` returns owned `Rows`. Call `len` and `get(index)` to read each `Row`. Use `query_one` for exactly one result or `query_opt` for zero or one (`MaybeRow`). Cardinality mismatches return `Error::RowCount`.
 - `query_scalar` requires exactly one column. Use `get::<i32>(index)` or another `FromSql` type on the result. `query_one_scalar` returns a single typed value. `query_opt_scalar` returns `MaybeScalar`, where absence means the query returned no rows. A NULL field still returns `Error::Null`.
-- `prepare` asks PostgreSQL to infer types. `prepare_typed` accepts an array of parameter OIDs. Both return a named `Statement` with `param_count`, `params`, `columns`, `column_type` and `column_name`. Use the first `param_count()` entries of `params()`. Pass `&statement` to the usual query and execute methods. Bind checks parameter counts and exact OIDs before writing. Statements and portals carry their originating backend ID, private startup key and port, so reusing a process ID alone cannot transfer a handle to a new session. Keep statements with their originating client. Call `close_statement(statement)` to release the server resource, or close the connection.
+- `prepare` asks PostgreSQL to infer types. `prepare_typed` accepts an array of parameter OIDs. Both return a named `Statement` with `param_count`, `params`, `columns`, `column_type` and `column_name`. Use the first `param_count()` entries of `params()`. Pass `&statement` to the usual query and execute methods. Bind checks parameter counts and exact OIDs before writing. Statements and portals carry their originating backend ID, private startup key, address family and port, so reusing a process ID alone cannot transfer a handle to a new session. Keep statements with their originating client. Call `close_statement(statement)` to release the server resource, or close the connection.
 - `query_typed`, `query_typed_one`, `query_typed_opt` and `execute_typed` accept SQL bytes and `Params`. All SQL-byte queries already send their parameter OIDs in Parse, so these methods share that single-round-trip implementation.
 - `Row` supports `column_index` by exact name, `column_type`, `is_null`, `try_get` via `types::FromSql`, explicit signed integer and bool accessors, and `bytes` into a caller-owned buffer. Indices start at zero. Type mismatches, SQL NULL and missing columns are distinct errors.
 - `execute` returns the affected row count from CommandComplete. `batch_execute` runs trusted SQL through the simple-query protocol, discarding results. Never interpolate untrusted values into a batch.
@@ -298,7 +298,18 @@ early leaves this client unavailable for reuse. See the
 
 `Config::from_str` accepts `postgres://` and `postgresql://` URLs such as
 `postgresql://postgres@localhost:5432/postgres?application_name=job%20runner`.
-The local client maps localhost directly to 127.0.0.1. The path names
+The local client maps localhost directly to 127.0.0.1. With an IPv6-capable
+Rokio checkout, use `postgresql://postgres@[::1]:5432/postgres`,
+`host=::1` or `config.host(b"::1")` to select IPv6. The only accepted host
+spellings are `localhost`, `127.0.0.1` and `::1`. The resolved address from
+`config.endpoint()` is also used for cancellation.
+
+To exercise IPv6, give the test binary `v5432` on standard input, replacing
+5432 with the disposable server's IPv6 loopback port. This mode checks the
+client address reported by PostgreSQL, paged reads, cancellation and reuse.
+Use the decimal port alone for the full IPv4 suite.
+
+The path names
 the database. A query can supply any supported keyword. Repeated scalar
 settings use the last value. Multiple hosts or ports are rejected.
 

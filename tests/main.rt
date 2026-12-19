@@ -95,6 +95,7 @@ fn main() -> u8 {
     // integration suite against a disposable server on IPv4 loopback.
     let mut port = 0u16;
     let mut digits = 0usize;
+    let mut ipv6 = false;
     loop {
         let mut byte = 0u8;
         // Read at most one byte into the live local.
@@ -102,10 +103,15 @@ fn main() -> u8 {
         if n == -4 { continue; }
         if n < 0 { return 8; }
         if n == 0 || byte == 10 { break; }
+        if digits == 0 && !ipv6 && byte == 118 { ipv6 = true; continue; }
         if digits >= 5 || byte < 48 || byte > 57 { return 8; }
         if port > 6553 || (port == 6553 && byte > 53) { return 8; }
         port = port * 10 + (byte - 48) as u16;
         digits += 1;
+    }
+    if ipv6 {
+        if port == 0 { return 8; }
+        return portal::run(port, true);
     }
     if port == 0 { return 0; }
     let code = pipeline::run(port);
@@ -118,7 +124,7 @@ fn main() -> u8 {
     if code != 0 { mark(b'B'); return code; }
     let code = copy::run(port);
     if code != 0 { return code; }
-    let code = portal::run(port);
+    let code = portal::run(port, false);
     if code != 0 { return code; }
     let code = text::run(port);
     if code != 0 { return code; }
