@@ -234,6 +234,7 @@ impl Decoder {
             Phase::Auth => {
                 if tag != b'R' || size < 9 { return Err(Error::Protocol(0)); }
                 let auth = integer(&self.frame, 5);
+                if auth == 3 && size != 9 { return Err(Error::Protocol(1)); }
                 if auth != 0 { return Err(Error::UnsupportedAuth(auth)); }
                 if size != 9 { return Err(Error::Protocol(1)); }
                 self.phase = Phase::Startup;

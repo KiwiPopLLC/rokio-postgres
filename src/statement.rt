@@ -17,7 +17,7 @@ pub struct Statement {
     pub(crate) id: u32,
     pub(crate) backend: u32,
     pub(crate) key: u32,
-    pub(crate) port: u16,
+    pub(crate) endpoint: rokio::net::SocketAddr,
     pub(crate) params: [u32; 16],
     pub(crate) count: usize,
     pub(crate) columns: Rows,
@@ -39,7 +39,7 @@ impl Statement {
 
 impl Statement {
     pub(crate) fn validate(&self, params: &Params, client: &crate::Client) -> Result<(), Error> {
-        if !client.owns(self.backend, self.key, self.port) { return Err(Error::WrongConnection); }
+        if !client.owns(self.backend, self.key, self.endpoint) { return Err(Error::WrongConnection); }
         if self.count != params.len() { return Err(Error::ParameterCount(self.count)); }
         let mut i = 0usize;
         while i < self.count {

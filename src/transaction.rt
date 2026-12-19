@@ -42,11 +42,11 @@ impl<'a> Transaction<'a> {
         let id = self.client.last_id;
         self.client.outbox = Packet::bind_portal(id, statement.id, params);
         if let Err(e) = self.client.exchange(Exchange::BindPortal, self.depth).await { return Err(e); }
-        Ok(Portal { id, backend: self.client.backend, key: self.client.key, port: self.client.port })
+        Ok(Portal { id, backend: self.client.backend, key: self.client.key, endpoint: self.client.endpoint })
     }
 
     pub async fn query_portal(&mut self, portal: &Portal, max_rows: u32) -> Result<Rows, Error> {
-        if !self.client.owns(portal.backend, portal.key, portal.port) { return Err(Error::WrongConnection); }
+        if !self.client.owns(portal.backend, portal.key, portal.endpoint) { return Err(Error::WrongConnection); }
         if max_rows > 64 { return Err(Error::Capacity(64)); }
         self.client.outbox = Packet::query_portal(portal.id, max_rows);
         self.client.exchange(Exchange::QueryPortal, self.depth).await
@@ -54,7 +54,7 @@ impl<'a> Transaction<'a> {
 
     pub async fn query_portal_raw(&mut self, portal: &Portal, max_rows: u32)
         -> Result<crate::RowStream<'_>, Error> {
-        if !self.client.owns(portal.backend, portal.key, portal.port) { return Err(Error::WrongConnection); }
+        if !self.client.owns(portal.backend, portal.key, portal.endpoint) { return Err(Error::WrongConnection); }
         if max_rows > 2147483647 { return Err(Error::Capacity(2147483647)); }
         self.client.outbox = Packet::query_portal(portal.id, max_rows);
         if let Err(e) = self.client.begin_rows(self.depth, true).await { return Err(e); }
@@ -62,7 +62,7 @@ impl<'a> Transaction<'a> {
     }
 
     pub async fn close_portal(&mut self, portal: Portal) -> Result<(), Error> {
-        if !self.client.owns(portal.backend, portal.key, portal.port) { return Err(Error::WrongConnection); }
+        if !self.client.owns(portal.backend, portal.key, portal.endpoint) { return Err(Error::WrongConnection); }
         self.client.outbox = Packet::close_portal(portal.id);
         match self.client.exchange(Exchange::Close, self.depth).await {
             Ok(_) => Ok(()),

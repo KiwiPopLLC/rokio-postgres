@@ -1,4 +1,4 @@
-//! Bounded startup options for a trusted, local PostgreSQL instance.
+//! Bounded startup options for PostgreSQL protocol 3.0.
 use crate::{Client, Error};
 
 #[derive(Drop)]
@@ -28,6 +28,8 @@ impl Name {
 #[derive(Drop)]
 pub struct Config {
     port: u16,
+    host: [u8; 4],
+    pub(crate) password: Name,
     pub(crate) user: Name,
     pub(crate) dbname: Name,
     pub(crate) application_name: Name,
@@ -39,7 +41,18 @@ impl Config {
         user.set(b"postgres");
         let mut dbname = Name::empty();
         dbname.set(b"postgres");
-        Config { port: 5432, user, dbname, application_name: Name::empty() }
+        Config { host: [127, 0, 0, 1], password: Name::empty(), port: 5432, user, dbname, application_name: Name::empty() }
+    }
+
+    pub fn hostaddr(&mut self, ip: [u8; 4]) { self.host = ip; }
+    pub fn get_hostaddr(&self) -> [u8; 4] { self.host }
+    pub fn endpoint(&self) -> rokio::net::SocketAddr {
+        rokio::net::SocketAddr::new(self.host, self.port)
+    }
+
+    /// Opt into AuthenticationCleartextPassword on trusted loopback only.
+    pub fn password<const N: usize>(&mut self, bytes: &[u8; N]) -> Result<(), Error> {
+        self.password.set(bytes)
     }
 
     pub fn port(&mut self, port: u16) { self.port = port; }

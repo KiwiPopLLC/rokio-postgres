@@ -4,7 +4,7 @@ use rokio::net::TcpStream;
 
 #[derive(Drop)]
 pub struct CancelToken {
-    pub(crate) port: u16,
+    pub(crate) endpoint: rokio::net::SocketAddr,
     pub(crate) backend: u32,
     pub(crate) key: u32,
 }
@@ -14,7 +14,7 @@ impl CancelToken {
     /// the only indication of whether cancellation won the race.
     pub async fn cancel_query(&self) -> Result<(), Error> {
         if self.backend == 0 { return Err(Error::WrongConnection); }
-        let mut stream = match TcpStream::connect(self.port).await {
+        let mut stream = match TcpStream::connect(self.endpoint).await {
             Ok(s) => s,
             Err(code) => return Err(Error::Io(code)),
         };
