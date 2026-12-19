@@ -264,6 +264,12 @@ fn socket_settings() -> u8 {
     use rokio_postgres::Config;
     use core::Option::Some;
     let d = Config::new();
+    use rokio_postgres::config::TargetSessionAttrs;
+    match d.get_target_session_attrs() { TargetSessionAttrs::Any => {}, _ => return 184 }
+    if let Ok(_) = Config::from_str(b"target_session_attrs=primary") { return 185; }
+    if let Ok(_) = Config::from_str(b"postgres://localhost/postgres?target_session_attrs=invalid") { return 186; }
+    let t = match Config::from_str(b"target_session_attrs=any target_session_attrs=read-only") { Ok(c) => c, _ => return 187 };
+    match t.get_target_session_attrs() { TargetSessionAttrs::ReadOnly => {}, _ => return 188 }
     if !d.get_keepalives() || d.get_keepalives_idle().as_secs() != 7200 { return 160; }
     if let Some(_) = d.get_tcp_user_timeout() { return 161; }
     let c = match Config::from_str(b"connect_timeout=2 tcp_user_timeout=1500 keepalives=2 keepalives_idle=30 keepalives_interval=5 keepalives_retries=4") {

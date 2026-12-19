@@ -26,8 +26,12 @@ impl Name {
     }
 }
 
+#[derive(Copy, Drop)]
+pub enum TargetSessionAttrs { Any, ReadWrite, ReadOnly }
+
 #[derive(Drop)]
 pub struct Config {
+    target: TargetSessionAttrs,
     settings: SocketSettings,
     port: u16,
     ipv6: bool,
@@ -44,7 +48,7 @@ impl Config {
         user.set(b"postgres");
         let mut dbname = Name::empty();
         dbname.set(b"postgres");
-        Config { settings: SocketSettings::new(), port: 5432, ipv6: false, directory: Name::empty(), user, dbname, application_name: Name::empty(), options: Name::empty() }
+        Config { target: TargetSessionAttrs::Any, settings: SocketSettings::new(), port: 5432, ipv6: false, directory: Name::empty(), user, dbname, application_name: Name::empty(), options: Name::empty() }
     }
 
     pub fn host<const N: usize>(&mut self, host: &[u8; N]) -> Result<(), Error> {
@@ -192,7 +196,7 @@ impl Config {
                 if !local(&mut config, &value) { return Err(Error::InvalidConfig(first)); }
             }
             else if key(s, start, end, b"sslmode") && key(&value.bytes, 0, value.len, b"disable") {}
-            else if config.socket_option(s, start, end, &value) {}
+            else if config.connection_option(s, start, end, &value) {}
             else { return Err(Error::InvalidConfig(start)); }
         }
     }
@@ -333,7 +337,7 @@ fn uri<const N: usize>(s: &[u8; N], start: usize) -> Result<Config, Error> {
         else if key(&name.bytes, 0, name.len, b"application_name") { config.application_name = value; }
         else if key(&name.bytes, 0, name.len, b"options") { config.options = value; }
         else if key(&name.bytes, 0, name.len, b"sslmode") && key(&value.bytes, 0, value.len, b"disable") {}
-        else if config.socket_option(&name.bytes, 0, name.len, &value) {}
+        else if config.connection_option(&name.bytes, 0, name.len, &value) {}
         else { return Err(Error::InvalidConfig(first)); }
     }
     Ok(config)
@@ -404,7 +408,17 @@ impl Config {
         if self.settings.retries == UNSET { None } else { Some(self.settings.retries as u32) }
     }
 
-    fn socket_option<const N: usize>(&mut self, s: &[u8; N], a: usize, b: usize, value: &Name) -> bool {
+    pub fn target_session_attrs(&mut self, target: TargetSessionAttrs) { self.target = target; }
+    pub fn get_target_session_attrs(&self) -> TargetSessionAttrs { self.target }
+
+    fn connection_option<const N: usize>(&mut self, s: &[u8; N], a: usize, b: usize, value: &Name) -> bool {
+        if key(s, a, b, b"target_session_attrs") {
+            self.target = if key(&value.bytes, 0, value.len, b"any") { TargetSessionAttrs::Any }
+                else if key(&value.bytes, 0, value.len, b"read-write") { TargetSessionAttrs::ReadWrite }
+                else if key(&value.bytes, 0, value.len, b"read-only") { TargetSessionAttrs::ReadOnly }
+                else { return false; };
+            return true;
+        }
         let enabled = key(s, a, b, b"keepalives");
         let retries = key(s, a, b, b"keepalives_retries");
         let connect = key(s, a, b, b"connect_timeout");

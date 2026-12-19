@@ -11,6 +11,7 @@ pub enum Error {
     TooLarge(u32),
     InvalidQuery(usize),
     Database([u8; 5]),
+    SessionMismatch,
     UnsupportedAuth(u32),
     NotReady,
     NoNotification,

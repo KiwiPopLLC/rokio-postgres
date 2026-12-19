@@ -311,9 +311,17 @@ async fn variable_arrays(client: &mut Client) -> u8 {
 }
 
 async fn url_connection(port: u16) -> u8 {
-    let url = b"postgresql://postgres@localhost/postgres?application_name=uri%20check&options=-c%20extra_float_digits%3D2&sslmode=disable";
+    use rokio_postgres::config::TargetSessionAttrs;
+    let url = b"postgresql://postgres@localhost/postgres?application_name=uri%20check&options=-c%20extra_float_digits%3D2&sslmode=disable&target_session_attrs=read-write";
     let mut config = match Config::from_str(url) { Ok(v) => v, _ => return 182 };
     config.port(port);
+    match config.get_target_session_attrs() { TargetSessionAttrs::ReadWrite => {}, _ => return 190 }
+    config.target_session_attrs(TargetSessionAttrs::ReadOnly);
+    match config.connect().await { Err(Error::SessionMismatch) => {}, _ => return 191 }
+    if let Err(_) = config.options(b"-c default_transaction_read_only=on -c extra_float_digits=2") { return 192; }
+    config.target_session_attrs(TargetSessionAttrs::ReadWrite);
+    match config.connect().await { Err(Error::SessionMismatch) => {}, _ => return 193 }
+    config.target_session_attrs(TargetSessionAttrs::ReadOnly);
     let mut client = match config.connect().await { Ok(v) => v, _ => return 183 };
     let mut app = [0u8; 9];
     match client.parameter(b"application_name", &mut app) {

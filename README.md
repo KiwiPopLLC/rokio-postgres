@@ -399,3 +399,13 @@ default to keepalives with a two-hour idle period. Explicit Linux socket
 settings outside kernel limits return IO errors during connection.
 Unix sockets ignore TCP options. Cancellation sockets share the settings.
 See [parser cases](tests/wire.rt) and [transport checks](tests/portal.rt).
+
+### Session selection
+
+`Config::target_session_attrs` and `get_target_session_attrs` use
+`config::TargetSessionAttrs`. Both connection strings and URLs accept
+`target_session_attrs=any` (default), `read-only` and `read-write`.
+The latter two run `SHOW transaction_read_only` after startup and return
+`Error::SessionMismatch` if the server setting differs. This checks the
+session mode, including startup options. It does not change the setting or
+retry another host.

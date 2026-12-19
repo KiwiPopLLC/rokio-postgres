@@ -87,6 +87,7 @@ pub async fn connect(config: &Config) -> Result<Client, Error> {
         Ok(_) => {
             client.backend = client.decoder.backend;
             client.key = client.decoder.key;
+            if let Err(e) = client.check_target(config.get_target_session_attrs()).await { return Err(e); }
             Ok(client)
         }
         Err(e) => Err(e),
@@ -431,5 +432,39 @@ impl Client {
     pub async fn execute_typed<const N: usize>(&mut self, sql: &[u8; N], params: &Params)
         -> Result<u64, Error> {
         self.execute(sql, params).await
+    }
+}
+
+impl Client {
+    async fn check_target(&mut self, target: config::TargetSessionAttrs) -> Result<(), Error> {
+        use crate::config::TargetSessionAttrs;
+        use core::Option::{Some, None};
+        let expected = match target {
+            TargetSessionAttrs::Any => return Ok(()),
+            TargetSessionAttrs::ReadOnly => true,
+            TargetSessionAttrs::ReadWrite => false,
+        };
+        let mut stream = match self.simple_query_raw(b"SHOW transaction_read_only").await {
+            Ok(s) => s, Err(e) => return Err(e),
+        };
+        let mut seen = false;
+        // Drain through ReadyForQuery before handing the connection to the caller.
+        loop {
+            match stream.next().await {
+                Ok(Some(SimpleQueryMessage::Row(row))) => {
+                    if seen { return Err(Error::Protocol(0)); }
+                    let mut buf = [0u8; 3];
+                    let n = match row.try_get(0, &mut buf) { Ok(n) => n, Err(e) => return Err(e) };
+                    let on = n == 2 && buf[0] == b'o' && buf[1] == b'n';
+                    let off = n == 3 && buf[0] == b'o' && buf[1] == b'f' && buf[2] == b'f';
+                    if !on && !off { return Err(Error::Protocol(0)); }
+                    if on != expected { return Err(Error::SessionMismatch); }
+                    seen = true;
+                }
+                Ok(Some(_)) => {},
+                Ok(None) => return if seen { Ok(()) } else { Err(Error::Protocol(0)) },
+                Err(e) => return Err(e),
+            }
+        }
     }
 }
