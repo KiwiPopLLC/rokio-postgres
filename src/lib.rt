@@ -1,5 +1,4 @@
 //! Single exchanges and ordered pipelines on exclusively borrowed streams.
-use rokio::io::AsyncRead;
 mod diagnostics;
 pub mod error;
 pub use error::SqlState;
@@ -90,6 +89,11 @@ async fn connect_one(config: &Config, address: transport::Address) -> Result<Cli
         Ok(s) => s,
         Err(code) => return Err(Error::Io(code)),
     };
+    startup(config, address, transport::Stream::Local(stream)).await
+}
+
+async fn startup(config: &Config, address: transport::Address, stream: transport::Stream)
+    -> Result<Client, Error> {
     let mut client = Client {
         parameters: parameters::Parameters::new(),
         inbox: Inbox::new(), read_buf: [0u8; 128], read_pos: 0, read_len: 0,
@@ -101,7 +105,9 @@ async fn connect_one(config: &Config, address: transport::Address) -> Result<Cli
         Ok(_) => {
             client.backend = client.decoder.backend;
             client.key = client.decoder.key;
-            if let Err(e) = client.check_target(config.get_target_session_attrs()).await { return Err(e); }
+            if address.raw_id == 0 {
+                if let Err(e) = client.check_target(config.get_target_session_attrs()).await { return Err(e); }
+            }
             Ok(client)
         }
         Err(e) => Err(e),

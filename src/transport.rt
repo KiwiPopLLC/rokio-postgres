@@ -1,10 +1,12 @@
 //! Trusted local transport shared by sessions and out-of-band cancellation.
+mod raw;
 use crate::config::Name;
 use rokio::net::{SocketAddr, TcpStream, UnixStream};
 use rokio::io::{AsyncRead, AsyncWriteExt};
 
 #[derive(Copy, Drop)]
 pub(crate) struct Address {
+    pub(crate) raw_id: u64,
     pub(crate) tcp: SocketAddr,
     pub(crate) settings: crate::config::SocketSettings,
     pub(crate) directory: Name,
@@ -12,6 +14,7 @@ pub(crate) struct Address {
 
 impl Address {
     pub(crate) fn same(&self, other: &Address) -> bool {
+        if self.raw_id != 0 || other.raw_id != 0 { return self.raw_id == other.raw_id; }
         if self.tcp.port() != other.tcp.port() || self.tcp.is_ipv6() != other.tcp.is_ipv6()
             || self.directory.len != other.directory.len { return false; }
         let mut i = 0usize;
@@ -43,46 +46,74 @@ impl Address {
         rokio::net::unix::SocketAddr::from_pathname_prefix(&path, n)
     }
 
-    pub(crate) async fn connect(&self) -> Result<Stream, isize> {
+    pub(crate) async fn connect(&self) -> Result<Socket, isize> {
+        if self.raw_id != 0 { return Err(-22); }
         let result = match self.settings.deadline() {
             core::Option::Some(d) => match rokio::time::timeout(d, self.open()).await {
                 Ok(result) => result, Err(_) => return Err(-110),
             },
             core::Option::None => self.open().await,
         };
-        if let Ok(Stream::Tcp(s)) = &result {
+        if let Ok(Socket::Tcp(s)) = &result {
             if let Err(e) = self.settings.apply(s) { return Err(e); }
         }
         result
     }
 
-    async fn open(&self) -> Result<Stream, isize> {
+    async fn open(&self) -> Result<Socket, isize> {
         if self.directory.len == 0 {
-            return match TcpStream::connect(self.tcp).await { Ok(s) => Ok(Stream::Tcp(s)), Err(e) => Err(e) };
+            return match TcpStream::connect(self.tcp).await { Ok(s) => Ok(Socket::Tcp(s)), Err(e) => Err(e) };
         }
         let addr = match self.path() { Ok(v) => v, Err(e) => return Err(e) };
-        match UnixStream::connect_addr(&addr).await { Ok(s) => Ok(Stream::Unix(s)), Err(e) => Err(e) }
+        match UnixStream::connect_addr(&addr).await { Ok(s) => Ok(Socket::Unix(s)), Err(e) => Err(e) }
     }
 }
 
 #[derive(Drop)]
-pub(crate) enum Stream { Tcp(TcpStream), Unix(UnixStream) }
+pub(crate) enum Socket { Tcp(TcpStream), Unix(UnixStream) }
 
-impl AsyncRead for Stream {
+impl AsyncRead for Socket {
     fn poll_read<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N])
         -> Poll<Result<usize, isize>> {
         match self {
-            Stream::Tcp(s) => s.poll_read(cx, buf),
-            Stream::Unix(s) => s.poll_read(cx, buf),
+            Socket::Tcp(s) => s.poll_read(cx, buf),
+            Socket::Unix(s) => s.poll_read(cx, buf),
         }
     }
 }
 
-impl Stream {
+impl Socket {
     pub(crate) async fn write_all<const N: usize>(&mut self, buf: &[u8; N], len: usize) -> Result<(), isize> {
         match self {
-            Stream::Tcp(s) => s.write_all(buf, len).await,
-            Stream::Unix(s) => s.write_all(buf, len).await,
+            Socket::Tcp(s) => s.write_all(buf, len).await,
+            Socket::Unix(s) => s.write_all(buf, len).await,
+        }
+    }
+}
+
+#[derive(Drop)]
+pub(crate) enum Stream { Local(Socket), Custom(raw::Raw) }
+
+impl Stream {
+    pub(crate) fn custom<S: AsyncRead + rokio::io::AsyncWrite + Drop + 'static>(stream: S)
+        -> Result<(Self, u64), isize> {
+        match raw::Raw::new(stream) {
+            Ok((s, id)) => Ok((Stream::Custom(s), id)), Err(e) => Err(e),
+        }
+    }
+
+    pub(crate) fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8; 128])
+        -> Poll<Result<usize, isize>> {
+        match self {
+            Stream::Local(s) => s.poll_read(cx, buf),
+            Stream::Custom(s) => s.poll_read(cx, buf),
+        }
+    }
+
+    pub(crate) async fn write_all(&mut self, buf: &[u8; 4096], len: usize) -> Result<(), isize> {
+        match self {
+            Stream::Local(s) => s.write_all(buf, len).await,
+            Stream::Custom(s) => s.write_all(buf, len).await,
         }
     }
 }

@@ -1,0 +1,173 @@
+use rokio::io::{AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt, BufStream, DuplexStream};
+use rokio_postgres::{Config, Error, config::TargetSessionAttrs};
+
+fn config() -> Config {
+    let mut cfg = Config::new();
+    cfg.port(1);
+    cfg.target_session_attrs(TargetSessionAttrs::ReadOnly);
+    cfg.connect_timeout(rokio::time::Duration::from_nanos(1));
+    cfg
+}
+
+async fn peer(mut s: DuplexStream, mode: u8) -> u8 {
+    let mut prefix = [0u8; 4];
+    if let Err(_) = s.read_exact(&mut prefix).await { return 1; }
+    if prefix[0] != 0 || prefix[1] != 0 || prefix[2] != 0 || prefix[3] < 8 { return 2; }
+    let mut i = 4u8;
+    let mut b = [0u8; 1];
+    while i < prefix[3] {
+        if let Err(_) = s.read_exact(&mut b).await { return 3; }
+        i += 1;
+    }
+    if mode == 1 {
+        return match s.write_all(b"R\0\0", 3).await { Ok(()) => 0, _ => 4 };
+    }
+    if mode == 2 {
+        return match s.write_all(b"R\0\0\0\x08\0\0\0\x03", 9).await { Ok(()) => 0, _ => 5 };
+    }
+    let ready = b"R\0\0\0\x08\0\0\0\0K\0\0\0\x0c\0\0\0\x01\0\0\0\x02Z\0\0\0\x05I";
+    if let Err(_) = s.write_all(ready, 28).await { return 6; }
+    if mode == 3 {
+        let mut prepare = [0u8; 46];
+        if let Err(_) = s.read_exact(&mut prepare).await { return 36; }
+        if prepare[0] != b'P' || prepare[26] != b'D' || prepare[41] != b'S' { return 37; }
+        let done = b"1\0\0\0\x04t\0\0\0\x06\0\0n\0\0\0\x04Z\0\0\0\x05I";
+        return match s.write_all(done, 23).await { Ok(()) => 0, _ => 38 };
+    }
+    let mut q = [0u8; 6];
+    if let Err(_) = s.read_exact(&mut q).await { return 7; }
+    if q[0] != b'Q' || q[4] != 5 || q[5] != 0 { return 8; }
+    match s.write_all(b"I\0\0\0\x04Z\0\0\0\x05I", 11).await { Ok(()) => 0, _ => 9 }
+}
+
+async fn session(s: DuplexStream, mode: u8) -> u8 {
+    let cfg = config();
+    let mut client = match cfg.connect_raw(s).await {
+        Ok(c) => c,
+        Err(Error::Eof(3)) => return if mode == 1 { 0 } else { 10 },
+        Err(Error::UnsupportedAuth(3)) => return if mode == 2 { 0 } else { 11 },
+        _ => return 12,
+    };
+    if mode != 0 { return 13; }
+    match client.cancel_query().await { Err(Error::Io(-22)) => {}, _ => return 14 }
+    if let Err(_) = client.check_connection().await { return 15; }
+    let (tx, mut rx) = match rokio::io::duplex(16) { Ok(pair) => pair, _ => return 16 };
+    if let Err(_) = client.cancel_query_raw(tx).await { return 17; }
+    let mut packet = [0u8; 16];
+    if let Err(_) = rx.read_exact(&mut packet).await { return 18; }
+    if packet[3] != 16 || packet[11] != 1 || packet[15] != 2 { return 19; }
+    0
+}
+
+// Bad length reports must not escape into the frame decoder. A zero
+// write, deferred flush failure and cancellation all release the stream.
+static DROPS: core::UnsafeCell<u8> = core::UnsafeCell::new(0);
+struct Broken { mode: u8 }
+impl Drop for Broken {
+    fn drop(&mut self) { unsafe { *DROPS.get() += 1; } }
+}
+impl AsyncRead for Broken {
+    fn poll_read<const N: usize>(&mut self, _cx: &mut Context<'_>, _data: &mut [u8; N])
+        -> Poll<Result<usize, isize>> {
+        if self.mode == 4 { return Poll::Pending; }
+        Poll::Ready(Ok(N + 1))
+    }
+}
+impl AsyncWrite for Broken {
+    fn poll_write<const N: usize>(&mut self, _cx: &mut Context<'_>, _data: &[u8; N],
+        _at: usize, count: usize) -> Poll<Result<usize, isize>> {
+        if self.mode == 0 { return Poll::Ready(Ok(0)); }
+        if self.mode == 1 { return Poll::Ready(Ok(count + 1)); }
+        Poll::Ready(Ok(count))
+    }
+    fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        if self.mode == 2 { return Poll::Ready(Err(-5)); }
+        Poll::Ready(Ok(()))
+    }
+}
+
+// Both synthetic peers publish exactly the same backend ID and key.
+// Releasing the first client must not make the statement transferable.
+async fn old_statement(s: DuplexStream) -> Result<rokio_postgres::Statement, Error> {
+    let cfg = config();
+    let mut client = match cfg.connect_raw(s).await { Ok(c) => c, Err(e) => return Err(e) };
+    client.prepare(b"RESET ALL").await
+}
+
+async fn isolation() -> u8 {
+    let (a, b) = match rokio::io::duplex(1) { Ok(pair) => pair, _ => return 39 };
+    let (old, rc) = rokio::join!(old_statement(a), peer(b, 3));
+    if rc != 0 { return rc; }
+    let statement = match old { Ok(st) => st, _ => return 40 };
+    let (tx, mut rx) = match rokio::io::duplex(128) { Ok(pair) => pair, _ => return 41 };
+    let ready = b"R\0\0\0\x08\0\0\0\0K\0\0\0\x0c\0\0\0\x01\0\0\0\x02Z\0\0\0\x05I";
+    if let Err(_) = rx.write_all(ready, 28).await { return 42; }
+    let cfg = config();
+    let mut current = match cfg.connect_raw(tx).await { Ok(c) => c, _ => return 43 };
+    match current.close_statement(statement).await {
+        Err(Error::WrongConnection) => if current.is_closed() { 44 } else { 0 },
+        _ => 45,
+    }
+}
+
+async fn fixtures() -> u8 {
+    let rc = isolation().await; if rc != 0 { return rc; }
+    let mut mode = 0u8;
+    while mode < 3 {
+        let (a, b) = match rokio::io::duplex(1) { Ok(pair) => pair, _ => return 20 };
+        let (left, right) = rokio::join!(session(a, mode), peer(b, mode));
+        if left != 0 { return left; }
+        if right != 0 { return right; }
+        mode += 1;
+    }
+    let cfg = config();
+    mode = 0;
+    while mode < 5 {
+        let expected = if mode == 0 { -32 } else if mode == 2 { -5 } else { -22 };
+        match rokio::time::timeout(10, cfg.connect_raw(Broken { mode })).await {
+            Ok(Err(Error::Io(code))) => if code != expected || mode == 4 { return 21; },
+            Err(_) => if mode != 4 { return 22; },
+            _ => return 23,
+        }
+        mode += 1;
+        if unsafe { *DROPS.get() } != mode { return 24; }
+    }
+    0
+}
+
+pub fn check() -> u8 {
+    match rokio::block_on(rokio::time::timeout(2000, fixtures())) {
+        Ok(Ok(rc)) => rc, _ => 25,
+    }
+}
+
+async fn connected(port: u16) -> u8 {
+    let mut cfg = config();
+    if let Err(_) = cfg.application_name(b"raw") { return 26; }
+    if let Err(_) = cfg.options(b"-c statement_timeout=5000") { return 27; }
+    let stream = match rokio::net::TcpStream::connect_loopback(port).await {
+        Ok(s) => s, _ => return 28,
+    };
+    let buffered = BufStream::<_, 7, 256>::new(stream);
+    let mut client = match cfg.connect_raw(buffered).await { Ok(c) => c, _ => return 29 };
+    let mut name = [0u8; 3];
+    match client.parameter(b"application_name", &mut name) {
+        Ok(core::Option::Some(3)) => if name[0] != b'r' || name[1] != b'a' || name[2] != b'w' { return 30; },
+        _ => return 31,
+    }
+    match client.cancel_query().await { Err(Error::Io(-22)) => {}, _ => return 32 }
+    match client.query_int4(b"SELECT $1::int4 / 0", 1).await {
+        Err(Error::Database(code)) => {
+            let mut i = 0usize;
+            while i < 5 { if code[i] != b"22012"[i] { return 33; } i += 1; }
+        },
+        _ => return 33,
+    }
+    match client.query_int4(b"SELECT $1::int4 + 1 WHERE current_setting('statement_timeout') = '5s'", 41).await {
+        Ok(42) => 0, _ => 34,
+    }
+}
+
+pub fn run(port: u16) -> u8 {
+    match rokio::block_on(rokio::time::timeout(5000, connected(port))) { Ok(Ok(rc)) => rc, _ => 35 }
+}

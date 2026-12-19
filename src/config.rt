@@ -86,7 +86,7 @@ impl Config {
         } else {
             rokio::net::SocketAddr::new([127u8, 0, 0, 1], port)
         };
-        crate::transport::Address { tcp, directory: host.directory, settings: self.settings }
+        crate::transport::Address { raw_id: 0, tcp, directory: host.directory, settings: self.settings }
     }
 
     /// First TCP endpoint. A host path takes priority over TCP.
@@ -162,6 +162,19 @@ impl Config {
 
     pub fn get_options(&self) -> (&[u8; 64], usize) {
         (&self.options.bytes, self.options.len)
+    }
+
+    /// Own an already connected trusted PostgreSQL transport. This uses
+    /// startup parameters only. No socket selection, target probe or TLS.
+    pub async fn connect_raw<S: rokio::io::AsyncRead + rokio::io::AsyncWrite + Drop + 'static>(
+        &self, stream: S,
+    ) -> Result<Client, Error> {
+        let (stream, id) = match crate::transport::Stream::custom(stream) {
+            Ok(pair) => pair, Err(e) => return Err(Error::Io(e)),
+        };
+        let mut address = self.address(0);
+        address.raw_id = id;
+        crate::startup(self, address, stream).await
     }
 
     pub async fn connect(&self) -> Result<Client, Error> { crate::connect(self).await }

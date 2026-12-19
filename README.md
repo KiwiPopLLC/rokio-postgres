@@ -1,6 +1,6 @@
 # rokio-postgres
 
-An experimental asynchronous PostgreSQL client for [Rattle](https://github.com/anthropics/rattle) on [Rokio](https://github.com/KiwiPopLLC/rokio). The API follows [tokio-postgres](https://docs.rs/tokio-postgres/latest/tokio_postgres/) where Rattle's bootstrap core permits it. Each client owns a local socket. Awaiting a request drives that connection directly.
+An experimental asynchronous PostgreSQL client for [Rattle](https://github.com/anthropics/rattle) on [Rokio](https://github.com/KiwiPopLLC/rokio). The API follows [tokio-postgres](https://docs.rs/tokio-postgres/latest/tokio_postgres/) where Rattle's bootstrap core permits it. Each client owns its transport. Awaiting a request drives that connection directly.
 
 ```rattle
 use rokio_postgres::{Client, Error, Params};
@@ -20,7 +20,7 @@ async fn example(port: u16) -> Result<i32, Error> {
 }
 ```
 
-Use a disposable local cluster with trusted local users. The client speaks protocol 3.0 over a Unix socket or IPv4 or IPv6 loopback and requires immediate AuthenticationOk. Only use an isolated database configured for this test.
+Use a disposable local cluster with trusted local users. The built-in transports use Unix sockets or IPv4 or IPv6 loopback. All transports use protocol 3.0 and require immediate AuthenticationOk. Only use an isolated database configured for this test.
 
 ## Supported operations
 
@@ -560,6 +560,42 @@ because PostgreSQL sent no command count. The existing consuming
 `finish()` returns zero for a suspended page. Fetch the next page
 sequentially with the same portal. The transaction borrows the client
 exclusively and exposes a read-only `client()` view.
+
+### Starting a session on a caller-supplied stream
+
+```rattle
+async fn session(port: u16) -> Result<rokio_postgres::Client, rokio_postgres::Error> {
+    let socket = match rokio::net::TcpStream::connect_loopback(port).await {
+        Ok(s) => s,
+        Err(e) => return Err(rokio_postgres::Error::Io(e)),
+    };
+    let stream = rokio::io::BufStream::<_, 7, 256>::new(socket);
+    let config = rokio_postgres::Config::new();
+    config.connect_raw(stream).await
+}
+```
+
+Like tokio-postgres with `NoTls`, `Config::connect_raw` sends startup
+parameters over an existing stream. The caller must select and secure
+the peer. Use only a trusted test transport. No TLS handshake or password
+authentication is provided. The user, database, options and application
+name are sent. Host, port, failover, target session checks, socket tuning
+and connection timeouts do not apply. To bound startup, wrap the future
+in `rokio::time::timeout`.
+
+Rokio Postgres takes ownership of an `AsyncRead + AsyncWrite + Drop + 'static`
+stream and returns one self-driven client. Use `client.connection().await`
+for a borrowed message poller. A raw stream occupies a page-rounded mapping
+with a maximum alignment of 4096. Dropping the client or canceling startup
+releases the stream. Request writes handle partial progress and flush before
+waiting for replies. Statements and portals belong to their original
+session even when two streams report identical backend IDs and keys.
+
+For a raw session, `cancel_query()` returns `Error::Io(-22)` because there
+is no known endpoint to reconnect to. Use `cancel_query_raw` below.
+The [transport tests](tests/raw.rt) cover one-byte duplex streams,
+truncated and rejected startup, cancellation, faulty streams and a buffered
+connection to a disposable PostgreSQL server.
 
 ### Cancellation on a caller-supplied transport
 
