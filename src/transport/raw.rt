@@ -82,6 +82,13 @@ impl Raw {
         }
     }
 
+    pub(super) fn poll_write(&mut self, cx: &mut Context<'_>, data: &[u8; 4096], at: usize, len: usize)
+        -> Poll<Result<usize, isize>> { (self.write)(self.ptr, &mut *cx.0, data, at, len) }
+
+    pub(super) fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        (self.flush)(self.ptr, &mut *cx.0)
+    }
+
     pub(super) async fn write_all(&mut self, data: &[u8; 4096], len: usize) -> Result<(), isize> {
         let packet = WritePacket { stream: self, data, len, sent: 0 };
         packet.await

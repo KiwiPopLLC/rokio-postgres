@@ -152,6 +152,19 @@ impl Packet {
         Ok(p)
     }
 
+    // Only for the Parse + Describe + Sync packet produced by prepare.
+    // The driver allocates the real name when it dequeues the request.
+    pub(crate) fn rename_prepared(&mut self, id: u32)
+        requires { id > 0 }
+    {
+        let end = self.used;
+        self.used = 5;
+        self.name(id);
+        self.used = end - 14;
+        self.name(id);
+        self.used = end;
+    }
+
     fn statement_op(&mut self, tag: u8, id: u32)
         requires { id > 0 }
     {

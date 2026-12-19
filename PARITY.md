@@ -78,6 +78,23 @@ Direct negotiation required PostgreSQL ALPN. Both clients rejected a
 server without TLS, an untrusted root, a mismatched IP and a mismatched
 DNS name in each negotiation mode.
 
+## Automatic pipelining
+
+The [driver tests](tests/driver.rt) exercise the
+[upstream pipelining example](https://github.com/rust-postgres/rust-postgres/blob/fba8a4ba40e3bda6cdee5b821c7ebc4e4e5e5d33/tokio-postgres/src/lib.rs#L45-L93)
+and the [connection polling model](https://github.com/rust-postgres/rust-postgres/blob/fba8a4ba40e3bda6cdee5b821c7ebc4e4e5e5d33/tokio-postgres/src/connection.rs).
+Both clients prepared two statements alongside a syntax error, bound
+and executed both, and returned 22 and 42. On PostgreSQL 17 both clients
+processed a write, division by zero and two reads in first-poll order.
+A timed-out batch still inserted its row before the next query.
+
+The in-memory peer waits for two complete requests before releasing any
+response. It sends the second reply while the third request is still
+being written through a one-byte buffer. A disconnected peer wakes all
+three callers. Live Rattle tests also check 24 simultaneous requests,
+explicit statement cleanup, ordered notices and notifications, and
+termination after the last handle drops.
+
 ## Remaining differences
 
 * TCP beyond loopback and DNS require explicit network mode. Rokio's
@@ -87,9 +104,11 @@ DNS name in each negotiation mode.
   TLS uses a separate connector and an owned TCP stream. It has no
   automatic host selection, client certificate or plaintext fallback. `connect_raw` accepts an existing stream
   and requires a separate caller-supplied stream for raw cancellation.
-* The client drives requests and borrows a connection for message polling.
-  Use explicit pipelines. There is no independently spawned connection
-  driver or automatic pipelining of concurrent query futures.
+* Automatic pipelining uses the opt-in `driver` module. It supports
+  collected queries and prepares with 16 exchanges in flight. The default
+  exclusive client still handles streaming, transaction guards, portals
+  and COPY. Prepared statements require explicit cleanup. Abandoning a
+  prepare can leave the statement on the server until disconnect.
 * Binary codec coverage is finite. Arrays are one-dimensional. A streamed row
   has room for 16 columns and 4096 bytes. Collected extended results also
   have a 64-row limit. Use streaming for larger result sets and check the

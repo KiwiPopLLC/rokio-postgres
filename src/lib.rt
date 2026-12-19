@@ -3,6 +3,7 @@ mod diagnostics;
 pub mod error;
 pub use error::SqlState;
 pub mod pipeline;
+pub mod driver;
 pub use pipeline::{Pipeline, PipelineResponses};
 pub mod config;
 pub mod auth;

@@ -2,7 +2,7 @@
 mod raw;
 use crate::config::Name;
 use rokio::net::{SocketAddr, TcpStream, UnixStream};
-use rokio::io::{AsyncRead, AsyncWriteExt};
+use rokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 #[derive(Copy, Drop)]
 pub(crate) struct Address {
@@ -128,6 +128,25 @@ impl Stream {
         match self {
             Stream::Local(s) => s.write_all(buf, len).await,
             Stream::Custom(s) => s.write_all(buf, len).await,
+        }
+    }
+}
+
+impl Stream {
+    pub(crate) fn poll_write(&mut self, cx: &mut Context<'_>, data: &[u8; 4096], at: usize, len: usize)
+        -> Poll<Result<usize, isize>> {
+        match self {
+            Stream::Local(Socket::Tcp(s)) => s.poll_write(cx, data, at, len),
+            Stream::Local(Socket::Unix(s)) => s.poll_write(cx, data, at, len),
+            Stream::Custom(s) => s.poll_write(cx, data, at, len),
+        }
+    }
+
+    pub(crate) fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        match self {
+            Stream::Local(Socket::Tcp(s)) => s.poll_flush(cx),
+            Stream::Local(Socket::Unix(s)) => s.poll_flush(cx),
+            Stream::Custom(s) => s.poll_flush(cx),
         }
     }
 }

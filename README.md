@@ -1,6 +1,6 @@
 # rokio-postgres
 
-An experimental asynchronous PostgreSQL client for [Rattle](https://github.com/anthropics/rattle) on [Rokio](https://github.com/KiwiPopLLC/rokio). The API follows [tokio-postgres](https://docs.rs/tokio-postgres/latest/tokio_postgres/) where Rattle's bootstrap core permits it. Each client owns its transport. Awaiting a request drives that connection directly.
+An experimental asynchronous PostgreSQL client for [Rattle](https://github.com/anthropics/rattle) on [Rokio](https://github.com/KiwiPopLLC/rokio). The API follows [tokio-postgres](https://docs.rs/tokio-postgres/latest/tokio_postgres/) where Rattle's bootstrap core permits it. The default client drives its own transport. The [shared client](#share-a-session-across-tasks) pipelines independent requests through a separate connection task.
 
 [tokio-postgres compatibility and remaining differences](PARITY.md)
 
@@ -164,11 +164,69 @@ The [encoder](src/packet.rt) sends Parse, Bind, Describe, Execute and Sync for a
 | Incoming frame | 4,096 bytes including header and tag |
 | Collected extended query result | 16 columns, 64 rows, 4,096 bytes for names, field lengths and values |
 
-These buffers also apply to `execute` when a statement returns rows. A row-count or result-byte overflow drains to ReadyForQuery and returns `Error::Capacity`. A frame or column overflow, cancellation during I/O, EOF, malformed reply or transport failure makes the client unavailable. Drop it and reconnect. Large chains of awaits can exhaust the stack. The tests drive separate operation groups on the same client with `block_on`.
+These buffers also apply to `execute` when a statement returns rows. A row-count or result-byte overflow drains to ReadyForQuery and returns `Error::Capacity`. On the exclusive client, a frame or column overflow, cancellation during I/O, EOF, malformed reply or transport failure makes the client unavailable. Drop it and reconnect. Large chains of awaits can exhaust the stack. The tests drive separate operation groups on the same client with `block_on`.
 
-Missing features include automatic pipelining of independent futures and a separate connection driver. No tracing or error-reporting library is required.
+## Share a session across tasks
+
+Use `driver::connect(&config).await` or call `into_driver()` on a
+synchronized client with no outstanding transaction guard or rollback.
+The latter also accepts clients connected through custom transports.
+Use a Rokio revision with `rokio::future::merge`. The [compiled
+example](tests/driver.rt) runs the connection on a separate task.
+
+```rattle
+use rokio_postgres::{driver, Config, Error, Params};
+
+async fn concurrent(config: &Config) -> Result<(), Error> {
+    let (client, connection) = match driver::connect(config).await {
+        Ok(pair) => pair, Err(e) => return Err(e),
+    };
+    let handle = rokio::task::spawn(connection);
+    let result = queries(client).await;
+    match handle.await {
+        Ok(Ok(())) => result,
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(Error::NotReady),
+    }
+}
+
+async fn queries(client: driver::Client) -> Result<(), Error> {
+    let params = Params::new();
+    let (a, b) = rokio::join!(
+        client.query_one(b"SELECT 1", &params),
+        client.query_one(b"SELECT 2", &params));
+    if let Err(e) = a { return Err(e); }
+    if let Err(e) = b { return Err(e); }
+    Ok(())
+}
+```
+
+Keep polling the connection while callers await replies. Clone the
+client to move it into another task on the same driver. The connection
+sends requests in first-poll order. Each pending caller owns a reply
+channel. The request queue grows with demand, so bound concurrency in
+the application. Up to 16 requests can be on the wire at once, each
+with a separate 4,096-byte packet. PostgreSQL executes them in order.
+
+Use `prepare`, `prepare_typed`, `query`, `query_one`, `query_opt`,
+`execute`, `batch_execute` and `check_connection` through shared borrows.
+Use `close_statement` when finished. Dropping a request after submission
+discards its reply. The SQL still runs and any prepared statement stays
+on the server until closed or disconnected. A cancellation token targets
+the currently executing command on the entire session.
+
+To receive notices and notifications, run a loop over
+`connection.next_message().await` in place of spawning the connection
+directly. Polling the connection as a future discards those messages.
+Dropping the last client drains queued work and sends Terminate. Await
+the driver handle to observe transport errors. A fatal error closes the
+queue and unfinished callers receive `Error::NotReady`. Keep the
+exclusive client for transactions, COPY, portals and streaming.
 
 ## Tests
+
+Build `crates-driver` the same way as `crates`. Empty input runs the
+one-byte transport tests. A decimal port also runs the live driver checks.
 
 The [pipeline tests](tests/pipeline.rt) exercise ordered results, prepared
 parameters, error recovery, transaction rollback, capacity, cancellation
