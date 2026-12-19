@@ -343,6 +343,20 @@ buffer with `name(&mut out)`. `type_()` returns the PostgreSQL type OID.
 identifiers. Computed values usually have neither. System attributes
 can have negative IDs. `type_modifier()` is the signed server value.
 
+Use `Column::builtin_type()`, `Statement::param_type(index)` or
+`types::Type::from_oid(oid)` for built-in type metadata. For example,
+`Type::INT4_ARRAY.kind()` returns `Kind::Array(element)` with
+`element.oid() == Type::INT4.oid()`. The descriptor exposes `name()`
+and `schema()` as static strings. `kind()` returns a value and identifies
+simple types, pseudo-types, arrays, ranges and multiranges. Both range
+kinds point to the scalar subtype.
+
+Unrecognized OIDs and out-of-range parameter indices yield `None`.
+Use `param_count()` to check bounds. The original raw OIDs remain
+available through `Column::type_()` and `Statement::params()`, including
+for database-specific types. Catalog entries describe metadata independently
+of which binary codecs are available.
+
 Use `row.columns()` or `rows.columns()` for a double-ended cursor with
 `len`, `next` and `next_back`. `Statement::columns()` retains its existing
 count result, with `column_iter()` for traversal. Binary COPY rows lack

@@ -1,25 +1,15 @@
 //! PostgreSQL binary parameter types. Type codes are PostgreSQL OIDs.
+pub use crate::catalog::{Type, Kind, Oid};
+// Raw OIDs for the codecs below.
+pub use crate::catalog::{
+    BIT, BIT_ARRAY, BOOL, BOOL_ARRAY, BOX, BOX_ARRAY, BPCHAR, BPCHAR_ARRAY, BYTEA,
+    BYTEA_ARRAY, CHAR, CHAR_ARRAY, FLOAT4, FLOAT4_ARRAY, FLOAT8, FLOAT8_ARRAY, INET,
+    INET_ARRAY, INT2, INT2_ARRAY, INT4, INT4_ARRAY, INT8, INT8_ARRAY, JSON, JSONB, MACADDR,
+    MACADDR_ARRAY, NAME, NAME_ARRAY, OID, OID_ARRAY, PATH, PATH_ARRAY, POINT, POINT_ARRAY,
+    TEXT, TEXT_ARRAY, TIMESTAMP, TIMESTAMPTZ, TIMESTAMPTZ_ARRAY, TIMESTAMP_ARRAY, UNKNOWN,
+    UUID, UUID_ARRAY, VARBIT, VARBIT_ARRAY, VARCHAR, VARCHAR_ARRAY,
+};
 use crate::Error;
-
-pub const BOOL: u32 = 16;
-pub const BYTEA: u32 = 17;
-pub const CHAR: u32 = 18;
-pub const NAME: u32 = 19;
-pub const UNKNOWN: u32 = 705;
-pub const BPCHAR: u32 = 1042;
-pub const CHAR_ARRAY: u32 = 1002;
-pub const NAME_ARRAY: u32 = 1003;
-pub const BPCHAR_ARRAY: u32 = 1014;
-pub const INT8: u32 = 20;
-pub const INT2: u32 = 21;
-pub const INT4: u32 = 23;
-pub const TEXT: u32 = 25;
-pub const OID: u32 = 26;
-pub const FLOAT4: u32 = 700;
-pub const FLOAT8: u32 = 701;
-pub const VARCHAR: u32 = 1043;
-pub const JSON: u32 = 114;
-pub const JSONB: u32 = 3802;
 
 pub trait ToSql {
     fn to_sql(&self, params: &mut Params) -> Result<(), Error>;
@@ -266,14 +256,6 @@ impl<T: ToSql + SqlType> ToSql for core::Option<T> {
     }
 }
 
-pub const BOOL_ARRAY: u32 = 1000;
-pub const INT2_ARRAY: u32 = 1005;
-pub const INT4_ARRAY: u32 = 1007;
-pub const INT8_ARRAY: u32 = 1016;
-pub const FLOAT4_ARRAY: u32 = 1021;
-pub const FLOAT8_ARRAY: u32 = 1022;
-pub const OID_ARRAY: u32 = 1028;
-
 impl Params {
     // Stage a complete one-dimensional array before committing its Bind slot.
     fn array<T: ToSql, const N: usize>(&mut self, values: &[T; N], oid: u32, element: u32)
@@ -345,10 +327,6 @@ array_sql!(u32, 0u32, OID_ARRAY, OID);
 array_sql!(bool, false, BOOL_ARRAY, BOOL);
 array_sql!(f32, 0.0f32, FLOAT4_ARRAY, FLOAT4);
 array_sql!(f64, 0.0f64, FLOAT8_ARRAY, FLOAT8);
-
-pub const BYTEA_ARRAY: u32 = 1001;
-pub const TEXT_ARRAY: u32 = 1009;
-pub const VARCHAR_ARRAY: u32 = 1015;
 
 // Byte-backed scalars keep SQL type identity even for empty values.
 // Text uses the connection encoding. PostgreSQL validates input on Bind.
@@ -426,9 +404,6 @@ macro_rules! variable_sql {
 variable_sql!(Text, TEXT, TEXT_ARRAY, nullable_text_array);
 variable_sql!(Bytea, BYTEA, BYTEA_ARRAY, nullable_bytea_array);
 
-pub const INET: u32 = 869;
-pub const UUID: u32 = 2950;
-
 /// Network-order octets. INET prefixes are discarded on read, like std::net::IpAddr.
 pub use rokio::net::IpAddr;
 
@@ -466,9 +441,6 @@ impl SqlType for Uuid { fn oid() -> u32 { UUID } }
 impl ToSql for Uuid {
     fn to_sql(&self, p: &mut Params) -> Result<(), Error> { p.raw(UUID, &self.bytes, 16) }
 }
-
-pub const TIMESTAMP: u32 = 1114;
-pub const TIMESTAMPTZ: u32 = 1184;
 
 const PG_EPOCH_NANOS: i128 = 946684800000000000;
 const MIN_NANOS: i128 = PG_EPOCH_NANOS - 9223372036854775808i128 * 1000 - 999;
@@ -517,11 +489,6 @@ impl FromSql for SystemTime {
     }
 }
 
-pub const INET_ARRAY: u32 = 1041;
-pub const UUID_ARRAY: u32 = 2951;
-pub const TIMESTAMP_ARRAY: u32 = 1115;
-pub const TIMESTAMPTZ_ARRAY: u32 = 1185;
-
 // The supported source and target member codecs share their wire layout.
 // Return zero for an incompatible pair.
 pub(crate) fn compatible_member(source: u32, target: u32) -> u32 {
@@ -549,18 +516,6 @@ impl Params {
 }
 
 pub use crate::row::extended::{Point, Rect, LineString, MacAddress, BitVec};
-pub const POINT: u32 = 600;
-pub const PATH: u32 = 602;
-pub const BOX: u32 = 603;
-pub const MACADDR: u32 = 829;
-pub const POINT_ARRAY: u32 = 1017;
-pub const PATH_ARRAY: u32 = 1019;
-pub const BOX_ARRAY: u32 = 1020;
-pub const MACADDR_ARRAY: u32 = 1040;
-pub const BIT: u32 = 1560;
-pub const BIT_ARRAY: u32 = 1561;
-pub const VARBIT: u32 = 1562;
-pub const VARBIT_ARRAY: u32 = 1563;
 
 pub(crate) fn bit_type(oid: u32) -> bool { oid == BIT || oid == VARBIT }
 

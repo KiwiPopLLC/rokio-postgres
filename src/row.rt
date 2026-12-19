@@ -38,6 +38,7 @@ impl<'a> Column<'a> {
     }
     pub fn type_modifier(&self) -> i32 { self.origin.modifier }
     pub fn type_(&self) -> u32 { self.oid }
+    pub fn builtin_type(&self) -> core::Option<types::Type> { types::Type::from_oid(self.oid) }
 }
 
 #[derive(Drop)]

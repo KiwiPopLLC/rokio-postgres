@@ -25,6 +25,7 @@ pub mod row_stream;
 pub use row_stream::RowStream;
 pub mod scalar;
 pub use scalar::{ScalarRows, MaybeScalar};
+mod catalog;
 pub mod types;
 pub mod wire;
 pub mod transaction;

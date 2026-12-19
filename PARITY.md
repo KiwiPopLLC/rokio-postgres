@@ -11,6 +11,13 @@
 | Recover from errors and coordinate transactions | [Pipelines](tests/pipeline.rt), [nested transactions](tests/nested.rt) |
 | Exchange bulk data, JSON and asynchronous messages | [Binary COPY](tests/binary_copy.rt), [JSON](tests/json.rt), [notifications](tests/notify.rt) |
 
+The [built-in catalog](src/catalog.rt) covers all 189 entries from the
+[pinned postgres-types source](https://github.com/rust-postgres/rust-postgres/blob/fba8a4ba40e3bda6cdee5b821c7ebc4e4e5e5d33/postgres-types/src/type_gen.rs).
+The [wire tests](tests/wire.rt) check lookup, unknown OIDs and nested
+array and range types. [Live tests](tests/prepared.rt) distinguish built-in
+columns from a temporary composite type. Database-specific types retain
+their raw OIDs without automatic catalog queries or custom descriptors.
+
 [Extended binary types](tests/extended.rt) cover the upstream
 [geo-types, eui48 and bit-vec cases](https://github.com/rust-postgres/rust-postgres/tree/fba8a4ba40e3bda6cdee5b821c7ebc4e4e5e5d33/tokio-postgres/tests/test/types).
 The adapters use local bounded values. Paths fit 127 vertices and bit
@@ -30,7 +37,7 @@ LISTEN/NOTIFY over a live connection.
 * The client drives requests and borrows a connection for message polling.
   Use explicit pipelines. There is no independently spawned connection
   driver or automatic pipelining of concurrent query futures.
-* Type coverage is finite. Arrays are one-dimensional. A streamed row
+* Binary codec coverage is finite. Arrays are one-dimensional. A streamed row
   has room for 16 columns and 4096 bytes. Collected extended results also
   have a 64-row limit. Use streaming for larger result sets and check the
   README for the independent message and parameter limits.

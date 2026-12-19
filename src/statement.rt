@@ -39,6 +39,10 @@ pub struct Statement {
 impl Statement {
     pub fn param_count(&self) -> usize { self.count }
     pub fn params(&self) -> &[u32; 16] { &self.params }
+    pub fn param_type(&self, index: usize) -> core::Option<crate::types::Type> {
+        if index >= self.count { return core::Option::None; }
+        crate::types::Type::from_oid(self.params[index])
+    }
     pub fn column_iter(&self) -> crate::Columns<'_> { self.columns.columns() }
     pub fn columns(&self) -> usize { self.columns.column_count() }
 

@@ -14,6 +14,9 @@ fn packets() -> u8 {
     let col = match rows.column(0) { Ok(c) => c, _ => return 216 };
     match col.column_id() { core::Option::Some(-1) => {}, _ => return 217 }
     match col.table_oid() { core::Option::Some(9) => {}, _ => return 218 }
+    match col.builtin_type() {
+        core::Option::Some(t) => if t.oid() != col.type_() { return 218; }, _ => return 218,
+    }
     if col.type_() != 23 || col.type_modifier() != -1 { return 219; }
     let mut short = [0u8; 0];
     match col.name(&mut short) { Err(Error::Capacity(0)) => {}, _ => return 220 }
@@ -99,7 +102,35 @@ fn failures() -> u8 {
     0
 }
 
+fn catalog() -> u8 {
+    use core::Option::{Some, None};
+    use rokio_postgres::types::{Kind, Type, INT4};
+    let mut oid = 0u32;
+    let mut count = 0usize;
+    while oid < 65536 {
+        if let Some(t) = Type::from_oid(oid) {
+            if t.oid() != oid || t.schema().len() != 10 || t.name().len() == 0 { return 201; }
+            count += 1;
+        }
+        oid += 1;
+    }
+    if count != 189 { return 202; }
+    if let Some(_) = Type::from_oid(0) { return 203; }
+    if let Some(_) = Type::from_oid(4294967295) { return 204; }
+    match Type::INT4.kind() { Kind::Simple => {}, _ => return 205 }
+    match Type::VOID.kind() { Kind::Pseudo => {}, _ => return 206 }
+    let array = match Type::from_oid(3905) { Some(t) => t, None => return 207 };
+    if array.name().as_bytes()[0] != b'_' { return 208; }
+    let range = match array.kind() { Kind::Array(t) => t, _ => return 209 };
+    match range.kind() { Kind::Range(t) => if t.oid() != INT4 { return 210; }, _ => return 211 }
+    match Type::INT4MULTI_RANGE.kind() {
+        Kind::Multirange(t) => if t.oid() != INT4 { return 212; }, _ => return 213,
+    }
+    0
+}
+
 pub fn check() -> u8 {
+    let types = catalog(); if types != 0 { return types; }
     let addresses = host_addresses(); if addresses != 0 { return addresses; }
     let options = socket_settings();
     if options != 0 { return options; }
