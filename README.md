@@ -356,6 +356,29 @@ available through `Column::type_()` and `Statement::params()`, including
 for database-specific types. Catalog entries describe metadata independently
 of which binary codecs are available.
 
+For database-specific types, call `client.describe_types(&stmt).await`
+after preparing a statement. For a single OID from a row, call
+`client.resolve_type(oid).await`. Both methods also work on transactions.
+Each returns an owned `types::TypeCatalog` containing only custom types.
+Built-in OIDs require no query and still use `Type::from_oid`.
+
+* `catalog.get(oid)` returns a custom descriptor with its name, schema,
+  OID, kind and member count. Names use `Text<63>` in the client encoding.
+* Follow the OID in `CustomKind::Array`, `Domain` or `Range` to the
+  element, base or subtype. Dependencies are included once per snapshot.
+* Read enum labels with `catalog.variant(oid, index)` in PostgreSQL sort
+  order. For a composite, `catalog.field(oid, index)` returns a field
+  with `name()` and `type_()`. Indices start at zero and skip dropped
+  attributes.
+
+A snapshot holds 32 custom types and 64 total enum labels and composite
+fields. Each catalog query also has the normal collected result limits.
+An absent OID returns `Error::RowCount(0)`. A capacity error discards the
+partial snapshot. Queries require PostgreSQL 9.2 or later and run in the
+current transaction context. Refresh explicitly after DDL. Previously
+returned snapshots keep their original contents. See the
+[transaction and capacity tests](tests/metadata.rt).
+
 Use `row.columns()` or `rows.columns()` for a double-ended cursor with
 `len`, `next` and `next_back`. `Statement::columns()` retains its existing
 count result, with `column_iter()` for traversal. Binary COPY rows lack

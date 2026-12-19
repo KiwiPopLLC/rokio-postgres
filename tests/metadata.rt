@@ -1,0 +1,68 @@
+use rokio_postgres::{Client, Error, Params};
+use rokio_postgres::types::{CustomKind, Text, INT4};
+use core::Option::{None, Some};
+
+fn named<const N: usize>(value: &Text<63>, expected: &[u8; N]) -> bool {
+    if value.len() != N { return false; }
+    let mut i = 0usize;
+    while i < N {
+        if value.bytes()[i] != expected[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+pub async fn check(client: &mut Client) -> u8 {
+    match client.resolve_type(INT4).await { Ok(t) => if t.len() != 0 { return 101; }, _ => return 102 }
+    let mut tx = match client.transaction().await { Ok(v) => v, _ => return 103 };
+    if let Err(_) = tx.batch_execute(b"CREATE SCHEMA portmeta; CREATE TYPE portmeta.mood AS ENUM ('warm','cold'); CREATE DOMAIN portmeta.rating AS portmeta.mood; CREATE TYPE portmeta.entry AS (status portmeta.rating,unused text,rank int); ALTER TYPE portmeta.entry DROP ATTRIBUTE unused; CREATE TYPE portmeta.span AS RANGE (subtype=int4)").await { return 104; }
+    let stmt = match tx.prepare(b"SELECT $1::portmeta.rating[],NULL::portmeta.entry,NULL::portmeta.span,1::int4").await { Ok(v) => v, _ => return 105 };
+    let types = match tx.describe_types(&stmt).await { Ok(v) => v, _ => return 106 };
+    if types.len() != 5 { return 107; }
+    let array = match types.get(stmt.params()[0]) { Some(v) => v, None => return 108 };
+    let domain = match array.kind() { CustomKind::Array(oid) => oid, _ => return 109 };
+    let rating = match types.get(domain) { Some(v) => v, None => return 110 };
+    if !named(rating.name(), b"rating") || !named(rating.schema(), b"portmeta") { return 111; }
+    let mood = match rating.kind() { CustomKind::Domain(oid) => oid, _ => return 112 };
+    match types.variant(mood, 0) { Some(v) => if !named(v, b"warm") { return 113; }, _ => return 114 }
+    match types.variant(mood, 1) { Some(v) => if !named(v, b"cold") { return 115; }, _ => return 116 }
+    if let Some(_) = types.variant(mood, 2) { return 117; }
+    if let Some(_) = types.field(mood, 0) { return 118; }
+    let entry = match stmt.column_type(1) { Ok(v) => v, _ => return 119 };
+    let status = match types.field(entry, 0) { Some(v) => v, None => return 120 };
+    if !named(status.name(), b"status") || status.type_() != domain { return 121; }
+    let rank = match types.field(entry, 1) { Some(v) => v, None => return 122 };
+    if !named(rank.name(), b"rank") || rank.type_() != INT4 { return 123; }
+    if let Some(_) = types.field(entry, 2) { return 124; }
+    let span = match stmt.column_type(2) { Ok(v) => v, _ => return 125 };
+    match types.get(span) {
+        Some(t) => match t.kind() { CustomKind::Range(23) => {}, _ => return 126 },
+        None => return 127,
+    }
+    let mut p = Params::new();
+    if let Err(_) = p.null(array.oid()) { return 128; }
+    let row = match tx.query_one(&stmt, &p).await { Ok(v) => v, _ => return 129 };
+    match row.column_type(1) { Ok(v) => if v != entry { return 130; }, _ => return 131 }
+    if let Err(_) = tx.close_statement(stmt).await { return 132; }
+    if let Err(_) = tx.batch_execute(b"ALTER TYPE portmeta.mood ADD VALUE 'mild' BEFORE 'cold'").await { return 133; }
+    let refreshed = match tx.resolve_type(mood).await { Ok(v) => v, _ => return 134 };
+    match refreshed.variant(mood, 1) { Some(v) => if !named(v, b"mild") { return 135; }, _ => return 136 }
+    // Two 32-label enums exactly fill the member table. The third
+    // exceeds its capacity without invalidating the transaction.
+    if let Err(_) = tx.batch_execute(b"CREATE TYPE portmeta.a AS ENUM ('0','1','2','3','4','5','6','7','8','9','10','11','12','13','14','15','16','17','18','19','20','21','22','23','24','25','26','27','28','29','30','31'); CREATE TYPE portmeta.b AS ENUM ('0','1','2','3','4','5','6','7','8','9','10','11','12','13','14','15','16','17','18','19','20','21','22','23','24','25','26','27','28','29','30','31')").await { return 145; }
+    let full = match tx.prepare(b"SELECT NULL::portmeta.a,NULL::portmeta.b").await { Ok(v) => v, _ => return 146 };
+    let second = match full.column_type(1) { Ok(v) => v, _ => return 147 };
+    let exact = match tx.describe_types(&full).await { Ok(v) => v, _ => return 148 };
+    match exact.variant(second, 31) { Some(v) => if !named(v, b"31") { return 149; }, _ => return 150 }
+    if let Err(_) = tx.close_statement(full).await { return 151; }
+    let over = match tx.prepare(b"SELECT NULL::portmeta.a,NULL::portmeta.b,NULL::portmeta.mood").await { Ok(v) => v, _ => return 152 };
+    match tx.describe_types(&over).await { Err(Error::Capacity(64)) => {}, _ => return 153 }
+    if let Err(_) = tx.query_one(&over, &Params::new()).await { return 154; }
+    if let Err(_) = tx.close_statement(over).await { return 155; }
+    if let Err(_) = tx.rollback().await { return 137; }
+    match client.resolve_type(mood).await { Err(Error::RowCount(0)) => {}, _ => return 138 }
+    match types.variant(mood, 1) { Some(v) => if !named(v, b"cold") { return 139; }, _ => return 140 }
+    let simple = match client.prepare(b"SELECT 1").await { Ok(v) => v, _ => return 141 };
+    match client.describe_types(&simple).await { Ok(v) => if v.len() != 0 { return 142; }, _ => return 143 }
+    match client.close_statement(simple).await { Ok(()) => 0, _ => 144 }
+}

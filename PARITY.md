@@ -15,8 +15,17 @@ The [built-in catalog](src/catalog.rt) covers all 189 entries from the
 [pinned postgres-types source](https://github.com/rust-postgres/rust-postgres/blob/fba8a4ba40e3bda6cdee5b821c7ebc4e4e5e5d33/postgres-types/src/type_gen.rs).
 The [wire tests](tests/wire.rt) check lookup, unknown OIDs and nested
 array and range types. [Live tests](tests/prepared.rt) distinguish built-in
-columns from a temporary composite type. Database-specific types retain
-their raw OIDs without automatic catalog queries or custom descriptors.
+columns from a temporary composite type. The [custom type tests](tests/metadata.rt)
+follow the [upstream lookup order](https://github.com/rust-postgres/rust-postgres/blob/fba8a4ba40e3bda6cdee5b821c7ebc4e4e5e5d33/tokio-postgres/src/prepare.rs).
+Both clients resolved a domain over an enum inside an array, composite
+fields after dropping an attribute, and a user-defined range on PostgreSQL
+17. Both retained the old enum order across refresh and rollback.
+
+Rokio uses explicit `describe_types` and `resolve_type` snapshots in place
+of implicit cached lookups during prepare. Nested descriptors link by OID.
+Each snapshot holds 32 custom types and 64 members shared by enums and
+composites. Custom multiranges follow the pinned client's simple-type
+fallback. There is no fallback query for servers without pg_range.
 
 [Extended binary types](tests/extended.rt) cover the upstream
 [geo-types, eui48 and bit-vec cases](https://github.com/rust-postgres/rust-postgres/tree/fba8a4ba40e3bda6cdee5b821c7ebc4e4e5e5d33/tokio-postgres/tests/test/types).

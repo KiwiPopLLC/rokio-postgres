@@ -580,3 +580,6 @@ array_sql!(Rect, Rect::new(Point::new(0.0, 0.0), Point::new(0.0, 0.0)), BOX_ARRA
 array_sql!(LineString, LineString::empty(), PATH_ARRAY, PATH);
 array_sql!(MacAddress, MacAddress::new([0u8; 6]), MACADDR_ARRAY, MACADDR);
 array_sql!(BitVec, BitVec::new(), VARBIT_ARRAY, VARBIT);
+
+mod metadata;
+pub use metadata::{TypeCatalog, CustomType, CustomKind, Field};

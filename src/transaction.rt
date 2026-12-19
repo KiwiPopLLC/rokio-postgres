@@ -289,3 +289,12 @@ impl<'a> Transaction<'a> {
         self.execute(sql, params).await
     }
 }
+
+impl<'a> Transaction<'a> {
+    pub async fn describe_types(&mut self, stmt: &Statement) -> Result<crate::types::TypeCatalog, Error> {
+        self.client.describe_inner(stmt, self.depth).await
+    }
+    pub async fn resolve_type(&mut self, oid: u32) -> Result<crate::types::TypeCatalog, Error> {
+        self.client.resolve_inner(oid, self.depth).await
+    }
+}

@@ -134,6 +134,7 @@ pub fn run(port: u16) -> u8 {
     match rokio::block_on(application_name(&mut client)) { Ok(0) => {} Ok(n) => return n, _ => return 108, }
     match rokio::block_on(numbers(&mut client)) { Ok(0) => {}, Ok(n) => return n, _ => return 108 }
     match rokio::block_on(diagnostics(&mut client)) { Ok(0) => {}, Ok(n) => return n, _ => return 108 }
+    match rokio::block_on(crate::metadata::check(&mut client)) { Ok(0) => {}, Ok(n) => return n, _ => return 108 }
     match rokio::block_on(typed(&mut client)) { Ok(0) => {} Ok(n) => return n, _ => return 108, }
     match rokio::block_on(cardinality(&mut client)) { Ok(0) => {} Ok(n) => return n, _ => return 108, }
     match rokio::block_on(commit_and_rollback(&mut client)) { Ok(0) => {} Ok(n) => return n, _ => return 108, }
