@@ -1,4 +1,5 @@
 //! Single exchanges and ordered pipelines on exclusively borrowed streams.
+mod diagnostics;
 pub mod error;
 pub use error::SqlState;
 pub mod pipeline;
@@ -92,6 +93,10 @@ pub async fn connect(config: &Config) -> Result<Client, Error> {
 }
 
 impl Client {
+    pub fn as_db_error(&self) -> core::Option<&crate::error::DbError> {
+        self.decoder.as_db_error()
+    }
+
     /// For disposable local clusters with trusted loopback authentication.
     pub async fn connect_loopback(port: u16) -> Result<Client, Error> {
         let mut config = Config::new();

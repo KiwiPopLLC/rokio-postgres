@@ -1,0 +1,130 @@
+//! Borrow diagnostic fields from the latest exchange without formatting them.
+use crate::SqlState;
+use core::Option;
+use core::Option::{Some, None};
+
+#[derive(Copy, Drop)]
+pub enum Severity { Panic, Fatal, Error, Warning, Notice, Debug, Info, Log }
+
+#[derive(Drop)]
+pub enum ErrorPosition<'a> {
+    Original(u32),
+    Internal { position: u32, query: DbField<'a> },
+}
+
+#[derive(Drop)]
+pub struct DbField<'a> { bytes: &'a [u8; 4096], start: usize, end: usize }
+
+impl<'a> DbField<'a> {
+    pub fn len(&self) -> usize { self.end - self.start }
+    pub fn is_empty(&self) -> bool { self.start == self.end }
+    pub fn is<const N: usize>(&self, expected: &[u8; N]) -> bool {
+        if self.len() != N { return false; }
+        let mut i = 0usize;
+        while i < N {
+            if self.bytes[self.start + i] != expected[i] { return false; }
+            i += 1;
+        }
+        true
+    }
+
+    pub fn copy_to<const N: usize>(&self, out: &mut [u8; N]) -> Result<usize, crate::Error> {
+        if self.len() > N { return Err(crate::Error::Capacity(N)); }
+        let mut i = 0usize;
+        while i < self.len() { out[i] = self.bytes[self.start + i]; i += 1; }
+        Ok(i)
+    }
+
+    fn number(&self) -> Option<u32> {
+        if self.is_empty() { return None; }
+        let mut n = 0u32;
+        let mut i = self.start;
+        while i < self.end {
+            let b = self.bytes[i];
+            if b < 48 || b > 57 { return None; }
+            let digit = (b - 48) as u32;
+            if n > (4294967295u32 - digit) / 10 { return None; }
+            n = n * 10 + digit;
+            i += 1;
+        }
+        Some(n)
+    }
+}
+
+#[derive(Drop)]
+pub struct DbError { frame: [u8; 4096], end: usize, code: SqlState }
+
+impl DbError {
+    pub(crate) fn capture(frame: &[u8; 4096], end: usize, code: &[u8; 5]) -> DbError {
+        // Copy only this frame. The decoder reuses its buffer for ReadyForQuery.
+        let mut data = [0u8; 4096];
+        let mut i = 5usize;
+        while i < end { data[i] = frame[i]; i += 1; }
+        DbError { frame: data, end, code: SqlState::from_code(code) }
+    }
+
+    fn field(&self, tag: u8) -> Option<DbField<'_>> {
+        let mut i = 5usize;
+        while i < self.end && self.frame[i] != 0 {
+            let start = i + 1;
+            i = start;
+            while i < self.end && self.frame[i] != 0 { i += 1; }
+            if self.frame[start - 1] == tag && i < self.end {
+                return Some(DbField { bytes: &self.frame, start, end: i });
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn text(&self, tag: u8) -> DbField<'_> {
+        match self.field(tag) {
+            Some(v) => v,
+            None => DbField { bytes: &self.frame, start: 0, end: 0 },
+        }
+    }
+
+    pub fn code(&self) -> &SqlState { &self.code }
+    pub fn message(&self) -> DbField<'_> { self.text(b'M') }
+    pub fn severity(&self) -> DbField<'_> { self.text(b'S') }
+    pub fn detail(&self) -> Option<DbField<'_>> { self.field(b'D') }
+    pub fn hint(&self) -> Option<DbField<'_>> { self.field(b'H') }
+    pub fn where_(&self) -> Option<DbField<'_>> { self.field(b'W') }
+    pub fn schema(&self) -> Option<DbField<'_>> { self.field(b's') }
+    pub fn table(&self) -> Option<DbField<'_>> { self.field(b't') }
+    pub fn column(&self) -> Option<DbField<'_>> { self.field(b'c') }
+    pub fn datatype(&self) -> Option<DbField<'_>> { self.field(b'd') }
+    pub fn constraint(&self) -> Option<DbField<'_>> { self.field(b'n') }
+    pub fn file(&self) -> Option<DbField<'_>> { self.field(b'F') }
+    pub fn routine(&self) -> Option<DbField<'_>> { self.field(b'R') }
+    pub fn line(&self) -> Option<u32> {
+        match self.field(b'L') { Some(v) => v.number(), None => None }
+    }
+
+    pub fn position(&self) -> Option<ErrorPosition<'_>> {
+        if let Some(v) = self.field(b'P') {
+            if let Some(n) = v.number() { return Some(ErrorPosition::Original(n)); }
+        }
+        if let Some(v) = self.field(b'p') {
+            if let Some(n) = v.number() {
+                if let Some(query) = self.field(b'q') {
+                    return Some(ErrorPosition::Internal { position: n, query });
+                }
+            }
+        }
+        None
+    }
+
+    pub fn parsed_severity(&self) -> Option<Severity> {
+        let v = self.text(b'V');
+        if v.is(b"ERROR") { return Some(Severity::Error); }
+        if v.is(b"PANIC") { return Some(Severity::Panic); }
+        if v.is(b"FATAL") { return Some(Severity::Fatal); }
+        if v.is(b"WARNING") { return Some(Severity::Warning); }
+        if v.is(b"NOTICE") { return Some(Severity::Notice); }
+        if v.is(b"DEBUG") { return Some(Severity::Debug); }
+        if v.is(b"INFO") { return Some(Severity::Info); }
+        if v.is(b"LOG") { return Some(Severity::Log); }
+        None
+    }
+}

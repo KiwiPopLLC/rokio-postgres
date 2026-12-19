@@ -243,3 +243,24 @@ Unlike Rust's Vec, these arrays require an exact length. A length mismatch
 returns `Error::Capacity`. Multidimensional input returns `Error::Protocol`.
 The existing parameter budget includes 20 bytes per array plus four bytes
 per element and the non-null payloads. Text arrays remain unsupported.
+
+### Server diagnostics
+
+After an exchange returns `Error::Database(code)`, inspect
+`client.as_db_error()` before starting the next exchange. The same
+accessor is available on `Transaction`, `PipelineResponses` and the
+wire `Decoder`. It returns `core::Option<&error::DbError>`. Each decoder
+retains up to one 4096-byte ErrorResponse. Existing errors continue to
+own just the five-byte SQLSTATE. Unlike tokio-postgres, diagnostic
+fields borrow the exchange, so copy any needed data before advancing
+a pipeline or reusing the client. A local validation failure before
+sending a query does not start a new exchange.
+
+`code()` returns a typed SQLSTATE. `message()` and `severity()` return
+byte views with `len`, `is` and `copy_to`. These are empty for synthetic
+frames containing only a code. `parsed_severity()` reads the unlocalized
+severity. Optional fields include `detail`, `hint`, `where_`, `schema`,
+`table`, `column`, `datatype`, `constraint`, `file`, `line` and `routine`.
+`position()` distinguishes original SQL from a server-generated query.
+The decoder preserves server values without converting positions to byte
+offsets. Diagnostic text can contain query data. Avoid logging it blindly.

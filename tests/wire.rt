@@ -51,6 +51,10 @@ fn fragmented() -> u8 {
     match d.feed(b"\0\0\x0cC220", 7) { Ok(false) => {} _ => return 31, }
     match d.feed(b"12\0\0Z\0\0", 7) { Ok(false) => {} _ => return 32, }
     match d.feed(b"\0\x05I", 3) { Ok(true) => {} _ => return 33, }
+    match d.as_db_error() {
+        core::Option::Some(e) => if !e.code().equals(&rokio_postgres::SqlState::DIVISION_BY_ZERO) { return 212; },
+        _ => return 213,
+    }
     match d.finish() {
         Err(Error::Database(code)) => if code[4] != b'2' { return 34; },
         _ => return 35,
@@ -77,6 +81,8 @@ fn failures() -> u8 {
 }
 
 pub fn check() -> u8 {
+    let status = diagnostics();
+    if status != 0 { return status; }
     let code = packets();
     if code != 0 { return code; }
     let code = fragmented();
@@ -136,5 +142,39 @@ fn options() -> u8 {
     if let Ok(_) = rokio_postgres::Config::from_str(b"dbname='bad") { return 247; }
     if let Ok(_) = rokio_postgres::Config::from_str(b"port=12 port=34") { return 249; }
     if let Ok(_) = rokio_postgres::Config::from_str(b"sslmode=require") { return 248; }
+    0
+}
+
+fn diagnostics() -> u8 {
+    let mut d = Decoder::query();
+    match d.feed(b"E\x00\x00\x006CZX001\x00Mbusy\x00VERROR\x00p123\x00qselect bad\x00L4294967296\x00\x00", 55) {
+        Ok(false) => {}, _ => return 201,
+    }
+    match d.feed(b"Z\0\0\0\x05I", 6) { Ok(true) => {}, _ => return 202 }
+    let diag = match d.as_db_error() { core::Option::Some(e) => e, _ => return 203 };
+    if !diag.message().is(b"busy") { return 204; }
+    if let core::Option::Some(_) = diag.line() { return 205; }
+    match diag.position() {
+        core::Option::Some(rokio_postgres::error::ErrorPosition::Internal { position, query }) => {
+            if position != 123 || !query.is(b"select bad") { return 206; }
+        }
+        _ => return 207,
+    }
+    let mut invalid = Decoder::query();
+    match invalid.feed(b"E\x00\x00\x00\x0fC22012\x00Mbad", 16) {
+        Err(Error::Protocol(_)) => {}, _ => return 208,
+    }
+    let mut invalid = Decoder::query();
+    match invalid.feed(b"E\x00\x00\x00\x13C22012\x00C00000\x00\x00", 20) {
+        Err(Error::Protocol(_)) => {}, _ => return 209,
+    }
+    let mut invalid = Decoder::query();
+    match invalid.feed(b"E\x00\x00\x00\x0bC22012\x00", 12) {
+        Err(Error::Protocol(_)) => {}, _ => return 210,
+    }
+    let mut invalid = Decoder::query();
+    match invalid.feed(b"E\x00\x00\x00\x11C22012\x00\x00extra", 18) {
+        Err(Error::Protocol(_)) => {}, _ => return 211,
+    }
     0
 }

@@ -1,3 +1,5 @@
+use core::Option::{Some, None};
+use rokio_postgres::error::{Severity, ErrorPosition};
 use rokio_postgres::error::SqlState;
 use rokio_postgres::{Client, Config, Error, MaybeRow, Params, types};
 
@@ -104,6 +106,7 @@ async fn aborted(client: &mut Client) -> u8 {
         },
         _ => return 98,
     }
+    match tx.as_db_error() { Some(d) => if !d.code().equals(&SqlState::DIVISION_BY_ZERO) { return 162; }, None => return 163 }
     match tx.commit().await { Err(Error::TransactionAborted) => {} _ => return 99, }
     if client.is_closed() || client.in_transaction() { return 100; }
     match client.execute(b"DELETE FROM records", &p).await { Ok(2) => 0, _ => 101 }
@@ -119,6 +122,7 @@ pub fn run(port: u16) -> u8 {
     let mut client = match rokio::block_on(config.connect()) { Ok(Ok(c)) => c, _ => return 105 };
     match rokio::block_on(application_name(&mut client)) { Ok(0) => {} Ok(n) => return n, _ => return 108, }
     match rokio::block_on(numbers(&mut client)) { Ok(0) => {}, Ok(n) => return n, _ => return 108 }
+    match rokio::block_on(diagnostics(&mut client)) { Ok(0) => {}, Ok(n) => return n, _ => return 108 }
     match rokio::block_on(typed(&mut client)) { Ok(0) => {} Ok(n) => return n, _ => return 108, }
     match rokio::block_on(cardinality(&mut client)) { Ok(0) => {} Ok(n) => return n, _ => return 108, }
     match rokio::block_on(commit_and_rollback(&mut client)) { Ok(0) => {} Ok(n) => return n, _ => return 108, }
@@ -228,4 +232,42 @@ async fn arrays(client: &mut Client) -> u8 {
         Ok(a) => if a[0] != -3.25 { return 254; }, Err(_) => return 254,
     }
     0
+}
+
+async fn diagnostics(client: &mut Client) -> u8 {
+    match client.batch_execute(b"SELECT missing_name").await {
+        Err(Error::Database(_)) => {}, _ => return 165,
+    }
+    {
+        let d = match client.as_db_error() { Some(d) => d, None => return 166 };
+        match d.position() { Some(ErrorPosition::Original(8)) => {}, _ => return 167 }
+        if !d.code().equals(&SqlState::UNDEFINED_COLUMN) { return 168; }
+        if let Some(_) = d.detail() { return 169; }
+    }
+    let statement = b"DO $$ BEGIN RAISE EXCEPTION 'oops' USING DETAIL='details', HINT='retry', COLUMN='name', TABLE='colors', SCHEMA='public', CONSTRAINT='unique_name', DATATYPE='text'; END $$";
+    match client.batch_execute(statement).await {
+        Err(Error::Database(_)) => {}, _ => return 170,
+    }
+    {
+        let d = match client.as_db_error() { Some(d) => d, None => return 171 };
+        if !d.message().is(b"oops") || d.severity().is_empty() { return 172; }
+        match d.parsed_severity() { Some(Severity::Error) => {}, _ => return 173 }
+        match d.detail() { Some(t) => if !t.is(b"details") { return 174; }, _ => return 175 }
+        match d.hint() { Some(t) => if !t.is(b"retry") { return 176; }, _ => return 177 }
+        match d.column() { Some(t) => if !t.is(b"name") { return 178; }, _ => return 179 }
+        match d.table() { Some(t) => if !t.is(b"colors") { return 180; }, _ => return 181 }
+        match d.schema() { Some(t) => if !t.is(b"public") { return 182; }, _ => return 183 }
+        match d.datatype() { Some(t) => if !t.is(b"text") { return 184; }, _ => return 185 }
+        match d.constraint() { Some(t) => if !t.is(b"unique_name") { return 186; }, _ => return 187 }
+        if let Some(_) = d.position() { return 188; }
+        if let None = d.line() { return 189; }
+        if let None = d.where_() { return 190; }
+        if let None = d.file() { return 191; }
+        if let None = d.routine() { return 192; }
+        let mut small = [1u8; 3];
+        match d.message().copy_to(&mut small) { Err(Error::Capacity(3)) => {}, _ => return 193 }
+        if small[0] != 1 { return 194; }
+    }
+    if let Err(_) = client.batch_execute(b"SELECT 1").await { return 195; }
+    match client.as_db_error() { None => 0, _ => 196 }
 }

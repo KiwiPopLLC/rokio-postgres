@@ -1,5 +1,6 @@
 //! SQLSTATE names and five-byte codes follow rust-postgres fba8a4b.
 //! Unknown extension codes are preserved without allocation.
+pub use crate::diagnostics::{DbError, DbField, Severity, ErrorPosition};
 pub use crate::wire::Error;
 
 #[derive(Copy, Drop)]

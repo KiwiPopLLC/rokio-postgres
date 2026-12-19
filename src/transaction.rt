@@ -10,6 +10,10 @@ pub struct Transaction<'a> {
 }
 
 impl<'a> Transaction<'a> {
+    pub fn as_db_error(&self) -> core::Option<&crate::error::DbError> {
+        self.client.as_db_error()
+    }
+
     pub(crate) fn new(client: &'a mut Client, depth: usize) -> Transaction<'a> {
         Transaction { client, depth }
     }

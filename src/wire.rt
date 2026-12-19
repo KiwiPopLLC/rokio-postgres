@@ -66,24 +66,24 @@ fn sqlstate(bytes: &[u8; 4096], end: usize) -> Result<[u8; 5], Error>
     requires { end ≤ 4096 }
 {
     let mut i = 5usize;
+    let mut code = [0u8; 5];
+    let mut found = false;
     while i < end && bytes[i] != 0 {
         let tag = bytes[i];
         let start = i + 1;
         i = start;
         while i < end && bytes[i] != 0 { i += 1; }
         if i == end { return Err(Error::Protocol(i)); }
-        if tag == b'C' && i - start == 5 {
-            let mut code = [0u8; 5];
+        if tag == b'C' {
+            if found || i - start != 5 { return Err(Error::Protocol(start)); }
             let mut j = 0usize;
-            while j < 5 {
-                code[j] = bytes[start + j];
-                j += 1;
-            }
-            return Ok(code);
+            while j < 5 { code[j] = bytes[start + j]; j += 1; }
+            found = true;
         }
         i += 1;
     }
-    Err(Error::Protocol(i))
+    if !found || i + 1 != end { return Err(Error::Protocol(i)); }
+    Ok(code)
 }
 
 #[derive(Drop)]
@@ -117,16 +117,21 @@ pub struct Decoder {
     overflow: usize,
     failed: bool,
     code: [u8; 5],
+    diagnostic: core::Option<crate::error::DbError>,
 }
 
 impl Decoder {
+    pub fn as_db_error(&self) -> core::Option<&crate::error::DbError> {
+        match &self.diagnostic { core::Option::Some(d) => core::Option::Some(d), _ => core::Option::None }
+    }
+
     fn begin(phase: Phase) -> Decoder {
         Decoder {
             frame: [0u8; 4096], used: 0, target: 5, phase,
             copy_pending: false, copy_size: 0, binary_columns: 0,
             backend: 0, key: 0, portal: false, streaming: false, row_pending: false, notification_size: 0, parameter_size: 0, count: 0, params: [0u32; 16],
             messages: crate::SimpleQueryMessages::new(), capture: false,
-            rows: Rows::new(), status: 0, startup: false, overflow: 0, failed: false, code: [0u8; 5],
+            rows: Rows::new(), status: 0, startup: false, overflow: 0, failed: false, code: [0u8; 5], diagnostic: core::Option::None,
         }
     }
 
@@ -211,6 +216,7 @@ impl Decoder {
                 Ok(code) => code,
                 Err(error) => return Err(error),
             };
+            self.diagnostic = core::Option::Some(crate::error::DbError::capture(&self.frame, size, &state));
             if let Phase::Auth = self.phase { return Err(Error::Database(state)); }
             if let Phase::Startup = self.phase { return Err(Error::Database(state)); }
             self.failed = true;
