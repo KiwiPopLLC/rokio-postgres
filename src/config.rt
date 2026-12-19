@@ -1,7 +1,7 @@
 //! Bounded startup options for a trusted, local PostgreSQL instance.
 use crate::{Client, Error};
 
-#[derive(Drop)]
+#[derive(Copy, Drop)]
 pub(crate) struct Name {
     pub(crate) bytes: [u8; 64],
     pub(crate) len: usize,
@@ -30,6 +30,7 @@ impl Name {
 pub struct Config {
     port: u16,
     ipv6: bool,
+    directory: Name,
     pub(crate) user: Name,
     pub(crate) dbname: Name,
     pub(crate) application_name: Name,
@@ -42,7 +43,7 @@ impl Config {
         user.set(b"postgres");
         let mut dbname = Name::empty();
         dbname.set(b"postgres");
-        Config { port: 5432, ipv6: false, user, dbname, application_name: Name::empty(), options: Name::empty() }
+        Config { port: 5432, ipv6: false, directory: Name::empty(), user, dbname, application_name: Name::empty(), options: Name::empty() }
     }
 
     pub fn host<const N: usize>(&mut self, host: &[u8; N]) -> Result<(), Error> {
@@ -52,6 +53,20 @@ impl Config {
         Ok(())
     }
 
+    pub fn host_path<const N: usize>(&mut self, path: &[u8; N]) -> Result<(), Error> {
+        if N == 0 || path[0] != 47 { return Err(Error::InvalidConfig(0)); }
+        self.host(path)
+    }
+
+    pub fn get_host_path(&self) -> (&[u8; 64], usize) {
+        (&self.directory.bytes, self.directory.len)
+    }
+
+    pub(crate) fn address(&self) -> crate::transport::Address {
+        crate::transport::Address { tcp: self.endpoint(), directory: self.directory }
+    }
+
+    /// TCP settings only. A configured host path takes priority over TCP.
     pub fn endpoint(&self) -> rokio::net::SocketAddr {
         if self.ipv6 {
             let mut ip = [0u8; 16];
@@ -182,9 +197,15 @@ impl Config {
 }
 
 fn local(config: &mut Config, host: &Name) -> bool {
+    if host.len > 0 && host.bytes[0] == 47 {
+        config.directory = *host;
+        config.ipv6 = false;
+        return true;
+    }
     let v6 = key(&host.bytes, 0, host.len, b"::1");
     if !v6 && !key(&host.bytes, 0, host.len, b"127.0.0.1")
         && !key(&host.bytes, 0, host.len, b"localhost") { return false; }
+    config.directory = Name::empty();
     config.ipv6 = v6;
     true
 }

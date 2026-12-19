@@ -1,6 +1,6 @@
 # rokio-postgres
 
-An experimental asynchronous PostgreSQL client for [Rattle](https://github.com/anthropics/rattle) on [Rokio](https://github.com/KiwiPopLLC/rokio). The API follows [tokio-postgres](https://docs.rs/tokio-postgres/latest/tokio_postgres/) where Rattle's bootstrap core permits it. Each client owns a loopback socket. Awaiting a request drives that connection directly.
+An experimental asynchronous PostgreSQL client for [Rattle](https://github.com/anthropics/rattle) on [Rokio](https://github.com/KiwiPopLLC/rokio). The API follows [tokio-postgres](https://docs.rs/tokio-postgres/latest/tokio_postgres/) where Rattle's bootstrap core permits it. Each client owns a local socket. Awaiting a request drives that connection directly.
 
 ```rattle
 use rokio_postgres::{Client, Error, Params};
@@ -20,7 +20,7 @@ async fn example(port: u16) -> Result<i32, Error> {
 }
 ```
 
-Use a disposable local cluster with trusted local users. The client speaks protocol 3.0 over IPv4 or IPv6 loopback and requires immediate AuthenticationOk. Only use an isolated database configured for this test.
+Use a disposable local cluster with trusted local users. The client speaks protocol 3.0 over a Unix socket or IPv4 or IPv6 loopback and requires immediate AuthenticationOk. Only use an isolated database configured for this test.
 
 ## Supported operations
 
@@ -95,7 +95,7 @@ A pipeline does not make a group of statements atomic.
 - `query_raw` accepts SQL bytes or a prepared statement and returns a `RowStream`. Await `next()` until `MaybeRow::None`, then inspect `rows_affected()`. Use `finish()` to discard the remaining rows and get the count. Check errors when consuming the stream because PostgreSQL can reject the query after the initial write. Dropping an unfinished stream prevents client reuse. `query_typed_raw` accepts SQL bytes and `Params`. `execute_raw` drains the stream and returns the count.
 - For server-side pagination, use `tx.bind(&statement, &params)` and `tx.query_portal(&portal, max_rows)`. PostgreSQL retains the cursor between calls. Use page sizes from 1 to 64, with a smaller size for wide rows. Zero asks PostgreSQL for all remaining rows. Stop on a short page, then call `tx.close_portal(portal)` or end the transaction. To stream an entire page without collecting it, use `query_portal_raw`.
 - `copy_in` and `copy_out` use one trusted COPY statement and stream raw payloads. For input, await `sink.send(&bytes, len)` for each chunk, then await `sink.finish()` for the row count. `sink.abort()` sends CopyFail and returns PostgreSQL's database error after synchronization. For output, await `stream.next(&mut buffer)` until `CopyChunk::Done(count)`. `CopyChunk::Data(len)` gives the number of bytes written. A short buffer returns `Capacity` and preserves the pending chunk for retry. Dropping either stream before synchronization prevents client reuse.
-- Take a `cancel_token()` before borrowing a client or transaction for a long query. Its `cancel_query()` opens a separate loopback socket and requests cancellation. Check the original query result for SQLSTATE 57014. Cancellation can race completion. Dropping a query future does not send a cancellation request. `check_connection()` sends an empty simple query and waits for ReadyForQuery.
+- Take a `cancel_token()` before borrowing a client or transaction for a long query. Its `cancel_query()` opens a separate socket to the same local endpoint and requests cancellation. Check the original query result for SQLSTATE 57014. Cancellation can race completion. Dropping a query future does not send a cancellation request. `check_connection()` sends an empty simple query and waits for ReadyForQuery.
 
 ### Notifications
 
@@ -213,7 +213,7 @@ local fixtures only.
 
 `Row::raw_size_bytes` includes each field's four-byte length and payload. `Error::sql_state` exposes the five-byte database code as `error::SqlState` for comparison with named constants using `equals`. Extension codes round-trip unchanged. `Error::code` remains available.
 
-`Config::from_str` parses local keyword/value pairs with ASCII whitespace, single quotes and backslash escapes. It accepts one optional loopback host, one port, user, dbname, application_name, options and `sslmode=disable`. Values must occupy 1 to 63 bytes. Unknown keys and multiple endpoints return `InvalidConfig` with the byte offset.
+`Config::from_str` parses local keyword/value pairs with ASCII whitespace, single quotes and backslash escapes. It accepts one optional local host, one port, user, dbname, application_name, options and `sslmode=disable`. Values must occupy 1 to 63 bytes. Unknown keys and multiple endpoints return `InvalidConfig` with the byte offset.
 
 ### Server parameters
 
@@ -300,9 +300,22 @@ early leaves this client unavailable for reuse. See the
 `postgresql://postgres@localhost:5432/postgres?application_name=job%20runner`.
 The local client maps localhost directly to 127.0.0.1. With an IPv6-capable
 Rokio checkout, use `postgresql://postgres@[::1]:5432/postgres`,
-`host=::1` or `config.host(b"::1")` to select IPv6. The only accepted host
-spellings are `localhost`, `127.0.0.1` and `::1`. The resolved address from
-`config.endpoint()` is also used for cancellation.
+`host=::1` or `config.host(b"::1")` to select IPv6. The only accepted TCP host
+spellings are `localhost`, `127.0.0.1` and `::1`. Use `config.endpoint()`
+for TCP settings. A nonempty `config.get_host_path()` takes priority.
+
+For Unix-domain sockets, use `config.host_path(b"/run/postgresql")`,
+`host=/run/postgresql` or `postgresql:///postgres?host=%2Frun%2Fpostgresql`.
+Supply a trusted absolute directory of at most 63 bytes. The client joins
+it with `.s.PGSQL.` and the decimal port for both sessions and cancellation.
+It does not fall back to TCP. Prepared statements and portals also check
+the directory. Relative paths and multiple endpoints are unsupported.
+These builds require Rokio with `SocketAddr::from_pathname_prefix`.
+
+To test Unix sockets, run the binary in the server's filesystem namespace
+with `u5432` on standard input. This mode uses `/run/postgresql`, checks
+that PostgreSQL reports a null client IP, pages through a cursor, cancels
+a query and reuses the connection. Replace 5432 with the server port.
 
 To exercise IPv6, give the test binary `v5432` on standard input, replacing
 5432 with the disposable server's IPv6 loopback port. This mode checks the
@@ -314,7 +327,7 @@ the database. A query can supply any supported keyword. Repeated scalar
 settings use the last value. Multiple hosts or ports are rejected.
 
 URL components use percent escapes. A plus sign stays literal. Port
-numbers use plain decimal digits. Passwords, non-loopback hosts, TLS
+numbers use plain decimal digits. Passwords, remote TCP hosts, TLS
 requirements, fragments, raw whitespace, malformed escapes and decoded
 NUL bytes return `InvalidConfig` with an input offset. This remains a
 trusted local client. See [URL cases](tests/wire.rt) and the

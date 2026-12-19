@@ -1,0 +1,71 @@
+//! Trusted local transport shared by sessions and out-of-band cancellation.
+use crate::config::Name;
+use rokio::net::{SocketAddr, TcpStream, UnixStream};
+use rokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[derive(Copy, Drop)]
+pub(crate) struct Address {
+    pub(crate) tcp: SocketAddr,
+    pub(crate) directory: Name,
+}
+
+impl Address {
+    pub(crate) fn same(&self, other: &Address) -> bool {
+        if self.tcp.port() != other.tcp.port() || self.tcp.is_ipv6() != other.tcp.is_ipv6()
+            || self.directory.len != other.directory.len { return false; }
+        let mut i = 0usize;
+        while i < self.directory.len {
+            if self.directory.bytes[i] != other.directory.bytes[i] { return false; }
+            i += 1;
+        }
+        true
+    }
+
+    fn path(&self) -> Result<rokio::net::unix::SocketAddr, isize> {
+        // At most 63 directory bytes, a slash, nine prefix bytes and five digits.
+        let mut path = [0u8; 78];
+        let mut n = self.directory.len;
+        if n == 0 || n > 63 { return Err(-22); }
+        let mut i = 0usize;
+        while i < n { path[i] = self.directory.bytes[i]; i += 1; }
+        if path[n - 1] != 47 { path[n] = 47; n += 1; }
+        i = 0;
+        while i < 9 { path[n] = b".s.PGSQL."[i]; i += 1; n += 1; }
+        let port = self.tcp.port();
+        let mut divisor = 10000u16;
+        while divisor > 1 && divisor > port { divisor = divisor / 10; }
+        while divisor != 0 {
+            path[n] = 48 + ((port / divisor) % 10) as u8;
+            n += 1;
+            divisor = divisor / 10;
+        }
+        rokio::net::unix::SocketAddr::from_pathname_prefix(&path, n)
+    }
+
+    pub(crate) async fn connect(&self) -> Result<Stream, isize> {
+        if self.directory.len == 0 {
+            return match TcpStream::connect(self.tcp).await { Ok(s) => Ok(Stream::Tcp(s)), Err(e) => Err(e) };
+        }
+        let addr = match self.path() { Ok(v) => v, Err(e) => return Err(e) };
+        match UnixStream::connect_addr(&addr).await { Ok(s) => Ok(Stream::Unix(s)), Err(e) => Err(e) }
+    }
+}
+
+#[derive(Drop)]
+pub(crate) enum Stream { Tcp(TcpStream), Unix(UnixStream) }
+
+impl Stream {
+    pub(crate) async fn read<const N: usize>(&mut self, buf: &mut [u8; N]) -> Result<usize, isize> {
+        match self {
+            Stream::Tcp(s) => s.read(buf).await,
+            Stream::Unix(s) => s.read(buf).await,
+        }
+    }
+
+    pub(crate) async fn write_all<const N: usize>(&mut self, buf: &[u8; N], len: usize) -> Result<(), isize> {
+        match self {
+            Stream::Tcp(s) => s.write_all(buf, len).await,
+            Stream::Unix(s) => s.write_all(buf, len).await,
+        }
+    }
+}

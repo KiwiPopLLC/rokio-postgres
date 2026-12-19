@@ -200,6 +200,19 @@ fn urls() -> u8 {
         Err(Error::InvalidConfig(25)) => {}, _ => return 160,
     }
     match Config::from_str(b"postgres:///a%00") { Err(Error::InvalidConfig(13)) => {}, _ => return 161 }
+    let mut local = match Config::from_str(b"postgresql://%2Fvar%2Flib%2Fpostgresql:5433/database") {
+        Ok(v) => v, _ => return 185,
+    };
+    if local.get_host_path().1 != 19 || local.get_port() != 5433 { return 186; }
+    if let Ok(_) = local.host_path(b"relative") { return 187; }
+    if local.get_host_path().1 != 19 { return 188; }
+    if let Err(_) = local.host(b"::1") { return 189; }
+    if local.get_host_path().1 != 0 || !local.endpoint().is_ipv6() { return 190; }
+    if let Err(_) = local.host_path(b"/tmp/") { return 191; }
+    if local.get_host_path().1 != 5 { return 192; }
+    match Config::from_str(b"host='/tmp/socket dir'") {
+        Ok(v) => if v.get_host_path().1 != 15 { return 193; }, _ => return 194,
+    }
     let mut v6 = match Config::from_str(b"postgresql://[::1]:5433/database") {
         Ok(v) => v, _ => return 171,
     };

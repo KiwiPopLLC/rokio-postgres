@@ -54,9 +54,13 @@ async fn slow(client: &mut Client) -> u8 {
     match client.check_connection().await { Ok(()) => 0, Err(_) => 214 }
 }
 
-pub fn run(port: u16, ipv6: bool) -> u8 {
+pub fn run(port: u16, transport: u8) -> u8 {
     let mut config = rokio_postgres::Config::new();
-    if ipv6 {
+    if transport == b'u' {
+        config = match rokio_postgres::Config::from_str(b"postgresql:///postgres?host=%2Frun%2Fpostgresql") {
+            Ok(c) => c, _ => return 221,
+        };
+    } else if transport == b'v' {
         config = match rokio_postgres::Config::from_str(b"postgresql://postgres@[::1]/postgres") {
             Ok(c) => c, _ => return 218,
         };
@@ -65,7 +69,12 @@ pub fn run(port: u16, ipv6: bool) -> u8 {
     let mut client = match rokio::block_on(config.connect()) {
         Ok(Ok(c)) => c, _ => return 215,
     };
-    if ipv6 {
+    if transport == b'u' {
+        let params = Params::new();
+        match rokio::block_on(client.query(b"SELECT 1::int4 WHERE inet_client_addr() IS NULL", &params)) {
+            Ok(Ok(rows)) => if rows.len() != 1 { return 222; }, _ => return 223,
+        }
+    } else if transport == b'v' {
         let params = Params::new();
         match rokio::block_on(client.query(b"SELECT 1::int4 WHERE inet_client_addr() = inet '::1'", &params)) {
             Ok(Ok(rows)) => if rows.len() != 1 { return 219; }, _ => return 220,
