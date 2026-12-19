@@ -1,4 +1,5 @@
 //! PostgreSQL protocol 3.0 out-of-band query cancellation.
+use rokio::io::AsyncReadExt;
 use crate::{Error, packet::Packet};
 
 

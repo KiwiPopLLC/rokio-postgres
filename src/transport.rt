@@ -1,7 +1,7 @@
 //! Trusted local transport shared by sessions and out-of-band cancellation.
 use crate::config::Name;
 use rokio::net::{SocketAddr, TcpStream, UnixStream};
-use rokio::io::{AsyncReadExt, AsyncWriteExt};
+use rokio::io::{AsyncRead, AsyncWriteExt};
 
 #[derive(Copy, Drop)]
 pub(crate) struct Address {
@@ -68,14 +68,17 @@ impl Address {
 #[derive(Drop)]
 pub(crate) enum Stream { Tcp(TcpStream), Unix(UnixStream) }
 
-impl Stream {
-    pub(crate) async fn read<const N: usize>(&mut self, buf: &mut [u8; N]) -> Result<usize, isize> {
+impl AsyncRead for Stream {
+    fn poll_read<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N])
+        -> Poll<Result<usize, isize>> {
         match self {
-            Stream::Tcp(s) => s.read(buf).await,
-            Stream::Unix(s) => s.read(buf).await,
+            Stream::Tcp(s) => s.poll_read(cx, buf),
+            Stream::Unix(s) => s.poll_read(cx, buf),
         }
     }
+}
 
+impl Stream {
     pub(crate) async fn write_all<const N: usize>(&mut self, buf: &[u8; N], len: usize) -> Result<(), isize> {
         match self {
             Stream::Tcp(s) => s.write_all(buf, len).await,

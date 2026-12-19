@@ -1,4 +1,5 @@
 //! Single exchanges and ordered pipelines on exclusively borrowed streams.
+use rokio::io::AsyncRead;
 mod diagnostics;
 pub mod error;
 pub use error::SqlState;
@@ -6,7 +7,7 @@ pub mod pipeline;
 pub use pipeline::{Pipeline, PipelineResponses};
 pub mod config;
 pub mod notification;
-pub use notification::{Notification, AsyncMessage};
+pub use notification::{Connection, Notification, AsyncMessage};
 use notification::Inbox;
 pub mod copy;
 pub mod binary_copy;
@@ -386,52 +387,78 @@ impl Client {
         self.read_response(false).await
     }
 
-    async fn read_response(&mut self, more: bool) -> Result<bool, Error> {
-        loop {
-            if self.read_pos == self.read_len {
-                let n = match self.stream.read(&mut self.read_buf).await {
-                    Ok(n) => n,
-                    Err(code) => return Err(Error::Io(code)),
-                };
-                if n == 0 { return Err(Error::Eof(self.decoder.partial_len())); }
-                self.read_pos = 0;
-                self.read_len = n;
-            }
-            while self.read_pos < self.read_len {
-                let byte = self.read_buf[self.read_pos];
-                self.read_pos += 1;
-                match self.decoder.push(byte) {
-                    Ok(true) => {
-                        // A later pipelined response may already be in read_buf.
-                        // After the final Sync, only asynchronous tags are valid.
-                        if !more && self.read_pos != self.read_len {
-                            let tag = self.read_buf[self.read_pos];
-                            if tag != b'A' && tag != b'N' && tag != b'S' { return Err(Error::Protocol(0)); }
-                        }
-                        self.synchronized();
-                        return match self.decoder.check() {
-                            Ok(_) => Ok(false),
-                            Err(e) => Err(e),
-                        };
+    fn read_response(&mut self, more: bool) -> ReadResponse<'_> {
+        ReadResponse { client: self, more }
+    }
+
+    // Return None only when the next step needs another socket read.
+    fn consume_buffer(&mut self, more: bool) -> Result<core::Option<bool>, Error> {
+        while self.read_pos < self.read_len {
+            let byte = self.read_buf[self.read_pos];
+            self.read_pos += 1;
+            match self.decoder.push(byte) {
+                Ok(true) => {
+                    // A later pipelined response may already be in read_buf.
+                    // After the final Sync, only asynchronous tags are valid.
+                    if !more && self.read_pos != self.read_len {
+                        let tag = self.read_buf[self.read_pos];
+                        if tag != b'A' && tag != b'N' && tag != b'S' { return Err(Error::Protocol(0)); }
                     }
-                    Ok(false) => {
-                        if let Err(e) = self.decoder.store_parameter(&mut self.parameters) { return Err(e); }
-                        if self.decoder.has_message() {
-                            if let Err(e) = self.decoder.enqueue(&mut self.inbox) { return Err(e); }
-                        }
-                        // A complete idle ParameterStatus also ends this read.
-                        // A subsequent query can now replace the decoder.
-                        if self.decoder.is_waiting() && self.decoder.partial_len() == 0 {
-                            return Ok(true);
-                        }
-                        if self.decoder.event_pending() { return Ok(true); }
-                    }
-                    Err(e) => return Err(e),
+                    self.synchronized();
+                    return match self.decoder.check() {
+                        Ok(_) => Ok(core::Option::Some(false)),
+                        Err(e) => Err(e),
+                    };
                 }
+                Ok(false) => {
+                    if let Err(e) = self.decoder.store_parameter(&mut self.parameters) { return Err(e); }
+                    if self.decoder.has_message() {
+                        if let Err(e) = self.decoder.enqueue(&mut self.inbox) { return Err(e); }
+                    }
+                    // A complete idle ParameterStatus also ends this read.
+                    // A subsequent query can now replace the decoder.
+                    if self.decoder.is_waiting() && self.decoder.partial_len() == 0 {
+                        return Ok(core::Option::Some(true));
+                    }
+                    if self.decoder.event_pending() { return Ok(core::Option::Some(true)); }
+                }
+                Err(e) => return Err(e),
             }
-            rokio::task::yield_now().await;
+        }
+        Ok(core::Option::None)
+    }
+
+    fn poll_response(&mut self, cx: &mut Context<'_>, more: bool) -> Poll<Result<bool, Error>> {
+        if self.read_pos == self.read_len {
+            let n = match self.stream.poll_read(cx, &mut self.read_buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(n)) => n,
+                Poll::Ready(Err(code)) => return Poll::Ready(Err(Error::Io(code))),
+            };
+            if n == 0 { return Poll::Ready(Err(Error::Eof(self.decoder.partial_len()))); }
+            self.read_pos = 0;
+            self.read_len = n;
+        }
+        match self.consume_buffer(more) {
+            Err(e) => Poll::Ready(Err(e)),
+            Ok(core::Option::Some(event)) => Poll::Ready(Ok(event)),
+            Ok(core::Option::None) => {
+                // Preserve the old fairness point after each 128-byte chunk.
+                cx.wake_by_ref();
+                Poll::Pending
+            }
         }
     }
+}
+
+struct ReadResponse<'a> { client: &'a mut Client, more: bool }
+impl<'a> Drop for ReadResponse<'a> { fn drop(&mut self) {} }
+impl<'a> Future for ReadResponse<'a> {
+    type Output = Result<bool, Error>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.client.poll_response(cx, self.more)
+    }
+    fn finish(pin self) {}
 }
 
 impl Client {

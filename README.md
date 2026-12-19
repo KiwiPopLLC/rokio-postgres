@@ -221,8 +221,7 @@ local fixtures only.
 value received in a PostgreSQL ParameterStatus message. It returns
 `Ok(Some(len))` for a reported value and `Ok(None)` for an unknown name.
 A short destination returns `Error::Capacity` without copying a prefix.
-This is the equivalent of tokio-postgres's `Connection::parameter` on
-the client that owns the connection. Updates are processed as messages
+The borrowed `Connection::parameter` reads the same cache. Updates are processed as messages
 are read. The cache holds 4096 bytes of names and values including both
 terminators per pair. Replacing a value reclaims its storage.
 
@@ -465,7 +464,23 @@ buffered messages and returns `NoNotification` if there are none.
 Notification-only reads leave queued notices in order. Notices never
 replace the query's error diagnostic.
 
-Notice collection defaults to off. When enabled, notices share the
+Use `client.connection().await` to borrow the idle session for manual
+polling. This rolls back an abandoned transaction first.
+`connection.poll_message(cx)` returns
+`Poll<Option<Result<AsyncMessage, Error>>>`. It drains queued messages
+before reading the socket, applies parameter updates and parks on read
+readiness. `connection.next_message().await` drives the same poller.
+Polling captures new idle notices even when query notice collection is
+off. Previously discarded notices cannot be recovered.
+
+The connection borrows the client exclusively. Drop it before submitting
+a query. Dropping a pending message future or the connection view leaves
+partial frames on the client. Socket EOF returns `Some(Err(Eof(n)))`
+with the partial frame length. Errors are terminal and a subsequent poll
+returns `None`. There is no independent connection task or concurrent
+query submission through this view.
+
+Query notice collection defaults to off. When enabled, notices share the
 4096-byte queue with notifications. Drain both regularly. Overflow is
 a terminal capacity error. Disabling collection leaves existing messages
 available. See [the notice and fragmented-read tests](tests/notify.rt).
