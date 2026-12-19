@@ -203,3 +203,22 @@ impl<T: FromSql> FromSql for core::Option<T> {
         }
     }
 }
+
+/// OID used when there is no value to encode.
+pub trait SqlType { fn oid() -> u32; }
+impl SqlType for bool { fn oid() -> u32 { BOOL } }
+impl SqlType for i16 { fn oid() -> u32 { INT2 } }
+impl SqlType for i32 { fn oid() -> u32 { INT4 } }
+impl SqlType for i64 { fn oid() -> u32 { INT8 } }
+impl SqlType for u32 { fn oid() -> u32 { OID } }
+impl SqlType for f32 { fn oid() -> u32 { FLOAT4 } }
+impl SqlType for f64 { fn oid() -> u32 { FLOAT8 } }
+
+impl<T: ToSql + SqlType> ToSql for core::Option<T> {
+    fn to_sql(&self, params: &mut Params) -> Result<(), Error> {
+        match self {
+            core::Option::Some(v) => v.to_sql(params),
+            core::Option::None => params.null(T::oid()),
+        }
+    }
+}

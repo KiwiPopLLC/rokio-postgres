@@ -208,3 +208,5 @@ rattle build --unproved --crate-name app --output ./test-app \
 
 A successful test exits with zero. This build skips proofs. Use trusted
 local fixtures only.
+
+`Params::push` accepts `Option<T>` for the built-in binary scalar types. `None` binds a typed SQL NULL using `SqlType::oid`, even when the SQL supplies no cast.
