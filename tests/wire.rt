@@ -96,6 +96,8 @@ fn failures() -> u8 {
 }
 
 pub fn check() -> u8 {
+    let options = socket_settings();
+    if options != 0 { return options; }
     let status = diagnostics();
     if status != 0 { return status; }
     let code = packets();
@@ -255,5 +257,39 @@ fn urls() -> u8 {
     if let Ok(_) = Config::from_str(b"postgres:///bad%2") { return 168; }
     if let Ok(_) = Config::from_str(b"postgres:///bad%x1") { return 169; }
     if let Ok(_) = Config::from_str(b"postgres://127.0.0.1,localhost/db") { return 170; }
+    0
+}
+
+fn socket_settings() -> u8 {
+    use rokio_postgres::Config;
+    use core::Option::Some;
+    let d = Config::new();
+    if !d.get_keepalives() || d.get_keepalives_idle().as_secs() != 7200 { return 160; }
+    if let Some(_) = d.get_tcp_user_timeout() { return 161; }
+    let c = match Config::from_str(b"connect_timeout=2 tcp_user_timeout=1500 keepalives=2 keepalives_idle=30 keepalives_interval=5 keepalives_retries=4") {
+        Ok(v) => v, _ => return 162,
+    };
+    if !c.get_keepalives() || c.get_keepalives_idle().as_secs() != 30 { return 163; }
+    match c.get_connect_timeout() { Some(t) => if t.as_secs() != 2 { return 164; }, _ => return 165 }
+    match c.get_tcp_user_timeout() { Some(t) => if t.as_millis() != 1500 { return 166; }, _ => return 167 }
+    match c.get_keepalives_interval() { Some(t) => if t.as_secs() != 5 { return 168; }, _ => return 169 }
+    match c.get_keepalives_retries() { Some(4) => {}, _ => return 170 }
+    let url = match Config::from_str(b"postgres://localhost/postgres?keepalives=0&connect_timeout=3&connect_timeout=0") {
+        Ok(v) => v, _ => return 171,
+    };
+    if url.get_keepalives() { return 172; }
+    match url.get_connect_timeout() { Some(t) => if t.as_secs() != 3 { return 173; }, _ => return 174 }
+    let zero = match Config::from_str(b"connect_timeout=-1 keepalives_idle=0 keepalives_interval=0 tcp_user_timeout=-2 keepalives_retries=0") {
+        Ok(v) => v, _ => return 175,
+    };
+    if let Some(_) = zero.get_connect_timeout() { return 176; }
+    if let Some(_) = zero.get_tcp_user_timeout() { return 177; }
+    if let Some(_) = zero.get_keepalives_interval() { return 178; }
+    if zero.get_keepalives_idle().as_secs() != 7200 { return 179; }
+    match zero.get_keepalives_retries() { Some(0) => {}, _ => return 180 }
+    if let Ok(_) = Config::from_str(b"keepalives=-1") { return 181; }
+    if let Ok(_) = Config::from_str(b"keepalives_retries=4294967296") { return 182; }
+    if let Ok(_) = Config::from_str(b"connect_timeout=9223372036854775808") { return 183; }
+    if let Ok(_) = Config::from_str(b"postgres:///test?keepalives_idle=bad") { return 184; }
     0
 }

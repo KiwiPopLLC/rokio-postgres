@@ -379,3 +379,23 @@ and schema errors to the same JsonData variant.
 Build the additional manifest and run without input for offline checks,
 or supply a temporary trusted loopback PostgreSQL port on stdin to also
 exercise prepared parameter binding, typed reads, NULLs and error recovery.
+
+### Connection and TCP options
+
+Both keyword strings and URLs accept `connect_timeout`, `tcp_user_timeout`,
+`keepalives`, `keepalives_idle`, `keepalives_interval` and
+`keepalives_retries`. For example, `connect_timeout=3 tcp_user_timeout=1500
+keepalives_idle=30 keepalives_interval=5 keepalives_retries=4` sets a
+three-second connection deadline and a 1500 ms TCP user timeout.
+Other durations use seconds. Nonpositive duration values in strings leave
+previous settings intact. Zero disables keepalives, any positive integer
+enables them. Retries are an unsigned count.
+
+The corresponding Config setters take Rokio Duration, bool or u32.
+The get_ methods return copies. Durations saturate at Rokio's maximum
+nanosecond count. The connection deadline applies only to socket setup
+and returns `Error::Io(-110)` on expiry. TCP streams enable NODELAY and
+default to keepalives with a two-hour idle period. Explicit Linux socket
+settings outside kernel limits return IO errors during connection.
+Unix sockets ignore TCP options. Cancellation sockets share the settings.
+See [parser cases](tests/wire.rt) and [transport checks](tests/portal.rt).

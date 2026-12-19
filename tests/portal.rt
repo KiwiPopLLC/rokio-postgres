@@ -66,6 +66,17 @@ pub fn run(port: u16, transport: u8) -> u8 {
         };
     }
     config.port(port);
+    use rokio::time::Duration;
+    config.connect_timeout(Duration::from_secs(3));
+    config.tcp_user_timeout(Duration::from_millis(1500));
+    config.keepalives_idle(Duration::from_secs(30));
+    config.keepalives_interval(Duration::from_secs(5));
+    config.keepalives_retries(0);
+    if transport == 0 {
+        // Linux rejects zero probes. Disabling keepalives bypasses this setting.
+        match rokio::block_on(config.connect()) { Ok(Err(Error::Io(-22))) => {}, _ => return 224 }
+        config.keepalives(false);
+    } else if transport == b'v' { config.keepalives_retries(4); }
     let mut client = match rokio::block_on(config.connect()) {
         Ok(Ok(c)) => c, _ => return 215,
     };

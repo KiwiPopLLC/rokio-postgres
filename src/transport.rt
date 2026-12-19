@@ -6,6 +6,7 @@ use rokio::io::{AsyncReadExt, AsyncWriteExt};
 #[derive(Copy, Drop)]
 pub(crate) struct Address {
     pub(crate) tcp: SocketAddr,
+    pub(crate) settings: crate::config::SocketSettings,
     pub(crate) directory: Name,
 }
 
@@ -43,6 +44,19 @@ impl Address {
     }
 
     pub(crate) async fn connect(&self) -> Result<Stream, isize> {
+        let result = match self.settings.deadline() {
+            core::Option::Some(d) => match rokio::time::timeout(d, self.open()).await {
+                Ok(result) => result, Err(_) => return Err(-110),
+            },
+            core::Option::None => self.open().await,
+        };
+        if let Ok(Stream::Tcp(s)) = &result {
+            if let Err(e) = self.settings.apply(s) { return Err(e); }
+        }
+        result
+    }
+
+    async fn open(&self) -> Result<Stream, isize> {
         if self.directory.len == 0 {
             return match TcpStream::connect(self.tcp).await { Ok(s) => Ok(Stream::Tcp(s)), Err(e) => Err(e) };
         }

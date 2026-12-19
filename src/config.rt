@@ -28,6 +28,7 @@ impl Name {
 
 #[derive(Drop)]
 pub struct Config {
+    settings: SocketSettings,
     port: u16,
     ipv6: bool,
     directory: Name,
@@ -43,7 +44,7 @@ impl Config {
         user.set(b"postgres");
         let mut dbname = Name::empty();
         dbname.set(b"postgres");
-        Config { port: 5432, ipv6: false, directory: Name::empty(), user, dbname, application_name: Name::empty(), options: Name::empty() }
+        Config { settings: SocketSettings::new(), port: 5432, ipv6: false, directory: Name::empty(), user, dbname, application_name: Name::empty(), options: Name::empty() }
     }
 
     pub fn host<const N: usize>(&mut self, host: &[u8; N]) -> Result<(), Error> {
@@ -63,7 +64,7 @@ impl Config {
     }
 
     pub(crate) fn address(&self) -> crate::transport::Address {
-        crate::transport::Address { tcp: self.endpoint(), directory: self.directory }
+        crate::transport::Address { tcp: self.endpoint(), directory: self.directory, settings: self.settings }
     }
 
     /// TCP settings only. A configured host path takes priority over TCP.
@@ -191,6 +192,7 @@ impl Config {
                 if !local(&mut config, &value) { return Err(Error::InvalidConfig(first)); }
             }
             else if key(s, start, end, b"sslmode") && key(&value.bytes, 0, value.len, b"disable") {}
+            else if config.socket_option(s, start, end, &value) {}
             else { return Err(Error::InvalidConfig(start)); }
         }
     }
@@ -331,7 +333,110 @@ fn uri<const N: usize>(s: &[u8; N], start: usize) -> Result<Config, Error> {
         else if key(&name.bytes, 0, name.len, b"application_name") { config.application_name = value; }
         else if key(&name.bytes, 0, name.len, b"options") { config.options = value; }
         else if key(&name.bytes, 0, name.len, b"sslmode") && key(&value.bytes, 0, value.len, b"disable") {}
+        else if config.socket_option(&name.bytes, 0, name.len, &value) {}
         else { return Err(Error::InvalidConfig(first)); }
     }
     Ok(config)
+}
+
+use rokio::time::Duration;
+use core::Option;
+use core::Option::{Some, None};
+
+// Duration reserves u64::MAX. Store nanos so the connection settings
+// can be copied into out-of-band cancellation tokens.
+const UNSET: u64 = 18446744073709551615;
+
+#[derive(Copy, Drop)]
+pub(crate) struct SocketSettings {
+    connect: u64, user: u64, enabled: bool, idle: u64, interval: u64, retries: u64,
+}
+
+fn nanos(d: Duration) -> u64 {
+    if d.as_nanos() == UNSET { UNSET - 1 } else { d.as_nanos() }
+}
+
+fn duration(n: u64) -> Option<Duration> {
+    if n == UNSET { None } else { Some(Duration::from_nanos(n)) }
+}
+
+impl SocketSettings {
+    fn new() -> Self {
+        SocketSettings { connect: UNSET, user: UNSET, enabled: true,
+            idle: 7200000000000, interval: UNSET, retries: UNSET }
+    }
+
+    pub(crate) fn deadline(&self) -> Option<Duration> { duration(self.connect) }
+
+    pub(crate) fn apply(&self, stream: &rokio::net::TcpStream) -> Result<(), isize> {
+        if let Err(e) = stream.set_nodelay(true) { return Err(e); }
+        if let Some(d) = duration(self.user) {
+            if d.as_millis() > 2147483647 { return Err(-22); }
+            if let Err(e) = stream.set_user_timeout(d.as_millis() as u32) { return Err(e); }
+        }
+        if !self.enabled { return Ok(()); }
+        if let Err(e) = stream.set_keepalive(true) { return Err(e); }
+        let idle = Duration::from_nanos(self.idle).as_secs();
+        if idle > 2147483647 { return Err(-22); }
+        if let Err(e) = stream.set_keepidle(idle as u32) { return Err(e); }
+        if let Some(d) = duration(self.interval) {
+            if d.as_secs() > 2147483647 { return Err(-22); }
+            if let Err(e) = stream.set_keepintvl(d.as_secs() as u32) { return Err(e); }
+        }
+        if self.retries != UNSET { return stream.set_keepcnt(self.retries as u32); }
+        Ok(())
+    }
+}
+
+impl Config {
+    pub fn connect_timeout(&mut self, d: Duration) { self.settings.connect = nanos(d); }
+    pub fn get_connect_timeout(&self) -> Option<Duration> { self.settings.deadline() }
+    pub fn tcp_user_timeout(&mut self, d: Duration) { self.settings.user = nanos(d); }
+    pub fn get_tcp_user_timeout(&self) -> Option<Duration> { duration(self.settings.user) }
+    pub fn keepalives(&mut self, yes: bool) { self.settings.enabled = yes; }
+    pub fn get_keepalives(&self) -> bool { self.settings.enabled }
+    pub fn keepalives_idle(&mut self, d: Duration) { self.settings.idle = nanos(d); }
+    pub fn get_keepalives_idle(&self) -> Duration { Duration::from_nanos(self.settings.idle) }
+    pub fn keepalives_interval(&mut self, d: Duration) { self.settings.interval = nanos(d); }
+    pub fn get_keepalives_interval(&self) -> Option<Duration> { duration(self.settings.interval) }
+    pub fn keepalives_retries(&mut self, n: u32) { self.settings.retries = n as u64; }
+    pub fn get_keepalives_retries(&self) -> Option<u32> {
+        if self.settings.retries == UNSET { None } else { Some(self.settings.retries as u32) }
+    }
+
+    fn socket_option<const N: usize>(&mut self, s: &[u8; N], a: usize, b: usize, value: &Name) -> bool {
+        let enabled = key(s, a, b, b"keepalives");
+        let retries = key(s, a, b, b"keepalives_retries");
+        let connect = key(s, a, b, b"connect_timeout");
+        let user = key(s, a, b, b"tcp_user_timeout");
+        let idle = key(s, a, b, b"keepalives_idle");
+        if !enabled && !retries && !connect && !user && !idle && !key(s, a, b, b"keepalives_interval") {
+            return false;
+        }
+        if value.len == 0 { return false; }
+        let negative = value.bytes[0] == b'-';
+        if negative && (enabled || retries) { return false; }
+        let mut i = if negative || value.bytes[0] == b'+' { 1usize } else { 0usize };
+        if i == value.len { return false; }
+        let limit = if enabled { UNSET } else if retries { 4294967295u64 }
+            else if negative { 9223372036854775808u64 } else { 9223372036854775807u64 };
+        let mut n = 0u64;
+        while i < value.len {
+            let byte = value.bytes[i];
+            if byte < 48 || byte > 57 { return false; }
+            let digit = (byte - 48) as u64;
+            if n > (limit - digit) / 10 { return false; }
+            n = n * 10 + digit;
+            i += 1;
+        }
+        if enabled { self.keepalives(n != 0); }
+        else if retries { self.keepalives_retries(n as u32); }
+        else if !negative && n > 0 {
+            if connect { self.connect_timeout(Duration::from_secs(n)); }
+            else if user { self.tcp_user_timeout(Duration::from_millis(n)); }
+            else if idle { self.keepalives_idle(Duration::from_secs(n)); }
+            else { self.keepalives_interval(Duration::from_secs(n)); }
+        }
+        true
+    }
 }
