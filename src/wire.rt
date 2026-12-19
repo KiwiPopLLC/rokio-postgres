@@ -24,6 +24,8 @@ pub enum Error {
     Null(usize),
     TransactionAborted,
     InvalidConfig(usize),
+    JsonVersion(u8),
+    JsonData(usize),
 }
 
 impl Error {

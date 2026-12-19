@@ -11,6 +11,8 @@ pub const OID: u32 = 26;
 pub const FLOAT4: u32 = 700;
 pub const FLOAT8: u32 = 701;
 pub const VARCHAR: u32 = 1043;
+pub const JSON: u32 = 114;
+pub const JSONB: u32 = 3802;
 
 pub trait ToSql {
     fn to_sql(&self, params: &mut Params) -> Result<(), Error>;

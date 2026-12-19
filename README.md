@@ -348,3 +348,34 @@ count result, with `column_iter()` for traversal. Binary COPY rows lack
 a RowDescription, so their names are empty, origins are absent and
 modifiers default to -1. See [the live metadata tests](tests/prepared.rt)
 and [the fragmented response test](tests/wire.rt).
+
+### Typed JSON and JSONB
+
+The optional `rokio_postgres_json` crate in [crates-json](crates-json)
+depends on sibling Ravel and Ravel JSON checkouts. The base client remains
+independent. Like rust-postgres's serde_json integration, `Json<T>` accepts
+both PostgreSQL JSON and version 1 JSONB in binary results.
+
+```rust
+let value = Json(Item { id: 42, ok: true });
+let mut params = Params::new();
+if let Err(e) = params.push(&value) { return Err(e); }
+if let Err(e) = value.to_sql_as(JSON, &mut params) { return Err(e); }
+```
+
+Use explicit Result handling as in [the compiled test](tests/json.rt).
+Rokio Postgres chooses parameter types before binding. The first parameter
+defaults to JSONB (3802), the second explicitly selects JSON (114).
+Read with `row.try_get::<Json<Item>>(0)`. An outer Option represents SQL
+NULL. An Option inside Json represents a JSON null.
+
+The shared parameter arena holds 2048 bytes including four length bytes
+per parameter and the JSONB version byte where applicable. Decoding uses
+a 256-node document with 4096 payload bytes, subject to the row limit.
+JsonVersion retains the unexpected version and JsonData reports an offset
+within the JSON text, excluding the version byte. The adapter maps syntax
+and schema errors to the same JsonData variant.
+
+Build the additional manifest and run without input for offline checks,
+or supply a temporary trusted loopback PostgreSQL port on stdin to also
+exercise prepared parameter binding, typed reads, NULLs and error recovery.
