@@ -130,6 +130,21 @@ async fn application_name(client: &mut Client) -> u8 {
         Ok(row) => row, Err(_) => return 106,
     };
     match row.boolean(0) { Ok(true) => {} _ => return 107, }
+    let mut buf = [0u8; 32];
+    match client.parameter(b"application_name", &mut buf) {
+        Ok(core::Option::Some(11)) => if buf[0] != b'r' { return 215; }, _ => return 216,
+    }
+    match client.parameter(b"unknown", &mut buf) { Ok(core::Option::None) => {}, _ => return 217 }
+    match client.parameter(b"application_name", &mut [0u8; 1]) {
+        Err(Error::Capacity(1)) => {}, _ => return 218,
+    }
+    if let Err(_) = client.batch_execute(b"SET application_name = 'new'").await { return 219; }
+    match client.parameter(b"application_name", &mut buf) {
+        Ok(core::Option::Some(3)) => if buf[0] != b'n' || buf[2] != b'w' { return 220; }, _ => return 221,
+    }
+    match client.parameter(b"server_version", &mut buf) {
+        Ok(core::Option::Some(n)) => if n == 0 { return 222; }, _ => return 223,
+    }
     0
 }
 

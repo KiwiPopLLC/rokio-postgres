@@ -29,6 +29,7 @@ pub mod transaction;
 pub mod transaction_builder;
 pub use transaction_builder::{TransactionBuilder, IsolationLevel};
 mod packet;
+mod parameters;
 pub use config::Config;
 pub use row::{Row, Rows, MaybeRow};
 pub use types::Params;
@@ -61,6 +62,7 @@ pub struct Client {
     lengths: [usize; 16],
     cleanup: Packet,
     inbox: Inbox,
+    parameters: parameters::Parameters,
     read_buf: [u8; 128],
     read_pos: usize,
     read_len: usize,
@@ -73,6 +75,7 @@ pub async fn connect(config: &Config) -> Result<Client, Error> {
         Err(code) => return Err(Error::Io(code)),
     };
     let mut client = Client {
+        parameters: parameters::Parameters::new(),
         inbox: Inbox::new(), read_buf: [0u8; 128], read_pos: 0, read_len: 0,
         stream, outbox: Packet::startup(config), decoder: Decoder::startup(),
         ready: true, status: 0, depth: 0, savepoints: [[0u8; 64]; 16],
@@ -372,6 +375,7 @@ impl Client {
                         };
                     }
                     Ok(false) => {
+                        if let Err(e) = self.decoder.store_parameter(&mut self.parameters) { return Err(e); }
                         if self.decoder.has_notification() {
                             if let Err(e) = self.decoder.enqueue(&mut self.inbox) { return Err(e); }
                             if self.decoder.is_waiting() { return Ok(true); }

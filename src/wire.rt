@@ -107,6 +107,7 @@ pub struct Decoder {
     streaming: bool,
     row_pending: bool,
     notification_size: usize,
+    parameter_size: usize,
     copy_pending: bool,
     binary_columns: usize,
     copy_size: usize,
@@ -123,7 +124,7 @@ impl Decoder {
         Decoder {
             frame: [0u8; 4096], used: 0, target: 5, phase,
             copy_pending: false, copy_size: 0, binary_columns: 0,
-            backend: 0, key: 0, portal: false, streaming: false, row_pending: false, notification_size: 0, count: 0, params: [0u32; 16],
+            backend: 0, key: 0, portal: false, streaming: false, row_pending: false, notification_size: 0, parameter_size: 0, count: 0, params: [0u32; 16],
             messages: crate::SimpleQueryMessages::new(), capture: false,
             rows: Rows::new(), status: 0, startup: false, overflow: 0, failed: false, code: [0u8; 5],
         }
@@ -199,7 +200,12 @@ impl Decoder {
             return Ok(false);
         }
         // NoticeResponse and ParameterStatus may arrive between query messages.
-        if tag == b'N' || tag == b'S' { return Ok(false); }
+        if tag == b'N' { return Ok(false); }
+        if tag == b'S' {
+            if let Err(e) = crate::parameters::validate(&self.frame, size) { return Err(e); }
+            self.parameter_size = size;
+            return Ok(false);
+        }
         if tag == b'E' {
             let state = match sqlstate(&self.frame, size) {
                 Ok(code) => code,
@@ -448,6 +454,13 @@ impl Decoder {
 
     pub(crate) fn is_waiting(&self) -> bool {
         match &self.phase { Phase::Waiting => true, _ => false }
+    }
+
+    pub(crate) fn store_parameter(&mut self, params: &mut crate::parameters::Parameters) -> Result<(), Error> {
+        if self.parameter_size == 0 { return Ok(()); }
+        let end = self.parameter_size;
+        self.parameter_size = 0;
+        params.update(&self.frame, end)
     }
 
     pub(crate) fn has_notification(&self) -> bool { self.notification_size != 0 }

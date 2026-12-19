@@ -1,0 +1,76 @@
+//! Latest ParameterStatus values. The connection owns a packed sequence of
+//! name and value pairs, each terminated by a zero byte.
+use crate::{Client, Error};
+
+#[derive(Drop)]
+pub(crate) struct Parameters { bytes: [u8; 4096], used: usize }
+
+fn terminator(src: &[u8; 4096], mut i: usize, end: usize) -> usize {
+    while i < end && i < 4096 && src[i] != 0 { i += 1; }
+    i
+}
+
+pub(crate) fn validate(frame: &[u8; 4096], end: usize) -> Result<(), Error> {
+    if end < 8 || end > 4096 { return Err(Error::Protocol(5)); }
+    let key = terminator(frame, 5, end);
+    if key == 5 || key == end { return Err(Error::Protocol(key)); }
+    let value = terminator(frame, key + 1, end);
+    if value != end - 1 { return Err(Error::Protocol(value)); }
+    Ok(())
+}
+
+impl Parameters {
+    pub(crate) fn new() -> Parameters { Parameters { bytes: [0u8; 4096], used: 0 } }
+
+    fn find<const N: usize>(&self, input: &[u8; N], start: usize, len: usize)
+        -> (usize, usize, usize) {
+        let mut i = 0usize;
+        while i < self.used {
+            let key = terminator(&self.bytes, i, self.used);
+            let end = terminator(&self.bytes, key + 1, self.used);
+            if key - i == len && start <= N && len <= N - start {
+                let mut j = 0usize;
+                while j < len && self.bytes[i + j] == input[start + j] { j += 1; }
+                if j == len { return (i, key + 1, end + 1); }
+            }
+            i = end + 1;
+        }
+        (self.used, self.used, self.used)
+    }
+
+    pub(crate) fn update(&mut self, frame: &[u8; 4096], end: usize) -> Result<(), Error> {
+        if let Err(e) = validate(frame, end) { return Err(e); }
+        let old = self.find(frame, 5, terminator(frame, 5, end) - 5);
+        let keep = self.used - (old.2 - old.0);
+        if end - 5 > 4096 - keep { return Err(Error::Capacity(4096)); }
+        let mut i = old.0;
+        let mut j = old.2;
+        while j < self.used {
+            self.bytes[i] = self.bytes[j];
+            i += 1;
+            j += 1;
+        }
+        j = 5;
+        while j < end {
+            self.bytes[i] = frame[j];
+            i += 1;
+            j += 1;
+        }
+        self.used = i;
+        Ok(())
+    }
+}
+
+impl Client {
+    /// None means the server has not reported this setting.
+    pub fn parameter<const N: usize, const M: usize>(&self, name: &[u8; N], out: &mut [u8; M])
+        -> Result<core::Option<usize>, Error> {
+        let pair = self.parameters.find(name, 0, N);
+        if pair.0 == self.parameters.used { return Ok(core::Option::None); }
+        let len = pair.2 - pair.1 - 1;
+        if len > M { return Err(Error::Capacity(M)); }
+        let mut i = 0usize;
+        while i < len { out[i] = self.parameters.bytes[pair.1 + i]; i += 1; }
+        Ok(core::Option::Some(len))
+    }
+}

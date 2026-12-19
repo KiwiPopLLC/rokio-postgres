@@ -2,6 +2,10 @@
 use rokio_postgres::wire::{Decoder, Error, encode};
 
 fn packets() -> u8 {
+    let mut malformed = Decoder::startup();
+    match malformed.feed(b"S\0\0\0\x07x\0a", 8) {
+        Err(Error::Protocol(8)) => {}, _ => return 250,
+    }
     let state = rokio_postgres::SqlState::from_code(b"ZX001");
     if state.code()[0] != 90 || state.equals(&rokio_postgres::SqlState::UNIQUE_VIOLATION) { return 240; }
     if let Ok(_) = Error::NotReady.sql_state() { return 241; }

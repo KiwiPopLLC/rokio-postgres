@@ -214,3 +214,14 @@ local fixtures only.
 `Row::raw_size_bytes` includes each field's four-byte length and payload. `Error::sql_state` exposes the five-byte database code as `error::SqlState` for comparison with named constants using `equals`. Extension codes round-trip unchanged. `Error::code` remains available.
 
 `Config::from_str` parses local keyword/value pairs with ASCII whitespace, single quotes and backslash escapes. It accepts one optional `host=127.0.0.1`, one port, user, dbname, application_name and options. Values must occupy 1 to 63 bytes. Unknown keys and multiple endpoints return `InvalidConfig` with the byte offset.
+
+### Server parameters
+
+`Client::parameter(b"application_name", &mut out)` copies the latest
+value received in a PostgreSQL ParameterStatus message. It returns
+`Ok(Some(len))` for a reported value and `Ok(None)` for an unknown name.
+A short destination returns `Error::Capacity` without copying a prefix.
+This is the equivalent of tokio-postgres's `Connection::parameter` on
+the client that owns the connection. Updates are processed as messages
+are read. The cache holds 4096 bytes of names and values including both
+terminators per pair. Replacing a value reclaims its storage.
