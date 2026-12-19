@@ -1,5 +1,7 @@
 //! Share one session between independently polled request futures.
 //! The request FIFO owns encoded packets. Only Connection touches the socket.
+mod stream;
+pub use stream::RowStream;
 use crate::{Statement, Config, CancelToken, Error, Params, Rows, Row, MaybeRow, AsyncMessage};
 use crate::wire::{Decoder, Packet};
 use core::{Wait, Option, mem};
@@ -11,6 +13,7 @@ use rokio::sync::mpsc::error::{SendError, RecvError};
 enum Reply {
     Prepare(u32, oneshot::Sender<'static, Result<Statement, Error>>),
     Rows(Response),
+    Stream(stream::Output),
 }
 
 #[derive(Drop)]
@@ -252,6 +255,7 @@ impl Connection {
             } else {
                 self.db.ready = false;
                 self.db.decoder = match &self.replies[self.head] {
+                    Some(Reply::Stream(out)) => Decoder::driver_stream(out.prepared, out.typed),
                     Some(Reply::Prepare(_, _)) => Decoder::prepare(),
                     Some(Reply::Rows(reply)) => match &reply.mode {
                         Mode::Batch => Decoder::simple(),
@@ -263,9 +267,20 @@ impl Connection {
                 };
             }
         }
+        if let Some(Reply::Stream(out)) = &mut self.replies[self.head] {
+            match out.ready(cx) { Ok(true) => {}, Ok(false) => return Ok(()), Err(e) => return Err(e) }
+        }
         let result = match self.db.poll_response(cx, self.count > 1) {
             Poll::Pending => return Ok(()),
-            Poll::Ready(Ok(true)) => { cx.wake_by_ref(); return Ok(()); },
+            Poll::Ready(Ok(true)) => {
+                if !self.db.decoder.is_waiting() {
+                    if let Some(Reply::Stream(out)) = &mut self.replies[self.head] {
+                        if let Err(e) = out.forward(&mut self.db.decoder) { return Err(e); }
+                    }
+                }
+                cx.wake_by_ref();
+                return Ok(());
+            },
             Poll::Ready(Ok(false)) => self.db.decoder.finish_rows(),
             Poll::Ready(Err(e)) => {
                 if !self.db.ready || self.count == 0 || self.db.decoder.is_waiting() { return Err(e); }
@@ -279,6 +294,7 @@ impl Connection {
         self.count -= 1;
         // Dropping a query discards only its own reply, never the next one.
         match reply {
+            Reply::Stream(out) => if let Err(e) = out.complete(result) { return Err(e); },
             Reply::Rows(r) => { let _ = r.tx.send(result); },
             Reply::Prepare(id, tx) => {
                 let stmt = match result {

@@ -103,6 +103,15 @@ and optional forms report row count errors before column count errors.
 [Exclusive client](tests/streaming.rt) and [transaction](tests/portal.rt)
 tests cover the same error ordering and subsequent reuse.
 
+[Shared row streams](tests/driver.rt) follow the
+[upstream query implementation](https://github.com/rust-postgres/rust-postgres/blob/fba8a4ba40e3bda6cdee5b821c7ebc4e4e5e5d33/tokio-postgres/src/query.rs).
+Both clients streamed 1,025 prepared rows alongside another request,
+finished a typed stream with the same count, returned zero for an empty
+result and rejected invalid SQL before opening. Both delivered three
+rows before SQLSTATE 22012 and recovered after abandoning a 4,096-row
+stream. A separate one-byte Rattle peer interrupted a read inside a row
+and verified that resuming yielded that row once.
+
 ## Remaining differences
 
 * `query_scalar` returns bounded `ScalarRows`. Type conversion runs when
@@ -117,9 +126,11 @@ tests cover the same error ordering and subsequent reuse.
   automatic host selection, client certificate or plaintext fallback. `connect_raw` accepts an existing stream
   and requires a separate caller-supplied stream for raw cancellation.
 * Automatic pipelining uses the opt-in `driver` module. It supports
-  collected queries and prepares with 16 exchanges in flight. The default
-  exclusive client still handles streaming, transaction guards, portals
-  and COPY. Prepared statements require explicit cleanup. Abandoning a
+  collected queries, extended row streams and prepares with 16 exchanges
+  in flight. A stream buffers eight rows and returns slots in groups of
+  four. Backpressure can start at different points from Rust. The default
+  exclusive client still handles simple-query streams, transaction guards,
+  portals and COPY. Prepared statements require explicit cleanup. Abandoning a
   prepare can leave the statement on the server until disconnect.
 * Binary codec coverage is finite. Arrays are one-dimensional. A streamed row
   has room for 16 columns and 4096 bytes. Collected extended results also

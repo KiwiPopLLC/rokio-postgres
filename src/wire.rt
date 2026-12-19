@@ -114,6 +114,8 @@ pub struct Decoder {
     portal: bool,
     pub(crate) suspended: bool,
     streaming: bool,
+    start_after: u8,
+    started: bool,
     row_pending: bool,
     message_size: usize,
     parameter_size: usize,
@@ -140,7 +142,7 @@ impl Decoder {
         Decoder {
             frame: [0u8; 4096], used: 0, target: 5, phase,
             copy_pending: false, copy_size: 0, binary_columns: 0,
-            backend: 0, key: 0, portal: false, suspended: false, streaming: false, row_pending: false, message_size: 0, parameter_size: 0, count: 0, params: [0u32; 16],
+            backend: 0, key: 0, portal: false, suspended: false, streaming: false, start_after: 0, started: false, row_pending: false, message_size: 0, parameter_size: 0, count: 0, params: [0u32; 16],
             messages: crate::SimpleQueryMessages::new(), capture: false,
             rows: Rows::new(), status: 0, startup: false, expected_auth: 0, challenge_size: 0, overflow: 0, failed: false, code: [0u8; 5], diagnostic: core::Option::None,
         }
@@ -347,8 +349,10 @@ impl Decoder {
             Phase::Bind => {
                 if tag != b'2' || size != 5 { return Err(Error::Protocol(0)); }
                 self.phase = Phase::Describe;
+                if self.start_after == b'2' { self.started = true; }
             }
             Phase::Describe => {
+                if self.start_after == b'T' { self.started = true; }
                 if tag == b'n' && size == 5 {
                     self.phase = Phase::Command;
                 } else if tag == b'T' {
@@ -489,7 +493,21 @@ impl Decoder {
         decoder
     }
 
-    pub(crate) fn event_pending(&self) -> bool { self.row_pending || self.copy_pending || self.challenge_size != 0 }
+    // Regular streams open on BindComplete. Typed streams need the
+    // statement description (RowDescription or NoData) first.
+    pub(crate) fn driver_stream(prepared: bool, typed: bool) -> Decoder {
+        let mut d = Decoder::stream(prepared, false);
+        d.start_after = if typed { b'T' } else { b'2' };
+        d
+    }
+
+    pub(crate) fn take_start(&mut self) -> bool {
+        let pending = self.started;
+        self.started = false;
+        pending
+    }
+
+    pub(crate) fn event_pending(&self) -> bool { self.started || self.row_pending || self.copy_pending || self.challenge_size != 0 }
 
     pub(crate) fn take_row(&mut self) -> Result<crate::Row, Error> {
         if !self.row_pending { return Err(Error::NotReady); }

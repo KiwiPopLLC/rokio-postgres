@@ -1,0 +1,148 @@
+//! The driver may queue eight rows. Return four slots together so the
+//! producer can overlap decoding with consumption without polling a timer.
+use core::Option::{Some, None};
+use super::{Client, Reply, ToStatement};
+use crate::{Error, MaybeRow, Params, Row};
+use crate::wire::Decoder;
+use rokio::sync::mpsc;
+use rokio::sync::mpsc::error::{RecvError, SendError};
+
+#[derive(Drop)]
+enum Event { Started, Data(Row), End(u64), Failed(Error) }
+
+#[derive(Drop)]
+pub struct RowStream {
+    events: mpsc::UnboundedReceiver<Event>,
+    slots: core::Option<mpsc::UnboundedSender<()>>,
+    consumed: usize,
+    done: bool,
+    failed: bool,
+    affected: u64,
+}
+
+#[derive(Drop)]
+pub(super) struct Output {
+    pub(super) prepared: bool,
+    pub(super) typed: bool,
+    events: mpsc::UnboundedSender<Event>,
+    slots: mpsc::UnboundedReceiver<()>,
+    available: usize,
+}
+
+impl Client {
+    pub async fn query_raw<S: ToStatement>(&self, sql: &S, params: &Params) -> Result<RowStream, Error> {
+        self.start_stream(sql, params, false).await
+    }
+
+    pub async fn query_typed_raw<const N: usize>(&self, sql: &[u8; N], params: &Params) -> Result<RowStream, Error> {
+        self.start_stream(sql, params, true).await
+    }
+
+    async fn start_stream<S: ToStatement>(&self, sql: &S, params: &Params, typed: bool) -> Result<RowStream, Error> {
+        let packet = match sql.encode(self, params) { Ok(p) => p, Err(e) => return Err(e) };
+        let (tx, mut events) = match mpsc::unbounded_channel::<Event>() {
+            Ok(v) => v, Err(e) => return Err(Error::Io(e)),
+        };
+        let (slots, rx) = match mpsc::unbounded_channel::<()>() {
+            Ok(v) => v, Err(e) => return Err(Error::Io(e)),
+        };
+        let out = Output { prepared: packet.bytes[0] == b'B', typed, events: tx, slots: rx, available: 8 };
+        if let Err(e) = self.enqueue(packet, Reply::Stream(out)) { return Err(e); }
+        match events.recv().await {
+            Ok(Event::Started) => Ok(RowStream { events, slots: Some(slots), consumed: 0, done: false, failed: false, affected: 0 }),
+            Ok(Event::Failed(e)) => Err(e),
+            Err(RecvError::Io(e)) => Err(Error::Io(e)),
+            _ => Err(Error::NotReady),
+        }
+    }
+}
+
+impl RowStream {
+    pub fn rows_affected(&self) -> Result<u64, Error> {
+        if self.done { Ok(self.affected) } else { Err(Error::NotReady) }
+    }
+
+    pub async fn next(&mut self) -> Result<MaybeRow, Error> {
+        if self.done { return Ok(MaybeRow::None); }
+        if self.failed { return Err(Error::NotReady); }
+        match self.events.recv().await {
+            Ok(Event::Data(row)) => {
+                self.consumed += 1;
+                if self.consumed == 4 {
+                    self.consumed = 0;
+                    let sent = match &self.slots {
+                        Some(tx) => tx.send(()), None => return Err(Error::NotReady),
+                    };
+                    match sent {
+                        Ok(()) | Err(SendError::Closed(_)) => {},
+                        Err(SendError::Io(_, e)) => return self.fail(Error::Io(e)),
+                        Err(SendError::Capacity(_)) => return self.fail(Error::Io(-75)),
+                    }
+                }
+                Ok(MaybeRow::Some(row))
+            },
+            Ok(Event::End(n)) => {
+                self.done = true;
+                self.affected = n;
+                Ok(MaybeRow::None)
+            },
+            Ok(Event::Failed(e)) => self.fail(e),
+            Err(RecvError::Io(e)) => self.fail(Error::Io(e)),
+            _ => self.fail(Error::NotReady),
+        }
+    }
+
+    fn fail(&mut self, e: Error) -> Result<MaybeRow, Error> {
+        self.failed = true;
+        self.events.close();
+        // Wake a producer already waiting at an exhausted window even
+        // if the caller retains this failed stream.
+        self.slots = None;
+        Err(e)
+    }
+
+    pub async fn finish(mut self) -> Result<u64, Error> {
+        loop {
+            match self.next().await {
+                Ok(MaybeRow::Some(_)) => {},
+                Ok(MaybeRow::None) => return Ok(self.affected),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl Output {
+    pub(super) fn ready(&mut self, cx: &mut Context<'_>) -> Result<bool, Error> {
+        if self.available != 0 || self.events.is_closed() { return Ok(true); }
+        match self.slots.poll_recv(cx) {
+            Poll::Pending => Ok(false),
+            Poll::Ready(Ok(())) => { self.available = 4; Ok(true) },
+            Poll::Ready(Err(RecvError::Disconnected)) => Ok(true),
+            Poll::Ready(Err(RecvError::Io(e))) => Err(Error::Io(e)),
+        }
+    }
+
+    fn send(&self, event: Event) -> Result<(), Error> {
+        match self.events.send(event) {
+            Ok(()) | Err(SendError::Closed(_)) => Ok(()),
+            Err(SendError::Io(_, e)) => Err(Error::Io(e)),
+            Err(SendError::Capacity(_)) => Err(Error::Io(-75)),
+        }
+    }
+
+    pub(super) fn forward(&mut self, decoder: &mut Decoder) -> Result<(), Error> {
+        if decoder.take_start() { return self.send(Event::Started); }
+        let row = match decoder.take_row() { Ok(r) => r, Err(e) => return Err(e) };
+        if self.events.is_closed() { return Ok(()); }
+        self.available -= 1;
+        self.send(Event::Data(row))
+    }
+
+    pub(super) fn complete(&self, result: Result<crate::Rows, Error>) -> Result<(), Error> {
+        match result {
+            Ok(rows) => self.send(Event::End(rows.rows_affected())),
+            Err(e) => self.send(Event::Failed(e)),
+        }
+    }
+}

@@ -227,7 +227,49 @@ directly. Polling the connection as a future discards those messages.
 Dropping the last client drains queued work and sends Terminate. Await
 the driver handle to observe transport errors. A fatal error closes the
 queue and unfinished callers receive `Error::NotReady`. Keep the
-exclusive client for transactions, COPY, portals and streaming.
+exclusive client for transactions, COPY, portals and simple-query streams.
+
+### Stream rows on the shared driver
+
+Use `driver::Client::query_raw` with SQL or a prepared statement, or
+`query_typed_raw` with SQL and parameter OIDs from `Params`. Both return
+an owned `driver::RowStream`. The connection task must keep running.
+For example, with the shared client already connected, consume a large
+result without building a collection.
+
+```rattle
+use rokio_postgres::{driver, Error, MaybeRow, Params};
+
+async fn count(client: &driver::Client) -> Result<u64, Error> {
+    let params = Params::new();
+    let mut rows = match client.query_raw(b"SELECT generate_series(1,1025)", &params).await {
+        Ok(stream) => stream, Err(e) => return Err(e),
+    };
+    loop {
+        match rows.next().await {
+            Ok(MaybeRow::Some(_)) => {},
+            Ok(MaybeRow::None) => return rows.rows_affected(),
+            Err(e) => return Err(e),
+        }
+    }
+}
+```
+
+The regular stream opens after BindComplete. The typed stream waits for
+the description or NoData. A server error before opening fails the query
+future. Later errors arrive through `next()` after any preceding rows.
+`rows_affected()` returns `Error::NotReady` until successful exhaustion.
+Use `finish().await` to discard remaining rows and return the count.
+
+The driver queues up to eight rows and recovers four slots at a time.
+It can keep writing queued requests while a reader is slow. Responses
+arrive in order, so waiting for a later query before consuming a large
+earlier stream can stall both. Poll the reader concurrently as in
+[the shared driver tests](tests/driver.rt), finish it, or drop it.
+Dropping a pending `next()` leaves the stream usable. Dropping the stream
+lets the driver discard its remaining response through ReadyForQuery.
+The server still executes the SQL. Each row retains the usual 16-column
+and 4,096-byte limits. The 64-row collection limit does not apply.
 
 ## Tests
 

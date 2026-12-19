@@ -1,7 +1,7 @@
 use rokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use rokio_postgres::{Config, Error, Params, driver};
 
-async fn peer(mut s: DuplexStream, fail: bool) -> u8 {
+async fn startup(s: &mut DuplexStream) -> u8 {
     let mut size = [0u8; 4];
     if let Err(_) = s.read_exact(&mut size).await { return 1; }
     let mut byte = [0u8; 1];
@@ -11,6 +11,12 @@ async fn peer(mut s: DuplexStream, fail: bool) -> u8 {
         i += 1;
     }
     if let Err(_) = s.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I", 15).await { return 3; }
+    0
+}
+
+async fn peer(mut s: DuplexStream, fail: bool) -> u8 {
+    let rc = startup(&mut s).await;
+    if rc != 0 { return rc; }
     // The peer deliberately withholds all replies until both requests arrive.
     let mut pair = [0u8; 14];
     if let Err(_) = s.read_exact(&mut pair).await { return 4; }
@@ -57,6 +63,9 @@ async fn fixture(fail: bool) -> u8 {
 }
 
 fn main() -> u8 {
+    match rokio::block_on(rokio::time::timeout(2000, interrupted())) {
+        Ok(Ok(0)) => {}, Ok(Ok(rc)) => return rc, _ => return 130,
+    }
     match rokio::block_on(rokio::time::timeout(2000, fixture(false))) {
         Ok(Ok(0)) => {}, Ok(Ok(rc)) => return rc, _ => return 23,
     }
@@ -89,6 +98,8 @@ async fn live(port: u16) -> u8 {
     let rc = concurrent(&c).await;
     if rc != 0 { return rc; }
     let rc = prepared(&c).await;
+    if rc != 0 { return rc; }
+    let rc = streamed(&c).await;
     if rc != 0 { return rc; }
     let rc = scalars(&c).await;
     if rc != 0 { return rc; }
@@ -248,4 +259,131 @@ async fn scalars(c: &driver::Client) -> u8 {
     match y { Ok(r) => match r.int4(0) { Ok(42) => {}, _ => return 108 }, _ => return 109 }
     match z { Ok(MaybeRow::None) => {}, _ => return 110 }
     match w { Ok(rows) => match rows.get(0) { Ok(r) => match r.int4(0) { Ok(21) => 0, _ => 113 }, _ => 111 }, _ => 112 }
+}
+
+async fn read_series(mut rows: driver::RowStream) -> u8 {
+    use rokio_postgres::MaybeRow;
+    if let Ok(_) = rows.rows_affected() { return 101; }
+    let mut i = 1i32;
+    while i <= 1025 {
+        match rows.next().await {
+            Ok(MaybeRow::Some(row)) => match row.int4(0) {
+                Ok(n) => if n != i { return 102; }, _ => return 103,
+            },
+            _ => return 104,
+        }
+        i += 1;
+    }
+    match rows.next().await { Ok(MaybeRow::None) => {}, _ => return 105 }
+    match rows.next().await { Ok(MaybeRow::None) => {}, _ => return 106 }
+    match rows.rows_affected() { Ok(1025) => 0, _ => 107 }
+}
+
+async fn abandon(c: &driver::Client) -> u8 {
+    let p = Params::new();
+    let mut rows = match c.query_raw(b"SELECT generate_series(1,4096)", &p).await {
+        Ok(r) => r, _ => return 108,
+    };
+    match rows.next().await { Ok(rokio_postgres::MaybeRow::Some(_)) => {}, _ => return 109 }
+    // A full window must suspend decoding. Drop the blocked request and
+    // the stream together. The driver still owes both responses a drain.
+    match rokio::time::timeout(15, c.query_one(b"SELECT 91", &p)).await {
+        Err(_) => 0, _ => 110,
+    }
+}
+
+async fn streamed(c: &driver::Client) -> u8 {
+    use rokio_postgres::MaybeRow;
+    let p = Params::new();
+    let stmt = match c.prepare(b"SELECT generate_series(1,$1::int4)").await {
+        Ok(s) => s, _ => return 111,
+    };
+    match c.query_raw(&stmt, &p).await { Err(Error::ParameterCount(1)) => {}, _ => return 112 }
+    let mut args = Params::new();
+    if let Err(_) = args.int4(1025) { return 113; }
+    let rows = match c.query_raw(&stmt, &args).await { Ok(r) => r, _ => return 114 };
+    let (rc, next) = rokio::join!(read_series(rows), c.query_one(b"SELECT 42", &p));
+    if rc != 0 { return rc; }
+    match next { Ok(row) => match row.int4(0) { Ok(42) => {}, _ => return 115 }, _ => return 116 }
+    if let Err(_) = c.close_statement(stmt).await { return 117; }
+    let rows = match c.query_typed_raw(b"SELECT generate_series(1,$1)", &args).await {
+        Ok(r) => r, _ => return 118,
+    };
+    match rows.finish().await { Ok(1025) => {}, _ => return 119 }
+    match c.query_raw(b"SELCT", &p).await { Err(Error::Database(_)) => {}, _ => return 120 }
+    let rows = match c.query_raw(b"SELECT 1 WHERE false", &p).await { Ok(r) => r, _ => return 121 };
+    match rows.finish().await { Ok(0) => {}, _ => return 122 }
+    let mut rows = match c.query_raw(b"SELECT 12/(4-i) FROM generate_series(1,6) i", &p).await {
+        Ok(r) => r, _ => return 123,
+    };
+    let mut n = 0usize;
+    while n < 3 {
+        match rows.next().await { Ok(MaybeRow::Some(_)) => {}, _ => return 124 }
+        n += 1;
+    }
+    match rows.next().await {
+        Err(e) => match e.sql_state() {
+            Ok(state) => if !state.equals(&rokio_postgres::SqlState::DIVISION_BY_ZERO) { return 125; },
+            _ => return 126,
+        },
+        _ => return 127,
+    }
+    let rc = abandon(c).await;
+    if rc != 0 { return rc; }
+    match c.query_one(b"SELECT 92", &p).await {
+        Ok(row) => match row.int4(0) { Ok(92) => 0, _ => 128 }, _ => 129,
+    }
+}
+
+use rokio::sync::oneshot;
+
+async fn paused_peer(mut s: DuplexStream, resume: oneshot::Receiver<'static, ()>) -> u8 {
+    let rc = startup(&mut s).await;
+    if rc != 0 { return rc; }
+    let mut header = [0u8; 5];
+    let mut byte = [0u8; 1];
+    loop {
+        if let Err(_) = s.read_exact(&mut header).await { return 131; }
+        if header[1] != 0 || header[2] != 0 || header[3] != 0 || header[4] < 4 { return 132; }
+        let mut n = 4u8;
+        while n < header[4] {
+            if let Err(_) = s.read_exact(&mut byte).await { return 133; }
+            n += 1;
+        }
+        if header[0] == b'S' { break; }
+    }
+    // Stop in the middle of a zero-column DataRow until next() was canceled.
+    let first = b"1\0\0\0\x042\0\0\0\x04T\0\0\0\x06\0\0D\0\0";
+    if let Err(_) = s.write_all(first, 20).await { return 134; }
+    if let Err(_) = resume.await { return 135; }
+    let rest = b"\0\x06\0\0C\0\0\0\x0dSELECT 1\0Z\0\0\0\x05I";
+    if let Err(_) = s.write_all(rest, 24).await { return 136; }
+    if let Err(_) = s.read_exact(&mut header).await { return 137; }
+    if header[0] != b'X' { return 138; }
+    0
+}
+
+async fn resume_read(c: driver::Client, resume: oneshot::Sender<'static, ()>) -> u8 {
+    let p = Params::new();
+    let mut stream = match c.query_typed_raw(b"SELECT", &p).await { Ok(r) => r, _ => return 139 };
+    if let Ok(_) = rokio::time::timeout(5, stream.next()).await { return 140; }
+    if let Err(_) = resume.send(()) { return 141; }
+    match stream.next().await { Ok(rokio_postgres::MaybeRow::Some(_)) => {}, _ => return 142 }
+    match stream.finish().await { Ok(1) => 0, _ => 143 }
+}
+
+async fn paused_session(s: DuplexStream, resume: oneshot::Sender<'static, ()>) -> u8 {
+    let cfg = Config::new();
+    let db = match cfg.connect_raw(s).await { Ok(v) => v, _ => return 144 };
+    let (c, conn) = match db.into_driver() { Ok(v) => v, _ => return 145 };
+    let (rc, done) = rokio::join!(resume_read(c, resume), conn);
+    if rc != 0 { return rc; }
+    match done { Ok(()) => 0, _ => 146 }
+}
+
+async fn interrupted() -> u8 {
+    let (tx, rx) = match oneshot::owned_channel::<()>() { Ok(v) => v, _ => return 147 };
+    let (a, b) = match rokio::io::duplex(1) { Ok(v) => v, _ => return 148 };
+    let (l, r) = rokio::join!(paused_session(a, tx), paused_peer(b, rx));
+    if l != 0 { l } else { r }
 }
