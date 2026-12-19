@@ -409,3 +409,12 @@ The latter two run `SHOW transaction_read_only` after startup and return
 `Error::SessionMismatch` if the server setting differs. This checks the
 session mode, including startup options. It does not change the setting or
 retry another host.
+
+The optional JSON adapter also provides `RawJson<N>`, wrapping
+`ravel_json::OwnedRawValue<N>`. It is the bounded equivalent of
+`Json<Box<RawValue>>`. Use `to_sql_as(JSON, &mut params)` for original
+JSON text. `Params::push` defaults to JSONB, which PostgreSQL normalizes.
+The adapter validates returned text with the same document limits as
+typed JSON. N limits the stored fragment after trimming outer whitespace.
+The [live tests](tests/json.rt) cover version errors, insufficient
+capacity, SQL NULL, JSON null and normalization.

@@ -53,19 +53,8 @@ impl<T: Serialize> ToSql for Json<T> {
 impl<T: Deserialize> Json<T> {
     /// Decode a binary field including its version byte, without a connection.
     pub fn from_bytes<const N: usize>(oid: u32, bytes: &[u8; N], len: usize) -> Result<Self, Error> {
-        if oid != JSON && oid != JSONB { return Err(Error::WrongType(oid)); }
-        if len > N { return Err(Error::Capacity(N)); }
-        let mut start = 0usize;
-        if oid == JSONB {
-            if len == 0 { return Err(Error::JsonData(0)); }
-            if bytes[0] != 1 { return Err(Error::JsonVersion(bytes[0])); }
-            start = 1;
-        }
         let mut data = [0u8; 4096];
-        let n = len - start;
-        if n > 4096 { return Err(Error::Capacity(4096)); }
-        let mut i = 0usize;
-        while i < n { data[i] = bytes[start + i]; i += 1; }
+        let n = match payload(oid, bytes, len, &mut data) { Ok(n) => n, Err(e) => return Err(e) };
         let mut scratch = Document::<256, 4096>::new();
         match ravel_json::from_slice(&data, n, &mut scratch) {
             Ok(v) => Ok(Json(v)), Err(e) => Err(convert(e)),
@@ -80,5 +69,66 @@ impl<T: Deserialize> FromSql for Json<T> {
         let mut raw = [0u8; 4096];
         let n = match row.bytes(column, &mut raw) { Ok(v) => v, Err(e) => return Err(e) };
         Json::from_bytes(oid, &raw, n)
+    }
+}
+
+
+fn payload<const N: usize>(oid: u32, bytes: &[u8; N], len: usize, data: &mut [u8; 4096])
+    -> Result<usize, Error> {
+    if oid != JSON && oid != JSONB { return Err(Error::WrongType(oid)); }
+    if len > N { return Err(Error::Capacity(N)); }
+    let mut start = 0usize;
+    if oid == JSONB {
+        if len == 0 { return Err(Error::JsonData(0)); }
+        if bytes[0] != 1 { return Err(Error::JsonVersion(bytes[0])); }
+        start = 1;
+    }
+    let n = len - start;
+    if n > 4096 { return Err(Error::Capacity(4096)); }
+    let mut i = 0usize;
+    while i < n { data[i] = bytes[start + i]; i += 1; }
+    Ok(n)
+}
+
+/// Preserve the server's JSON text without reserializing through a schema.
+#[derive(Drop)]
+pub struct RawJson<const N: usize>(pub ravel_json::OwnedRawValue<N>);
+
+impl<const N: usize> SqlType for RawJson<N> { fn oid() -> u32 { JSONB } }
+
+impl<const N: usize> RawJson<N> {
+    pub fn from_bytes<const M: usize>(oid: u32, bytes: &[u8; M], len: usize) -> Result<Self, Error> {
+        let mut data = [0u8; 4096];
+        let n = match payload(oid, bytes, len, &mut data) { Ok(n) => n, Err(e) => return Err(e) };
+        let mut scratch = Document::<256, 4096>::new();
+        match ravel_json::OwnedRawValue::<N>::from_string(&data, n, &mut scratch) {
+            Ok(v) => Ok(RawJson(v)), Err(e) => Err(convert(e)),
+        }
+    }
+
+    pub fn to_sql_as(&self, oid: u32, params: &mut Params) -> Result<(), Error> {
+        let (bytes, n) = self.0.get();
+        if oid == JSON { return params.raw(oid, bytes, n); }
+        if oid != JSONB { return Err(Error::WrongType(oid)); }
+        if n > 2043 { return Err(Error::Capacity(2043)); }
+        let mut data = [0u8; 2044];
+        data[0] = 1;
+        let mut i = 0usize;
+        while i < n { data[i + 1] = bytes[i]; i += 1; }
+        params.raw(oid, &data, n + 1)
+    }
+}
+
+impl<const N: usize> ToSql for RawJson<N> {
+    fn to_sql(&self, params: &mut Params) -> Result<(), Error> { self.to_sql_as(JSONB, params) }
+}
+
+impl<const N: usize> FromSql for RawJson<N> {
+    fn from_sql(row: &Row, column: usize) -> Result<Self, Error> {
+        let oid = match row.column_type(column) { Ok(t) => t, Err(e) => return Err(e) };
+        if oid != JSON && oid != JSONB { return Err(Error::WrongType(oid)); }
+        let mut data = [0u8; 4096];
+        let n = match row.bytes(column, &mut data) { Ok(n) => n, Err(e) => return Err(e) };
+        RawJson::from_bytes(oid, &data, n)
     }
 }

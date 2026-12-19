@@ -34,10 +34,13 @@ async fn live(port: u16) -> u8 {
     match row.try_get::<core::Option<Json<core::Option<Item>>>>(3) { Ok(Some(Json(None))) => {}, _ => return 23 }
     match row.try_get::<Json<Item>>(4) { Err(Error::WrongType(23)) => {}, _ => return 24 }
     match row.try_get::<Json<Item>>(5) { Err(Error::JsonData(_)) => {}, _ => return 25 }
+    let code = roundtrip(&mut client).await; if code != 0 { return code; }
     match client.check_connection().await { Ok(()) => 0, _ => 26 }
 }
 
 fn main() -> u8 {
+    match RawJson::<8>::from_bytes(JSONB, b"\x02true", 5) { Err(Error::JsonVersion(2)) => {}, _ => return 42 }
+    match RawJson::<8>::from_bytes(JSON, b"true!", 5) { Err(Error::JsonData(4)) => {}, _ => return 43 }
     match Json::<bool>::from_bytes(JSONB, b"\x01true", 5) { Ok(Json(true)) => {}, _ => return 1 }
     match Json::<bool>::from_bytes(JSONB, b"\x02true", 5) { Err(Error::JsonVersion(2)) => {}, _ => return 2 }
     match Json::<bool>::from_bytes(JSONB, b"", 0) { Err(Error::JsonData(0)) => {}, _ => return 3 }
@@ -57,4 +60,37 @@ fn main() -> u8 {
     }
     if port == 0 { return 0; }
     match rokio::block_on(live(port)) { Ok(code) => code, _ => 8 }
+}
+
+use rokio_postgres_json::RawJson;
+
+fn same<const N: usize>(value: &RawJson<64>, expected: &[u8; N]) -> bool {
+    let (bytes, n) = value.0.get();
+    if n != N { return false; }
+    let mut i = 0usize;
+    while i < n { if bytes[i] != expected[i] { return false; } i += 1; }
+    true
+}
+
+async fn roundtrip(client: &mut rokio_postgres::Client) -> u8 {
+    let v = match RawJson::<64>::from_bytes(JSON, b" [ 1e2, \"\\u0061\" ] ", 19) {
+        Ok(v) => v, _ => return 30,
+    };
+    let mut params = Params::new();
+    if let Err(_) = v.to_sql_as(JSON, &mut params) { return 31; }
+    if let Err(_) = params.push(&v) { return 32; }
+    let row = match client.query_one(b"SELECT $1::json, $2::jsonb, NULL::json, 'null'::jsonb", &params).await {
+        Ok(row) => row, _ => return 33,
+    };
+    match row.try_get::<RawJson<64>>(0) {
+        Ok(x) => if !same(&x, b"[ 1e2, \"\\u0061\" ]") { return 34; }, _ => return 35,
+    }
+    match row.try_get::<RawJson<64>>(1) {
+        Ok(x) => if !same(&x, b"[100, \"a\"]") { return 36; }, _ => return 37,
+    }
+    match row.try_get::<core::Option<RawJson<64>>>(2) { Ok(None) => {}, _ => return 38 }
+    match row.try_get::<core::Option<RawJson<64>>>(3) {
+        Ok(Some(x)) => if !same(&x, b"null") { return 39; }, _ => return 40,
+    }
+    match row.try_get::<RawJson<4>>(1) { Err(Error::Capacity(4)) => 0, _ => 41 }
 }
