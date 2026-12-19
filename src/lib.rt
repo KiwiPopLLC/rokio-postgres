@@ -45,7 +45,7 @@ use wire::Decoder;
 mod transport;
 
 #[derive(Drop)]
-enum Exchange { Query, Prepare, Close, Batch, Text, BindPortal, QueryPortal }
+enum Exchange { Query, Execute, Prepare, Close, Batch, Text, BindPortal, QueryPortal }
 
 #[derive(Drop)]
 pub struct Client {
@@ -268,10 +268,7 @@ impl Client {
     }
 
     pub async fn execute_raw<S: ToStatement>(&mut self, sql: &S, params: &Params) -> Result<u64, Error> {
-        match self.query_raw(sql, params).await {
-            Ok(stream) => stream.finish().await,
-            Err(e) => Err(e),
-        }
+        self.execute(sql, params).await
     }
 
     pub async fn query_scalar<S: ToStatement>(&mut self, sql: &S, params: &Params)
@@ -307,7 +304,15 @@ impl Client {
     }
 
     pub async fn execute<S: ToStatement>(&mut self, sql: &S, params: &Params) -> Result<u64, Error> {
-        match self.query(sql, params).await { Ok(rows) => Ok(rows.rows_affected()), Err(e) => Err(e) }
+        self.execute_at(sql, params, 0).await
+    }
+
+    async fn execute_at<S: ToStatement>(&mut self, sql: &S, params: &Params, depth: usize) -> Result<u64, Error> {
+        let encoded = sql.bind(params, self);
+        if let Err(e) = self.queue(encoded) { return Err(e); }
+        match self.exchange(Exchange::Execute, depth).await {
+            Ok(rows) => Ok(rows.rows_affected()), Err(e) => Err(e),
+        }
     }
 
     /// Simple-query protocol. Use only trusted, static SQL. Discards rows.
@@ -383,6 +388,7 @@ impl Client {
             Exchange::Batch => Decoder::simple(),
             Exchange::Text => Decoder::text(),
             Exchange::Close => Decoder::close(),
+            Exchange::Execute => Decoder::execute(self.outbox.bytes[0] == b'B'),
             Exchange::Prepare => Decoder::prepare(),
             Exchange::Query => {
                 if self.outbox.bytes[0] == b'B' { Decoder::prepared() } else { Decoder::query() }

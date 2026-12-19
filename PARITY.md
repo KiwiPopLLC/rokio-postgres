@@ -112,6 +112,12 @@ rows before SQLSTATE 22012 and recovered after abandoning a 4,096-row
 stream. A separate one-byte Rattle peer interrupted a read inside a row
 and verified that resuming yielded that row once.
 
+[Execution counts](tests/streaming.rt) match tokio-postgres for a
+200-row prepared query and a 100-row typed query inside a transaction.
+A [shared session](tests/driver.rt) inserted and updated 513 rows with
+`RETURNING` in each statement. Both clients reported SQLSTATE 22012 for
+a failed delete and counted all 513 rows on retry.
+
 ## Remaining differences
 
 * `query_scalar` returns bounded `ScalarRows`. Type conversion runs when

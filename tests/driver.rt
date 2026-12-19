@@ -103,6 +103,8 @@ async fn live(port: u16) -> u8 {
     if rc != 0 { return rc; }
     let rc = scalars(&c).await;
     if rc != 0 { return rc; }
+    let rc = returning(&c).await;
+    if rc != 0 { return rc; }
     let rc = commands(c).await;
     if rc != 0 { return rc; }
     match handle.await { Ok(Ok(())) => 0, _ => 28 }
@@ -386,4 +388,27 @@ async fn interrupted() -> u8 {
     let (a, b) = match rokio::io::duplex(1) { Ok(v) => v, _ => return 148 };
     let (l, r) = rokio::join!(paused_session(a, tx), paused_peer(b, rx));
     if l != 0 { l } else { r }
+}
+
+async fn returning(c: &driver::Client) -> u8 {
+    if let Err(_) = c.batch_execute(b"CREATE TEMP TABLE writes(i int)").await { return 150; }
+    let p = Params::new();
+    let stmt = match c.prepare(b"INSERT INTO writes SELECT generate_series(1,513) RETURNING i").await {
+        Ok(s) => s, _ => return 151,
+    };
+    let (write, update, count) = rokio::join!(biased;
+        c.execute_raw(&stmt, &p),
+        c.execute_typed(b"UPDATE writes SET i=i+1 RETURNING repeat('x', 250)", &p),
+        c.query_one(b"SELECT count(*) FROM writes", &p));
+    match (write, update) { (Ok(513), Ok(513)) => {}, _ => return 152 }
+    match count { Ok(row) => match row.int8(0) { Ok(513) => {}, _ => return 153 }, _ => return 154 }
+    if let Err(_) = c.close_statement(stmt).await { return 155; }
+    match c.execute(b"DELETE FROM writes RETURNING 1/(i-500)", &p).await {
+        Err(e) => match e.sql_state() {
+            Ok(code) => if !code.equals(&rokio_postgres::SqlState::DIVISION_BY_ZERO) { return 156; },
+            _ => return 158,
+        },
+        _ => return 159,
+    }
+    match c.execute(b"DELETE FROM writes RETURNING i", &p).await { Ok(513) => 0, _ => 157 }
 }

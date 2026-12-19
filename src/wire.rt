@@ -114,6 +114,7 @@ pub struct Decoder {
     portal: bool,
     pub(crate) suspended: bool,
     streaming: bool,
+    discard_rows: bool,
     start_after: u8,
     started: bool,
     row_pending: bool,
@@ -142,7 +143,7 @@ impl Decoder {
         Decoder {
             frame: [0u8; 4096], used: 0, target: 5, phase,
             copy_pending: false, copy_size: 0, binary_columns: 0,
-            backend: 0, key: 0, portal: false, suspended: false, streaming: false, start_after: 0, started: false, row_pending: false, message_size: 0, parameter_size: 0, count: 0, params: [0u32; 16],
+            backend: 0, key: 0, portal: false, suspended: false, streaming: false, discard_rows: false, start_after: 0, started: false, row_pending: false, message_size: 0, parameter_size: 0, count: 0, params: [0u32; 16],
             messages: crate::SimpleQueryMessages::new(), capture: false,
             rows: Rows::new(), status: 0, startup: false, expected_auth: 0, challenge_size: 0, overflow: 0, failed: false, code: [0u8; 5], diagnostic: core::Option::None,
         }
@@ -364,7 +365,7 @@ impl Decoder {
             }
             Phase::Row => {
                 if tag == b'D' {
-                    if self.streaming { self.rows.reset_data(); }
+                    if self.streaming || self.discard_rows { self.rows.reset_data(); }
                     match self.rows.append(&self.frame, size) {
                         Ok(()) => if self.streaming && self.overflow == 0 { self.row_pending = true; },
                         Err(Error::Capacity(n)) => self.overflow = n,
@@ -483,6 +484,14 @@ impl Decoder {
         if !self.capture || !self.row_pending { return Err(Error::NotReady); }
         self.row_pending = false;
         self.messages.take_pending()
+    }
+
+    // Validate each DataRow but never accumulate a collection for execute.
+    // CommandComplete carries the affected count even when no rows arrive.
+    pub(crate) fn execute(prepared: bool) -> Decoder {
+        let mut d = if prepared { Decoder::prepared() } else { Decoder::query() };
+        d.discard_rows = true;
+        d
     }
 
     pub(crate) fn stream(prepared: bool, portal: bool) -> Decoder {

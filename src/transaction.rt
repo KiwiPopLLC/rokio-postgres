@@ -155,10 +155,7 @@ impl<'a> Transaction<'a> {
     }
 
     pub async fn execute_raw<S: ToStatement>(&mut self, sql: &S, params: &Params) -> Result<u64, Error> {
-        match self.query_raw(sql, params).await {
-            Ok(stream) => stream.finish().await,
-            Err(e) => Err(e),
-        }
+        self.execute(sql, params).await
     }
 
     pub async fn query_scalar<S: ToStatement>(&mut self, sql: &S, params: &Params)
@@ -194,7 +191,7 @@ impl<'a> Transaction<'a> {
     }
 
     pub async fn execute<S: ToStatement>(&mut self, sql: &S, params: &Params) -> Result<u64, Error> {
-        match self.query(sql, params).await { Ok(rows) => Ok(rows.rows_affected()), Err(e) => Err(e) }
+        self.client.execute_at(sql, params, self.depth).await
     }
 
     pub async fn batch_execute<const N: usize>(&mut self, sql: &[u8; N]) -> Result<(), Error> {

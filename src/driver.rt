@@ -42,7 +42,7 @@ pub struct Connection {
 }
 
 #[derive(Drop)]
-enum Mode { Query, Prepared, Batch, Close }
+enum Mode { Query, Execute(bool), Prepared, Batch, Close }
 
 pub trait ToStatement {
     fn encode(&self, client: &Client, params: &Params) -> Result<Packet, Error>;
@@ -145,7 +145,13 @@ impl Client {
     }
 
     pub async fn execute<S: ToStatement>(&self, sql: &S, params: &Params) -> Result<u64, Error> {
-        match self.query(sql, params).await { Ok(r) => Ok(r.rows_affected()), Err(e) => Err(e) }
+        self.execute_raw(sql, params).await
+    }
+
+    pub async fn execute_raw<S: ToStatement>(&self, sql: &S, params: &Params) -> Result<u64, Error> {
+        let packet = match sql.encode(self, params) { Ok(p) => p, Err(e) => return Err(e) };
+        let mode = Mode::Execute(packet.bytes[0] == b'B');
+        match self.send(packet, mode).await { Ok(r) => Ok(r.rows_affected()), Err(e) => Err(e) }
     }
 
     pub async fn query_scalar<S: ToStatement>(&self, sql: &S, params: &Params)
@@ -259,6 +265,7 @@ impl Connection {
                     Some(Reply::Prepare(_, _)) => Decoder::prepare(),
                     Some(Reply::Rows(reply)) => match &reply.mode {
                         Mode::Batch => Decoder::simple(),
+                        Mode::Execute(prepared) => Decoder::execute(*prepared),
                         Mode::Query => Decoder::query(),
                         Mode::Prepared => Decoder::prepared(),
                         Mode::Close => Decoder::close(),

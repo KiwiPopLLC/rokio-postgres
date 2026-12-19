@@ -164,7 +164,12 @@ The [encoder](src/packet.rt) sends Parse, Bind, Describe, Execute and Sync for a
 | Incoming frame | 4,096 bytes including header and tag |
 | Collected extended query result | 16 columns, 64 rows, 4,096 bytes for names, field lengths and values |
 
-These buffers also apply to `execute` when a statement returns rows. A row-count or result-byte overflow drains to ReadyForQuery and returns `Error::Capacity`. On the exclusive client, a frame or column overflow, cancellation during I/O, EOF, malformed reply or transport failure makes the client unavailable. Drop it and reconnect. Large chains of awaits can exhaust the stack. The tests drive separate operation groups on the same client with `block_on`.
+For `execute`, `execute_raw` and `execute_typed`, the decoder validates
+one row at a time and returns the count from CommandComplete. Use these
+methods for large writes with `RETURNING` when you only need the count.
+Individual rows and frames must still fit. For collected queries, a
+row-count or result-byte overflow drains to ReadyForQuery and returns
+`Error::Capacity`. On the exclusive client, a frame or column overflow, cancellation during I/O, EOF, malformed reply or transport failure makes the client unavailable. Drop it and reconnect. Large chains of awaits can exhaust the stack. The tests drive separate operation groups on the same client with `block_on`.
 
 ## Share a session across tasks
 
@@ -209,12 +214,13 @@ the application. Up to 16 requests can be on the wire at once, each
 with a separate 4,096-byte packet. PostgreSQL executes them in order.
 
 Use `prepare`, `prepare_typed`, `query`, `query_one`, `query_opt`,
-`execute`, `batch_execute` and `check_connection` through shared borrows.
+`execute`, `execute_raw`, `batch_execute` and `check_connection` through
+shared borrows.
 The shared client also accepts `query_scalar`, `query_one_scalar` and
 `query_opt_scalar` with SQL or a prepared statement. For SQL with
 parameter OIDs in `Params`, use `query_typed`, `query_typed_one`,
-`query_typed_opt` or `execute_typed`. All use the same request queue and
-collected result limits. See the [concurrent examples](tests/driver.rt).
+`query_typed_opt` or `execute_typed`. All use the same request queue.
+The 64-row limit applies to collected results. See the [concurrent examples](tests/driver.rt).
 
 Use `close_statement` when finished. Dropping a request after submission
 discards its reply. The SQL still runs and any prepared statement stays
