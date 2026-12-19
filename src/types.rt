@@ -41,10 +41,16 @@ impl ToSql for i64 {
     fn to_sql(&self, p: &mut Params) -> Result<(), Error> { p.int8(*self) }
 }
 
+// A typed array records the offset of its member OID in the Bind payload.
+// Opaque raw inputs never grant permission to rewrite their contents.
+#[derive(Copy, Drop)]
+pub(crate) enum Binding { Exact, Null, Array(usize) }
+
 /// The type vector goes into Parse. The length-prefixed values go into Bind.
 /// Appends fail before modifying either side of the packet.
 #[derive(Drop)]
 pub struct Params {
+    pub(crate) bindings: [Binding; 16],
     pub(crate) types: [u32; 16],
     pub(crate) bytes: [u8; 2048],
     pub(crate) used: usize,
@@ -53,7 +59,7 @@ pub struct Params {
 
 impl Params {
     pub fn new() -> Params {
-        Params { types: [0u32; 16], bytes: [0u8; 2048], used: 0, count: 0 }
+        Params { bindings: [Binding::Exact; 16], types: [0u32; 16], bytes: [0u8; 2048], used: 0, count: 0 }
     }
 
     pub fn len(&self) -> usize { self.count }
@@ -70,6 +76,7 @@ impl Params {
         }
         let i = self.used;
         self.types[self.count] = oid;
+        self.bindings[self.count] = if null { Binding::Null } else { Binding::Exact };
         self.count += 1;
         self.used += 4 + size;
         if null {
@@ -292,7 +299,10 @@ impl Params {
             used += scalar.used;
             i += 1;
         }
-        self.raw(oid, &data, used)
+        let member = self.used + 4 + 8;
+        if let Err(e) = self.raw(oid, &data, used) { return Err(e); }
+        self.bindings[self.count - 1] = Binding::Array(member);
+        Ok(())
     }
 }
 
@@ -306,13 +316,16 @@ macro_rules! array_sql {
                 params.array(self, $oid, $element)
             }
         }
+        impl<const N: usize> SqlType for [core::Option<$ty>; N] {
+            fn oid() -> u32 { $oid }
+        }
         impl<const N: usize> ToSql for [core::Option<$ty>; N] {
             fn to_sql(&self, params: &mut Params) -> Result<(), Error> {
                 params.array(self, $oid, $element)
             }
         }
         impl<const N: usize> FromSql for [$ty; N] {
-            fn accepts(oid: u32) -> bool { oid == $oid }
+            fn accepts(oid: u32) -> bool { oid == $oid || compatible_member($oid, oid) != 0 }
             fn from_sql(row: &crate::Row, column: usize) -> Result<Self, Error> {
                 let mut values = [$zero; N];
                 match row.array(column, $oid, $element, &mut values) {
@@ -465,7 +478,7 @@ const MAX_NANOS: i128 = PG_EPOCH_NANOS + 9223372036854775807i128 * 1000 + 999;
 pub(crate) fn timestamp_type(oid: u32) -> bool { oid == TIMESTAMP || oid == TIMESTAMPTZ }
 
 /// UTC time at PostgreSQL precision. Negative Unix times precede 1970.
-#[derive(Drop)]
+#[derive(Copy, Drop)]
 pub struct SystemTime { micros: i64 }
 
 impl SystemTime {
@@ -502,5 +515,35 @@ impl FromSql for SystemTime {
             Ok(micros) => Ok(SystemTime { micros }),
             Err(e) => Err(e),
         }
+    }
+}
+
+pub const INET_ARRAY: u32 = 1041;
+pub const UUID_ARRAY: u32 = 2951;
+pub const TIMESTAMP_ARRAY: u32 = 1115;
+pub const TIMESTAMPTZ_ARRAY: u32 = 1185;
+
+// The supported source and target member codecs share their wire layout.
+// Return zero for an incompatible pair.
+pub(crate) fn compatible_member(source: u32, target: u32) -> u32 {
+    if source == TEXT_ARRAY { return text_element(target); }
+    if source == TIMESTAMP_ARRAY || source == TIMESTAMPTZ_ARRAY {
+        if target == TIMESTAMP_ARRAY { return TIMESTAMP; }
+        if target == TIMESTAMPTZ_ARRAY { return TIMESTAMPTZ; }
+    }
+    0
+}
+
+array_sql!(IpAddr, IpAddr::V4([0u8; 4]), INET_ARRAY, INET);
+array_sql!(Uuid, Uuid::from_bytes([0u8; 16]), UUID_ARRAY, UUID);
+array_sql!(SystemTime, SystemTime { micros: 0 }, TIMESTAMPTZ_ARRAY, TIMESTAMPTZ);
+
+impl Params {
+    pub fn timestamp_array<const N: usize>(&mut self, values: &[SystemTime; N]) -> Result<(), Error> {
+        self.array(values, TIMESTAMP_ARRAY, TIMESTAMP)
+    }
+    pub fn nullable_timestamp_array<const N: usize>(&mut self, values: &[core::Option<SystemTime>; N])
+        -> Result<(), Error> {
+        self.array(values, TIMESTAMP_ARRAY, TIMESTAMP)
     }
 }

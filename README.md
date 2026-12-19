@@ -29,7 +29,7 @@ Use a disposable local cluster with trusted local users. The client speaks proto
 - `query_int4` and `wire::encode` keep the original one-parameter API with a 448-byte SQL limit.
 - `query` returns owned `Rows`. Call `len` and `get(index)` to read each `Row`. Use `query_one` for exactly one result or `query_opt` for zero or one (`MaybeRow`). Cardinality mismatches return `Error::RowCount`.
 - `query_scalar` requires exactly one column. Use `get::<i32>(index)` or another `FromSql` type on the result. `query_one_scalar` returns a single typed value. `query_opt_scalar` returns `MaybeScalar`, where absence means the query returned no rows. A NULL field still returns `Error::Null`.
-- `prepare` asks PostgreSQL to infer types. `prepare_typed` accepts an array of parameter OIDs. Both return a named `Statement` with `param_count`, `params`, `columns`, `column_type` and `column_name`. Use the first `param_count()` entries of `params()`. Pass `&statement` to the usual query and execute methods. Bind checks parameter counts and exact OIDs before writing. Statements and portals carry their originating backend ID, private startup key, address family and port, so reusing a process ID alone cannot transfer a handle to a new session. Keep statements with their originating client. Call `close_statement(statement)` to release the server resource, or close the connection.
+- `prepare` asks PostgreSQL to infer types. `prepare_typed` accepts an array of parameter OIDs. Both return a named `Statement` with `param_count`, `params`, `columns`, `column_type` and `column_name`. Use the first `param_count()` entries of `params()`. Pass `&statement` to the usual query and execute methods. Bind checks parameter counts and compatible OIDs before writing. Statements and portals carry their originating backend ID, private startup key, address family and port, so reusing a process ID alone cannot transfer a handle to a new session. Keep statements with their originating client. Call `close_statement(statement)` to release the server resource, or close the connection.
 - `query_typed`, `query_typed_one`, `query_typed_opt` and `execute_typed` accept SQL bytes and `Params`. All SQL-byte queries already send their parameter OIDs in Parse, so these methods share that single-round-trip implementation.
 - `Row` supports `column_index` by exact name, `column_type`, `is_null`, `try_get` via `types::FromSql`, explicit signed integer and bool accessors, and `bytes` into a caller-owned buffer. Indices start at zero. Type mismatches, SQL NULL and missing columns are distinct errors.
 - `execute` returns the affected row count from CommandComplete. `batch_execute` runs trusted SQL through the simple-query protocol, discarding results. Never interpolate untrusted values into a batch.
@@ -447,8 +447,10 @@ PostgreSQL `"char"` maps to signed `i8`, including nullable values and
 one-dimensional arrays. For nullable elements use `nullable_char_array`.
 SQL `char(n)` maps to `Text<N>` and retains trailing spaces. Text also
 decodes `name`, `varchar` and their arrays. Prepared statements accept
-text scalar parameters for these types. Prepared array parameters still
-require exact array OIDs. `Row::try_get` checks `FromSql::accepts` before
+text scalar parameters for these types. Prepared statements and portals accept
+typed text arrays for VARCHAR[], BPCHAR[] and NAME[]. They write the
+expected member OID into the outgoing packet and leave the original
+parameters reusable. Raw binary arrays still require exact OIDs. `Row::try_get` checks `FromSql::accepts` before
 decoding NULL, so a mismatched optional type returns `WrongType`. Custom
 decoders default to accepting any OID unless they override this method.
 
@@ -476,7 +478,10 @@ writes use full host masks and reads discard the prefix length. Select
 `masklen(address)` separately to retain it. CIDR has a different OID and
 is rejected. `types::Uuid::from_bytes` and `as_bytes` use 16 bytes in wire
 order. Both types support `Params::push`, `Row::try_get` and nullable
-scalars. Array codecs and textual parsing are outside these adapters.
+scalars. Fixed-length arrays use `[IpAddr; N]` and `[Uuid; N]`. IPv4 and
+IPv6 may share a single array. For nullable elements bind an array of
+options and read with `row.nullable_inet_array` or
+`row.nullable_uuid_array`. Textual parsing is outside these adapters.
 
 ### Timestamps
 
@@ -495,3 +500,13 @@ so prepared statements accept either binding. `Row::try_get` reads both
 into `SystemTime` or `core::Option<SystemTime>`. A timestamp without
 time zone is interpreted as UTC. The adapter has no local time zone
 or calendar API. See [the live timestamp checks](tests/advanced.rt).
+
+For `[SystemTime; N]` and arrays of optional times, `push` defaults to
+TIMESTAMPTZ[]. Use `params.timestamp_array(&values)` or
+`params.nullable_timestamp_array(&values)` to specify TIMESTAMP[] in
+an unprepared query. Prepared statements and portals accept either
+typed binding for either timestamp array type. Read both with
+`row.try_get::<[SystemTime; N]>(column)` or, for nullable elements,
+`row.nullable_timestamp_array(column, &mut values)`. SQL NULL for the
+entire column uses `core::Option<[SystemTime; N]>`. The same fixed-length
+and packet limits apply as for numeric arrays.

@@ -410,9 +410,8 @@ impl Row {
         oid: u32, element: u32, values: &mut [T; N]) -> Result<(), Error> {
         let size = match self.size(column) { Ok(n) => n, Err(e) => return Err(e) };
         let actual = self.oids[column];
-        let element = if oid == types::TEXT_ARRAY && types::text_element(actual) != 0 {
-            types::text_element(actual)
-        } else if actual == oid { element } else { return Err(Error::WrongType(actual)); };
+        let element = if actual == oid { element } else { types::compatible_member(oid, actual) };
+        if element == 0 { return Err(Error::WrongType(actual)); }
         let start = self.fields[column] + 4;
         let end = start + size;
         if size < 12 || integer(&self.bytes, start + 8) != element {
@@ -468,6 +467,10 @@ nullable_array!(nullable_oid_array, u32, types::OID_ARRAY, types::OID);
 nullable_array!(nullable_bool_array, bool, types::BOOL_ARRAY, types::BOOL);
 nullable_array!(nullable_float4_array, f32, types::FLOAT4_ARRAY, types::FLOAT4);
 nullable_array!(nullable_float8_array, f64, types::FLOAT8_ARRAY, types::FLOAT8);
+
+nullable_array!(nullable_inet_array, types::IpAddr, types::INET_ARRAY, types::INET);
+nullable_array!(nullable_uuid_array, types::Uuid, types::UUID_ARRAY, types::UUID);
+nullable_array!(nullable_timestamp_array, types::SystemTime, types::TIMESTAMPTZ_ARRAY, types::TIMESTAMPTZ);
 
 impl types::FromSql for types::IpAddr {
     fn accepts(oid: u32) -> bool { oid == types::INET }

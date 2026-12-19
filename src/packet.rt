@@ -73,7 +73,7 @@ impl Packet {
         let mut i = 0usize;
         p.short(count);
         while i < count { p.int(params.types[i]); i += 1; }
-        p.bind(0, params);
+        p.bind(0, params, &params.types);
         Ok(p)
     }
 
@@ -91,7 +91,28 @@ impl Packet {
         self.byte(0);
     }
 
-    fn bind(&mut self, id: u32, params: &Params) {
+    // Only retag the packet copy, after Statement::validate has checked
+    // compatibility. A typed array header always contains a four-byte OID.
+    fn arguments(&mut self, params: &Params, targets: &[u32; 16]) {
+        let base = self.used;
+        self.raw(&params.bytes, params.used);
+        let mut i = 0usize;
+        while i < params.len() {
+            if params.types[i] != targets[i] {
+                if let crate::types::Binding::Array(offset) = params.bindings[i] {
+                    let member = crate::types::compatible_member(params.types[i], targets[i]);
+                    let at = base + offset;
+                    self.bytes[at] = (member >> 24) as u8;
+                    self.bytes[at + 1] = (member >> 16) as u8;
+                    self.bytes[at + 2] = (member >> 8) as u8;
+                    self.bytes[at + 3] = member as u8;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn bind(&mut self, id: u32, params: &Params, targets: &[u32; 16]) {
         let size = if id == 0 { 0usize } else { 8usize };
         // One binary format code covers every input. Request binary results.
         self.byte(b'B');
@@ -101,15 +122,15 @@ impl Packet {
         self.short(1);
         self.short(1);
         self.short(params.len());
-        self.raw(&params.bytes, params.used);
+        self.arguments(params, targets);
         self.short(1);
         self.short(1);
         self.raw(b"D\0\0\0\x06P\0E\0\0\0\x09\0\0\0\0\0S\0\0\0\x04", 22);
     }
 
-    pub(crate) fn prepared(id: u32, params: &Params) -> Packet {
+    pub(crate) fn prepared(id: u32, params: &Params, targets: &[u32; 16]) -> Packet {
         let mut p = Packet::new();
-        p.bind(id, params);
+        p.bind(id, params, targets);
         p
     }
 
@@ -258,7 +279,7 @@ impl Packet {
         p
     }
 
-    pub(crate) fn bind_portal(id: u32, statement: u32, params: &Params) -> Packet
+    pub(crate) fn bind_portal(id: u32, statement: u32, params: &Params, targets: &[u32; 16]) -> Packet
         requires { id > 0 }
         requires { statement > 0 }
     {
@@ -270,7 +291,7 @@ impl Packet {
         p.short(1);
         p.short(1);
         p.short(params.len());
-        p.raw(&params.bytes, params.used);
+        p.arguments(params, targets);
         p.short(1);
         p.short(1);
         p.literal(b"S\0\0\0\x04");

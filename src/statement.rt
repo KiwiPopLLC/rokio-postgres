@@ -50,7 +50,14 @@ impl Statement {
         while i < self.count {
             let text = params.types[i] == crate::types::TEXT && crate::types::text_type(self.params[i]);
             let time = crate::types::timestamp_type(params.types[i]) && crate::types::timestamp_type(self.params[i]);
-            if params.types[i] != self.params[i] && !text && !time { return Err(Error::WrongType(self.params[i])); }
+            if params.types[i] != self.params[i] && !text && !time {
+                if crate::types::compatible_member(params.types[i], self.params[i]) == 0 {
+                    return Err(Error::WrongType(self.params[i]));
+                }
+                if let crate::types::Binding::Exact = params.bindings[i] {
+                    return Err(Error::WrongType(self.params[i]));
+                }
+            }
             i += 1;
         }
         Ok(())
@@ -60,6 +67,6 @@ impl Statement {
 impl ToStatement for Statement {
     fn bind(&self, params: &Params, client: &crate::Client) -> Result<Packet, Error> {
         if let Err(e) = self.validate(params, client) { return Err(e); }
-        Ok(Packet::prepared(self.id, params))
+        Ok(Packet::prepared(self.id, params, &self.params))
     }
 }

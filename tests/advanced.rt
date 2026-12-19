@@ -5,6 +5,7 @@ use rokio_postgres::error::SqlState;
 use rokio_postgres::{Client, Config, Error, MaybeRow, Params, types};
 
 async fn typed(client: &mut Client) -> u8 {
+    let vectors = typed_arrays(client).await; if vectors != 0 { return vectors; }
     let dates = timestamps(client).await; if dates != 0 { return dates; }
     let ips = addresses(client).await; if ips != 0 { return ips; }
     let chars = characters(client).await; if chars != 0 { return chars; }
@@ -484,5 +485,97 @@ async fn timestamps(client: &mut Client) -> u8 {
     let r = match client.query_one(b"SELECT $1, $2", &p).await { Ok(r) => r, _ => return 174 };
     match r.column_type(0) { Ok(1114) => {}, _ => return 175 }
     match r.column_type(1) { Ok(1184) => {}, _ => return 176 }
+    0
+}
+
+async fn typed_arrays(client: &mut Client) -> u8 {
+    use types::{IpAddr, Uuid, SystemTime};
+    let a = IpAddr::V4([192, 0, 2, 17]);
+    let b = IpAddr::V6([32, 1, 13, 184, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 15]);
+    let id = Uuid::from_bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 255]);
+    let epoch = 946684800000000000i128;
+    let t = match SystemTime::from_unix_nanos(epoch - 1999) { Ok(v) => v, _ => return 1 };
+    let u = match SystemTime::from_unix_nanos(epoch + 1999) { Ok(v) => v, _ => return 2 };
+    let mut p = Params::new();
+    match p.push(&[id; 102]) { Err(Error::Capacity(_)) => {}, _ => return 3 }
+    if !p.is_empty() { return 4; }
+    if let Err(_) = p.push(&[a, b]) { return 5; }
+    if let Err(_) = p.push(&[Some(id), None]) { return 6; }
+    if let Err(_) = p.push(&[t, u]) { return 7; }
+    if let Err(_) = p.nullable_timestamp_array(&[None, Some(t)]) { return 8; }
+    let null: core::Option<[SystemTime; 2]> = None;
+    if let Err(_) = p.push(&null) { return 9; }
+    if let Err(_) = p.push(&[id; 0]) { return 10; }
+    if let Err(_) = p.push(&[Some(b), None]) { return 11; }
+    let name = match Text::<8>::new(b"kiwi") { Ok(v) => v, _ => return 12 };
+    if let Err(_) = p.push(&[name]) { return 13; }
+    let stmt = match client.prepare(b"SELECT $1::inet[], $2::uuid[], $3::timestamp[], $4::timestamptz[], $5::timestamp[], $6::uuid[], $7::inet[], $8::varchar[]").await {
+        Ok(s) => s, _ => return 14,
+    };
+    let r = match client.query_one(&stmt, &p).await { Ok(r) => r, _ => return 15 };
+    let ips = match r.try_get::<[IpAddr; 2]>(0) { Ok(v) => v, _ => return 16 };
+    match ips[0] { IpAddr::V4(v) => if v[3] != 17 { return 17; }, _ => return 18 }
+    match ips[1] { IpAddr::V6(v) => if v[15] != 15 { return 19; }, _ => return 20 }
+    let mut ids = [None, None];
+    if let Err(_) = r.nullable_uuid_array(1, &mut ids) { return 21; }
+    match &ids[0] { Some(v) => if v.as_bytes()[15] != 255 { return 22; }, _ => return 23 }
+    if let Some(_) = &ids[1] { return 24; }
+    match r.try_get::<[Uuid; 2]>(1) { Err(Error::Null(_)) => {}, _ => return 25 }
+    let times = match r.try_get::<[SystemTime; 2]>(2) { Ok(v) => v, _ => return 26 };
+    if times[0].unix_nanos() != epoch - 1000 || times[1].unix_nanos() != epoch + 1000 { return 27; }
+    let mut dates = [None, None];
+    if let Err(_) = r.nullable_timestamp_array(3, &mut dates) { return 28; }
+    if let Some(_) = &dates[0] { return 29; }
+    match &dates[1] { Some(v) => if v.unix_nanos() != epoch - 1000 { return 30; }, _ => return 31 }
+    match r.try_get::<core::Option<[SystemTime; 2]>>(4) { Ok(None) => {}, _ => return 32 }
+    match r.try_get::<core::Option<[Uuid; 2]>>(4) { Err(Error::WrongType(1115)) => {}, _ => return 33 }
+    if let Err(_) = r.try_get::<[Uuid; 0]>(5) { return 34; }
+    let mut addresses = [None, None];
+    if let Err(_) = r.nullable_inet_array(6, &mut addresses) { return 35; }
+    match &addresses[0] { Some(IpAddr::V6(v)) => if v[15] != 15 { return 36; }, _ => return 37 }
+    if let Some(_) = &addresses[1] { return 38; }
+    match r.try_get::<[Text<8>; 1]>(7) {
+        Ok(v) => if v[0].len() != 4 { return 39; }, _ => return 40,
+    }
+    let mut tx = match client.transaction().await { Ok(v) => v, _ => return 41 };
+    let portal = match tx.bind(&stmt, &p).await { Ok(v) => v, _ => return 42 };
+    let rows = match tx.query_portal(&portal, 1).await { Ok(v) => v, _ => return 43 };
+    let row = match rows.get(0) { Ok(v) => v, _ => return 44 };
+    if let Err(_) = row.try_get::<[SystemTime; 2]>(2) { return 45; }
+    if let Err(_) = tx.rollback().await { return 46; }
+    if let Err(_) = client.close_statement(stmt).await { return 47; }
+    // Retagging a prepared packet must leave the source bindings unchanged.
+    let r = match client.query_one(b"SELECT $1,$2,$3,$4,$5,$6,$7,$8", &p).await {
+        Ok(r) => r, _ => return 48,
+    };
+    match r.column_type(2) { Ok(1185) => {}, _ => return 49 }
+    match r.column_type(3) { Ok(1115) => {}, _ => return 50 }
+    if let Err(_) = r.try_get::<[SystemTime; 2]>(2) { return 51; }
+    p.clear();
+    let stmt = match client.prepare(b"SELECT $1::timestamp[]").await { Ok(v) => v, _ => return 52 };
+    if let Err(_) = p.raw(types::TIMESTAMPTZ_ARRAY, b"", 0) { return 53; }
+    match client.query_one(&stmt, &p).await { Err(Error::WrongType(1115)) => {}, _ => return 54 }
+    p.clear();
+    if let Err(_) = p.push(&[id]) { return 55; }
+    match client.query_one(&stmt, &p).await { Err(Error::WrongType(1115)) => {}, _ => return 56 }
+    p.clear();
+    if let Err(_) = p.timestamp_array(&[t]) { return 57; }
+    if let Err(_) = client.query_one(&stmt, &p).await { return 58; }
+    if let Err(_) = client.close_statement(stmt).await { return 59; }
+    let stmt = match client.prepare(b"SELECT $1::name[], $2::bpchar[]").await {
+        Ok(s) => s, _ => return 60,
+    };
+    p.clear();
+    if let Err(_) = p.push(&[name]) { return 61; }
+    if let Err(_) = p.push(&[Some(name), None]) { return 62; }
+    let r = match client.query_one(&stmt, &p).await { Ok(r) => r, _ => return 63 };
+    match r.try_get::<[Text<8>; 1]>(0) {
+        Ok(v) => if v[0].len() != 4 || v[0].bytes()[3] != b'i' { return 64; }, _ => return 65,
+    }
+    let mut chars: [core::Option<Text<8>>; 2] = [None, None];
+    if let Err(_) = r.nullable_text_array(1, &mut chars) { return 66; }
+    match &chars[0] { Some(v) => if v.len() != 4 || v.bytes()[3] != b'i' { return 67; }, _ => return 68 }
+    if let Some(_) = &chars[1] { return 69; }
+    if let Err(_) = client.close_statement(stmt).await { return 70; }
     0
 }

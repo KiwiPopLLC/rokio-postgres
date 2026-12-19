@@ -44,7 +44,7 @@ impl<'a> Transaction<'a> {
         if self.client.last_id == 4294967295 { return Err(Error::WrongConnection); }
         self.client.last_id += 1;
         let id = self.client.last_id;
-        self.client.outbox = Packet::bind_portal(id, statement.id, params);
+        self.client.outbox = Packet::bind_portal(id, statement.id, params, statement.params());
         if let Err(e) = self.client.exchange(Exchange::BindPortal, self.depth).await { return Err(e); }
         Ok(Portal { id, backend: self.client.backend, key: self.client.key, address: self.client.address })
     }
