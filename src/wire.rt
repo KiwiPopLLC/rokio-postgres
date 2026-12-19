@@ -108,6 +108,7 @@ pub struct Decoder {
     pub(crate) backend: u32,
     pub(crate) key: u32,
     portal: bool,
+    pub(crate) suspended: bool,
     streaming: bool,
     row_pending: bool,
     message_size: usize,
@@ -133,7 +134,7 @@ impl Decoder {
         Decoder {
             frame: [0u8; 4096], used: 0, target: 5, phase,
             copy_pending: false, copy_size: 0, binary_columns: 0,
-            backend: 0, key: 0, portal: false, streaming: false, row_pending: false, message_size: 0, parameter_size: 0, count: 0, params: [0u32; 16],
+            backend: 0, key: 0, portal: false, suspended: false, streaming: false, row_pending: false, message_size: 0, parameter_size: 0, count: 0, params: [0u32; 16],
             messages: crate::SimpleQueryMessages::new(), capture: false,
             rows: Rows::new(), status: 0, startup: false, overflow: 0, failed: false, code: [0u8; 5], diagnostic: core::Option::None,
         }
@@ -346,6 +347,7 @@ impl Decoder {
                         Err(e) => return Err(e),
                     }
                 } else if tag == b's' && self.portal && size == 5 {
+                    self.suspended = true;
                     self.phase = Phase::Sync;
                 } else if tag == b'C' {
                     if let Err(e) = self.rows.complete(&self.frame, size) { return Err(e); }

@@ -525,3 +525,50 @@ typed binding for either timestamp array type. Read both with
 `row.nullable_timestamp_array(column, &mut values)`. SQL NULL for the
 entire column uses `core::Option<[SystemTime; N]>`. The same fixed-length
 and packet limits apply as for numeric arrays.
+
+### Binding SQL text and streaming portal pages
+
+Like [tokio-postgres](https://docs.rs/tokio-postgres/latest/tokio_postgres/struct.Transaction.html#method.bind_raw),
+`Transaction::bind` and `bind_raw` accept either a prepared statement or
+SQL bytes. For example, inside an open transaction you can use
+
+```rattle
+let portal = match tx.bind_raw(b"SELECT generate_series($1::int4, $2::int4)", &[1i32, 3]).await {
+    Ok(p) => p, Err(e) => return Err(e),
+};
+let first = match tx.query_portal(&portal, 2).await {
+    Ok(rows) => rows, Err(e) => return Err(e),
+};
+```
+
+Both methods accept `&Params` for mixed types. `bind_raw` also accepts a
+borrowed fixed array of up to 16 values of one `ToSql` type, each encoding
+exactly one parameter. Custom collections can implement
+`portal::BindParams`. The encoded payload limit is 2048 bytes.
+SQL text uses an extra Parse/Describe exchange on the unnamed statement
+to infer parameter types. A later parse leaves already bound portals
+intact. Invalid SQL can abort the transaction. Parameter count and type
+mismatches detected after Describe leave the transaction usable.
+Prepared statements skip that extra exchange.
+
+Signed `i32` and unsigned `u32` page limits are supported. Zero or a
+negative limit requests all remaining rows. The collected response
+still has a 64-row bound. Use `query_portal_raw` for larger results.
+After `next()` reaches `MaybeRow::None`, a suspended page has
+`is_suspended() == true` and `rows_affected()` returns `Error::NotReady`
+because PostgreSQL sent no command count. The existing consuming
+`finish()` returns zero for a suspended page. Fetch the next page
+sequentially with the same portal. The transaction borrows the client
+exclusively and exposes a read-only `client()` view.
+
+### Cancellation on a caller-supplied transport
+
+`CancelToken::cancel_query_raw(stream)` consumes a fresh trusted connection
+to the same PostgreSQL server. It writes the private cancellation request,
+flushes and shuts down the writer. The caller is responsible for selecting
+and securing this connection. No TLS negotiation or peer check occurs
+here. Never reuse the query connection or send the request to another
+destination. Success means the request was sent. Check the interrupted
+query's SQLSTATE for the outcome. Client and Transaction also expose
+`cancel_query` and `cancel_query_raw`. Take a separate token before starting
+a query when you need concurrent cancellation. See [portal tests](tests/portal.rt).

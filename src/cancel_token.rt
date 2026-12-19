@@ -1,5 +1,5 @@
 //! PostgreSQL protocol 3.0 out-of-band query cancellation.
-use rokio::io::AsyncReadExt;
+use rokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use crate::{Error, packet::Packet};
 
 
@@ -11,6 +11,17 @@ pub struct CancelToken {
 }
 
 impl CancelToken {
+    /// Consume a fresh trusted transport to this backend. As in
+    /// tokio-postgres, success means the cancellation was sent.
+    pub async fn cancel_query_raw<S: AsyncRead + AsyncWrite + Drop>(&self, mut stream: S)
+        -> Result<(), Error> {
+        if self.backend == 0 { return Err(Error::WrongConnection); }
+        let packet = Packet::cancel(self.backend, self.key);
+        if let Err(e) = stream.write_all(&packet.bytes, packet.used).await { return Err(Error::Io(e)); }
+        if let Err(e) = stream.flush().await { return Err(Error::Io(e)); }
+        match stream.shutdown().await { Ok(()) => Ok(()), Err(e) => Err(Error::Io(e)) }
+    }
+
     /// Wait for the cancellation socket to close. The query's SQLSTATE is
     /// the only indication of whether cancellation won the race.
     pub async fn cancel_query(&self) -> Result<(), Error> {

@@ -140,6 +140,17 @@ impl Client {
 
     pub fn pipeline(&mut self) -> Pipeline<'_> { Pipeline::new(self, 0) }
 
+    pub async fn cancel_query(&self) -> Result<(), Error> {
+        let token = self.cancel_token();
+        token.cancel_query().await
+    }
+
+    pub async fn cancel_query_raw<S: rokio::io::AsyncRead + rokio::io::AsyncWrite + Drop>(&self, stream: S)
+        -> Result<(), Error> {
+        let token = self.cancel_token();
+        token.cancel_query_raw(stream).await
+    }
+
     pub fn cancel_token(&self) -> CancelToken {
         CancelToken { address: self.address, backend: self.backend, key: self.key }
     }

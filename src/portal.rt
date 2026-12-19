@@ -6,3 +6,42 @@ pub struct Portal {
     pub(crate) key: u32,
     pub(crate) address: crate::transport::Address,
 }
+
+/// A pre-encoded parameter list or a borrowed, exact-size array of
+/// ToSql values. The caller retains ownership in either case.
+pub trait BindParams {
+    fn encode<'a>(&'a self, scratch: &'a mut crate::Params) -> Result<&'a crate::Params, crate::Error>;
+}
+
+impl BindParams for crate::Params {
+    fn encode<'a>(&'a self, scratch: &'a mut crate::Params) -> Result<&'a crate::Params, crate::Error> {
+        Ok(self)
+    }
+}
+
+impl<T: crate::types::ToSql, const N: usize> BindParams for [T; N] {
+    fn encode<'a>(&'a self, scratch: &'a mut crate::Params) -> Result<&'a crate::Params, crate::Error> {
+        if N > 16 { return Err(crate::Error::Capacity(16)); }
+        scratch.clear();
+        let mut i = 0usize;
+        while i < N {
+            if let Err(e) = scratch.push(&self[i]) { return Err(e); }
+            if scratch.len() != i + 1 { return Err(crate::Error::ParameterCount(N)); }
+            i += 1;
+        }
+        Ok(scratch)
+    }
+}
+
+/// Keep existing unsigned callers while accepting Tokio's signed limits.
+pub trait PortalLimit: Drop {
+    fn rows(self) -> u32;
+}
+
+impl PortalLimit for i32 {
+    fn rows(self) -> u32 { if self < 0 { 0 } else { self as u32 } }
+}
+
+impl PortalLimit for u32 {
+    fn rows(self) -> u32 { self }
+}
