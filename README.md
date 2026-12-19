@@ -2,6 +2,8 @@
 
 An experimental asynchronous PostgreSQL client for [Rattle](https://github.com/anthropics/rattle) on [Rokio](https://github.com/KiwiPopLLC/rokio). The API follows [tokio-postgres](https://docs.rs/tokio-postgres/latest/tokio_postgres/) where Rattle's bootstrap core permits it. Each client owns its transport. Awaiting a request drives that connection directly.
 
+[tokio-postgres compatibility and remaining differences](PARITY.md)
+
 ```rattle
 use rokio_postgres::{Client, Error, Params};
 

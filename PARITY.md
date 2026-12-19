@@ -1,0 +1,37 @@
+# Compatibility with tokio-postgres
+
+[Reference source](https://github.com/rust-postgres/rust-postgres/tree/fba8a4ba40e3bda6cdee5b821c7ebc4e4e5e5d33/tokio-postgres/src) · [Upstream tests](https://github.com/rust-postgres/rust-postgres/tree/fba8a4ba40e3bda6cdee5b821c7ebc4e4e5e5d33/tokio-postgres/tests/test) · [Build and test](README.md#build-and-test)
+
+## Database workflows
+
+| Workflow | Rokio Postgres checks |
+| --- | --- |
+| Select an endpoint and connect a caller-provided stream | [Configuration](tests/advanced.rt), [wire protocol](tests/wire.rt), [raw streams](tests/raw.rt) |
+| Bind parameters, stream rows and resume cursors | [Prepared statements](tests/prepared.rt), [streams](tests/streaming.rt), [portals](tests/portal.rt) |
+| Recover from errors and coordinate transactions | [Pipelines](tests/pipeline.rt), [nested transactions](tests/nested.rt) |
+| Exchange bulk data, JSON and asynchronous messages | [Binary COPY](tests/binary_copy.rt), [JSON](tests/json.rt), [notifications](tests/notify.rt) |
+
+Use a disposable local PostgreSQL cluster for live tests. The JSON adapter
+uses Ravel JSON. The Raxum notification integration also exercises
+LISTEN/NOTIFY over a live connection.
+
+## Remaining differences
+
+* Built-in transport supports loopback TCP and local Unix sockets with
+  trusted authentication. Password authentication, TLS and remote host
+  resolution are unavailable. `connect_raw` accepts an existing stream
+  and requires a separate caller-supplied stream for raw cancellation.
+* The client drives requests and borrows a connection for message polling.
+  Use explicit pipelines. There is no independently spawned connection
+  driver or automatic pipelining of concurrent query futures.
+* Type coverage is finite. Arrays are one-dimensional. A streamed row
+  has room for 16 columns and 4096 bytes. Collected extended results also
+  have a 64-row limit. Use streaming for larger result sets and check the
+  README for the independent message and parameter limits.
+
+## Reproducing the checks
+
+Follow the README for the manifests and any fixtures. The linked Rattle tests
+exercise this port. The Rust links identify the reference behavior. The
+self-hosted compiler's `--unproved` mode compiles these tests without
+verifying source contracts. Run the resulting programs to check behavior.
