@@ -34,6 +34,7 @@ async fn live(port: u16) -> u8 {
     match row.try_get::<core::Option<Json<core::Option<Item>>>>(3) { Ok(Some(Json(None))) => {}, _ => return 23 }
     match row.try_get::<Json<Item>>(4) { Err(Error::WrongType(23)) => {}, _ => return 24 }
     match row.try_get::<Json<Item>>(5) { Err(Error::JsonData(_)) => {}, _ => return 25 }
+    let rc = tagged(&mut client).await; if rc != 0 { return rc; }
     let code = roundtrip(&mut client).await; if code != 0 { return code; }
     match client.check_connection().await { Ok(()) => 0, _ => 26 }
 }
@@ -93,4 +94,25 @@ async fn roundtrip(client: &mut rokio_postgres::Client) -> u8 {
         Ok(Some(x)) => if !same(&x, b"null") { return 39; }, _ => return 40,
     }
     match row.try_get::<RawJson<4>>(1) { Err(Error::Capacity(4)) => 0, _ => 41 }
+}
+
+ravel::record! {
+    #[ravel(tag = "kind")]
+    enum Change { Add(Item), Empty }
+}
+
+async fn tagged(client: &mut rokio_postgres::Client) -> u8 {
+    let mut p = Params::new();
+    if let Err(_) = p.push(&Json(Change::Add(Item { id: 71, ok: true }))) { return 45; }
+    let row = match client.query_one(b"SELECT $1::jsonb AS data, $1::jsonb ->> 'kind', '{\"kind\":\"Add\"}'::json", &p).await {
+        Ok(v) => v, _ => return 46,
+    };
+    match row.try_get::<Json<Change>>(0) {
+        Ok(Json(Change::Add(v))) => if v.id != 71 || !v.ok { return 47; },
+        _ => return 48,
+    }
+    let mut buf = [0u8; 3];
+    match row.bytes(1, &mut buf) { Ok(3) => {}, _ => return 49 }
+    if buf[0] != 65 || buf[1] != 100 || buf[2] != 100 { return 50; }
+    match row.try_get::<Json<Change>>(2) { Err(Error::JsonData(_)) => 0, _ => 51 }
 }

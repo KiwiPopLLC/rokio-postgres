@@ -438,3 +438,7 @@ The adapter validates returned text with the same document limits as
 typed JSON. N limits the stored fragment after trimming outer whitespace.
 The [live tests](tests/json.rt) cover version errors, insufficient
 capacity, SQL NULL, JSON null and normalization.
+
+The [JSONB integration test](tests/json.rt) sends a tagged enum wrapping
+a record, reads the tag using PostgreSQL's `->>` operator and decodes
+the result back into the enum. A missing required field yields `JsonData`.
