@@ -90,6 +90,8 @@ async fn live(port: u16) -> u8 {
     if rc != 0 { return rc; }
     let rc = prepared(&c).await;
     if rc != 0 { return rc; }
+    let rc = scalars(&c).await;
+    if rc != 0 { return rc; }
     let rc = commands(c).await;
     if rc != 0 { return rc; }
     match handle.await { Ok(Ok(())) => 0, _ => 28 }
@@ -205,4 +207,45 @@ async fn concurrent(c: &driver::Client) -> u8 {
     let three = rokio::task::spawn(group(c.clone(), 16));
     if let Err(_) = c.batch_execute(b"SELECT pg_sleep(0.05)").await { return 69; }
     match rokio::join!(one, two, three) { (Ok(true), Ok(true), Ok(true)) => 0, _ => 70 }
+}
+
+async fn scalars(c: &driver::Client) -> u8 {
+    use rokio_postgres::{MaybeScalar, MaybeRow};
+    let p = Params::new();
+    let mut v = Params::new();
+    if let Err(_) = v.int4(21) { return 91; }
+    let stmt = match c.prepare(b"SELECT $1::int4 * 2").await { Ok(s) => s, _ => return 92 };
+    let (a, b, d) = rokio::join!(c.query_one_scalar(&stmt, &v),
+        c.query_scalar(b"SELECT generate_series(1,3)", &p),
+        c.query_opt_scalar(b"SELECT 1, 2 WHERE false", &p));
+    let one: Result<i32, Error> = a;
+    match one { Ok(42) => {}, _ => return 93 }
+    let rows = match b { Ok(rows) => rows, _ => return 94 };
+    if rows.len() != 3 { return 95; }
+    match rows.get::<i32>(2) { Ok(3) => {}, _ => return 96 }
+    let opt: Result<MaybeScalar<i32>, Error> = d;
+    match opt { Ok(MaybeScalar::None) => {}, _ => return 97 }
+    if let Err(_) = c.close_statement(stmt).await { return 98; }
+    let value: Result<i32, Error> = c.query_one_scalar(b"SELECT 1, 2 WHERE false", &p).await;
+    match value { Err(Error::RowCount(0)) => {}, _ => return 99 }
+    let many: Result<MaybeScalar<i32>, Error> = c.query_opt_scalar(b"SELECT 1, generate_series(1,2)", &p).await;
+    match many { Err(Error::RowCount(2)) => {}, _ => return 100 }
+    match c.query_scalar(b"SELECT 1, 2 WHERE false", &p).await {
+        Ok(v) => if !v.is_empty() { return 101; }, _ => return 102,
+    }
+    match c.query_scalar(b"SELECT 1, 2", &p).await { Err(Error::Column(1)) => {}, _ => return 103 }
+    let null: Result<i32, Error> = c.query_one_scalar(b"SELECT NULL::int4", &p).await;
+    match null { Err(Error::Null(0)) => {}, _ => return 104 }
+    let wrong: Result<bool, Error> = c.query_one_scalar(b"SELECT 1", &p).await;
+    match wrong { Err(Error::WrongType(_)) => {}, _ => return 105 }
+    if let Err(_) = c.batch_execute(b"CREATE TEMP TABLE typed(i int)").await { return 106; }
+    let (x, y, z, w) = rokio::join!(biased;
+        c.execute_typed(b"INSERT INTO typed VALUES ($1)", &v),
+        c.query_typed_one(b"SELECT i + $1 FROM typed", &v),
+        c.query_typed_opt(b"SELECT i FROM typed WHERE i > $1", &v),
+        c.query_typed(b"SELECT $1", &v));
+    match x { Ok(1) => {}, _ => return 107 }
+    match y { Ok(r) => match r.int4(0) { Ok(42) => {}, _ => return 108 }, _ => return 109 }
+    match z { Ok(MaybeRow::None) => {}, _ => return 110 }
+    match w { Ok(rows) => match rows.get(0) { Ok(r) => match r.int4(0) { Ok(21) => 0, _ => 113 }, _ => 111 }, _ => 112 }
 }

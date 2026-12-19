@@ -145,6 +145,44 @@ impl Client {
         match self.query(sql, params).await { Ok(r) => Ok(r.rows_affected()), Err(e) => Err(e) }
     }
 
+    pub async fn query_scalar<S: ToStatement>(&self, sql: &S, params: &Params)
+        -> Result<crate::ScalarRows, Error> {
+        match self.query(sql, params).await {
+            Ok(rows) => crate::ScalarRows::new(rows),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn query_one_scalar<T: crate::types::FromSql, S: ToStatement>(&self, sql: &S, params: &Params)
+        -> Result<T, Error> {
+        match self.query(sql, params).await { Ok(r) => r.one_scalar(), Err(e) => Err(e) }
+    }
+
+    pub async fn query_opt_scalar<T: crate::types::FromSql, S: ToStatement>(&self, sql: &S, params: &Params)
+        -> Result<crate::MaybeScalar<T>, Error> {
+        match self.query(sql, params).await { Ok(r) => r.optional_scalar(), Err(e) => Err(e) }
+    }
+
+    pub async fn query_typed<const N: usize>(&self, sql: &[u8; N], params: &Params)
+        -> Result<Rows, Error> {
+        self.query(sql, params).await
+    }
+
+    pub async fn query_typed_one<const N: usize>(&self, sql: &[u8; N], params: &Params)
+        -> Result<Row, Error> {
+        self.query_one(sql, params).await
+    }
+
+    pub async fn query_typed_opt<const N: usize>(&self, sql: &[u8; N], params: &Params)
+        -> Result<MaybeRow, Error> {
+        self.query_opt(sql, params).await
+    }
+
+    pub async fn execute_typed<const N: usize>(&self, sql: &[u8; N], params: &Params)
+        -> Result<u64, Error> {
+        self.execute(sql, params).await
+    }
+
     pub async fn check_connection(&self) -> Result<(), Error> {
         match self.send(Packet::check_connection(), Mode::Batch).await { Ok(_) => Ok(()), Err(e) => Err(e) }
     }

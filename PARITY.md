@@ -95,7 +95,19 @@ three callers. Live Rattle tests also check 24 simultaneous requests,
 explicit statement cleanup, ordered notices and notifications, and
 termination after the last handle drops.
 
+The [scalar and typed client methods](https://github.com/rust-postgres/rust-postgres/blob/fba8a4ba40e3bda6cdee5b821c7ebc4e4e5e5d33/tokio-postgres/src/client.rs)
+and [shared driver tests](tests/driver.rt) agreed on PostgreSQL 17 for
+prepared and concurrent scalar reads, empty multi-column results, NULL
+and wrong-type errors, and typed writes followed by reads. The single
+and optional forms report row count errors before column count errors.
+[Exclusive client](tests/streaming.rt) and [transaction](tests/portal.rt)
+tests cover the same error ordering and subsequent reuse.
+
 ## Remaining differences
+
+* `query_scalar` returns bounded `ScalarRows`. Type conversion runs when
+  calling `get`, so a bad conversion can surface later than in Rust's
+  eagerly decoded vector. Single and optional scalar calls decode eagerly.
 
 * TCP beyond loopback and DNS require explicit network mode. Rokio's
   bounded resolver differs from the system resolver. Password

@@ -30,7 +30,7 @@ Use a disposable local cluster with trusted local users. By default, connections
 - `Params` supports `push` via `types::ToSql`, plus `int2`, `int4`, `int8`, `boolean`, `text`, `bytea`, typed `null(oid)` and `raw(oid, bytes, len)`. SQL stays separate from parameter bytes. Native integer and bool values use network-order binary encodings.
 - `query_int4` and `wire::encode` keep the original one-parameter API with a 448-byte SQL limit.
 - `query` returns owned `Rows`. Call `len` and `get(index)` to read each `Row`. Use `query_one` for exactly one result or `query_opt` for zero or one (`MaybeRow`). Cardinality mismatches return `Error::RowCount`.
-- `query_scalar` requires exactly one column. Use `get::<i32>(index)` or another `FromSql` type on the result. `query_one_scalar` returns a single typed value. `query_opt_scalar` returns `MaybeScalar`, where absence means the query returned no rows. A NULL field still returns `Error::Null`.
+- `query_scalar` accepts an empty result. Each returned row must have exactly one column. Use `get::<i32>(index)` or another `FromSql` type on the result. `query_one_scalar` returns a single typed value. `query_opt_scalar` returns `MaybeScalar`, where absence means the query returned no rows. Reading SQL NULL into a non-nullable type returns `Error::Null`. The single-row forms check row count before column count.
 - `prepare` asks PostgreSQL to infer types. `prepare_typed` accepts an array of parameter OIDs. Both return a named `Statement` with `param_count`, `params`, `columns`, `column_type` and `column_name`. Use the first `param_count()` entries of `params()`. Pass `&statement` to the usual query and execute methods. Bind checks parameter counts and compatible OIDs before writing. Statements and portals carry their originating backend ID, private startup key, address family and port, so reusing a process ID alone cannot transfer a handle to a new session. Keep statements with their originating client. Call `close_statement(statement)` to release the server resource, or close the connection.
 - `query_typed`, `query_typed_one`, `query_typed_opt` and `execute_typed` accept SQL bytes and `Params`. All SQL-byte queries already send their parameter OIDs in Parse, so these methods share that single-round-trip implementation.
 - `Row` supports `column_index` by exact name, `column_type`, `is_null`, `try_get` via `types::FromSql`, explicit signed integer and bool accessors, and `bytes` into a caller-owned buffer. Indices start at zero. Type mismatches, SQL NULL and missing columns are distinct errors.
@@ -210,6 +210,12 @@ with a separate 4,096-byte packet. PostgreSQL executes them in order.
 
 Use `prepare`, `prepare_typed`, `query`, `query_one`, `query_opt`,
 `execute`, `batch_execute` and `check_connection` through shared borrows.
+The shared client also accepts `query_scalar`, `query_one_scalar` and
+`query_opt_scalar` with SQL or a prepared statement. For SQL with
+parameter OIDs in `Params`, use `query_typed`, `query_typed_one`,
+`query_typed_opt` or `execute_typed`. All use the same request queue and
+collected result limits. See the [concurrent examples](tests/driver.rt).
+
 Use `close_statement` when finished. Dropping a request after submission
 discards its reply. The SQL still runs and any prepared statement stays
 on the server until closed or disconnected. A cancellation token targets

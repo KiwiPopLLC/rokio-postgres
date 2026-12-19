@@ -114,6 +114,11 @@ pub fn run(port: u16, transport: u8) -> u8 {
 async fn text_portals(client: &mut Client) -> u8 {
     let mut tx = match client.transaction().await { Ok(t) => t, _ => return 31 };
     let empty = Params::new();
+    let absent: Result<rokio_postgres::MaybeScalar<i32>, Error> =
+        tx.query_opt_scalar(b"SELECT 1, 2 WHERE false", &empty).await;
+    match absent { Ok(rokio_postgres::MaybeScalar::None) => {}, _ => return 66 }
+    let many: Result<i32, Error> = tx.query_one_scalar(b"SELECT 1, generate_series(1,2)", &empty).await;
+    match many { Err(Error::RowCount(2)) => {}, _ => return 67 }
     let sql = b"SELECT generate_series($1::int4, $2::int4)";
     let first = match tx.bind_raw(sql, &[1i32, 3]).await { Ok(p) => p, _ => return 32 };
     let second = match tx.bind(b"SELECT generate_series(8, 12)", &empty).await {
