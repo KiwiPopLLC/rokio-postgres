@@ -225,3 +225,21 @@ This is the equivalent of tokio-postgres's `Connection::parameter` on
 the client that owns the connection. Updates are processed as messages
 are read. The cache holds 4096 bytes of names and values including both
 terminators per pair. Replacing a value reclaims its storage.
+
+### One-dimensional SQL arrays
+
+Bind a fixed array with `params.push(&[1i32, 2i32])`, use it in
+`SELECT 2 = ANY($1), $1`, and read the second column with
+`row.try_get::<[i32; 2]>(1)`. The element types are bool, i16, i32, i64,
+u32 (OID), f32 and f64. An empty array and SQL NULL are distinct.
+Use `core::Option<[i32; 2]>` for a nullable column.
+
+For nullable elements, bind an array of `core::Option<T>` and pass a
+mutable output array of the same type to `row.nullable_int4_array`
+or its int2, int8, oid, bool, float4 or float8 counterpart. Discard
+the output on error. Reading NULL as a scalar returns `Error::Null`.
+
+Unlike Rust's Vec, these arrays require an exact length. A length mismatch
+returns `Error::Capacity`. Multidimensional input returns `Error::Protocol`.
+The existing parameter budget includes 20 bytes per array plus four bytes
+per element and the non-null payloads. Text arrays remain unsupported.

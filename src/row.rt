@@ -317,3 +317,63 @@ impl Rows {
 fn lower(byte: u8) -> u8 {
     if byte >= b'A' && byte <= b'Z' { byte + 32 } else { byte }
 }
+
+impl Row {
+    pub(crate) fn array<T: types::FromSql + Drop, const N: usize>(&self, column: usize,
+        oid: u32, element: u32, values: &mut [T; N]) -> Result<(), Error> {
+        let size = match self.size(column) { Ok(n) => n, Err(e) => return Err(e) };
+        if self.oids[column] != oid { return Err(Error::WrongType(self.oids[column])); }
+        let start = self.fields[column] + 4;
+        let end = start + size;
+        if size < 12 || integer(&self.bytes, start + 8) != element {
+            return Err(Error::Protocol(start));
+        }
+        let dimensions = integer(&self.bytes, start);
+        if dimensions == 0 && size == 12 && N == 0 { return Ok(()); }
+        if dimensions != 1 || size < 20 { return Err(Error::Protocol(start)); }
+        if integer(&self.bytes, start + 12) as usize != N { return Err(Error::Capacity(N)); }
+        // Reuse scalar FromSql, including its width, boolean and NULL checks.
+        let mut view = Row { bytes: self.bytes, names: self.names, oids: self.oids,
+            fields: self.fields, cols: self.cols };
+        view.oids[column] = element;
+        let mut at = start + 20;
+        let mut i = 0usize;
+        while i < N {
+            if at + 4 > end { return Err(Error::Protocol(at)); }
+            view.fields[column] = at;
+            let len = integer(&self.bytes, at);
+            at += 4;
+            if len != 4294967295 {
+                if len as usize > end - at { return Err(Error::Protocol(at)); }
+                at += len as usize;
+            }
+            values[i] = match view.try_get::<T>(column) {
+                Ok(v) => v,
+                Err(e) => return Err(e),
+            };
+            i += 1;
+        }
+        if at != end { return Err(Error::Protocol(at)); }
+        Ok(())
+    }
+}
+
+macro_rules! nullable_array {
+    ($name:ident, $ty:ty, $oid:expr, $element:expr) => {
+        impl Row {
+            /// On error, discard the partially decoded output.
+            pub fn $name<const N: usize>(&self, column: usize,
+                values: &mut [core::Option<$ty>; N]) -> Result<(), Error> {
+                self.array(column, $oid, $element, values)
+            }
+        }
+    };
+}
+
+nullable_array!(nullable_int2_array, i16, types::INT2_ARRAY, types::INT2);
+nullable_array!(nullable_int4_array, i32, types::INT4_ARRAY, types::INT4);
+nullable_array!(nullable_int8_array, i64, types::INT8_ARRAY, types::INT8);
+nullable_array!(nullable_oid_array, u32, types::OID_ARRAY, types::OID);
+nullable_array!(nullable_bool_array, bool, types::BOOL_ARRAY, types::BOOL);
+nullable_array!(nullable_float4_array, f32, types::FLOAT4_ARRAY, types::FLOAT4);
+nullable_array!(nullable_float8_array, f64, types::FLOAT8_ARRAY, types::FLOAT8);

@@ -222,3 +222,75 @@ impl<T: ToSql + SqlType> ToSql for core::Option<T> {
         }
     }
 }
+
+pub const BOOL_ARRAY: u32 = 1000;
+pub const INT2_ARRAY: u32 = 1005;
+pub const INT4_ARRAY: u32 = 1007;
+pub const INT8_ARRAY: u32 = 1016;
+pub const FLOAT4_ARRAY: u32 = 1021;
+pub const FLOAT8_ARRAY: u32 = 1022;
+pub const OID_ARRAY: u32 = 1028;
+
+impl Params {
+    // Stage a complete one-dimensional array before committing its Bind slot.
+    fn array<T: ToSql, const N: usize>(&mut self, values: &[T; N], oid: u32, element: u32)
+        -> Result<(), Error> {
+        if N > 506 { return Err(Error::Capacity(self.count)); }
+        let mut data = [0u8; 2044];
+        data[3] = 1;
+        data[11] = element as u8;
+        data[10] = (element >> 8) as u8;
+        data[15] = (N % 256) as u8;
+        data[14] = (N / 256) as u8;
+        data[19] = 1;
+        let mut used = 20usize;
+        let mut scalar = Params::new();
+        let mut i = 0usize;
+        while i < N {
+            scalar.clear();
+            if let Err(e) = scalar.push(&values[i]) { return Err(e); }
+            if scalar.used > 2044 - used { return Err(Error::Capacity(self.count)); }
+            if scalar.bytes[0] == 255 { data[7] = 1; }
+            let mut j = 0usize;
+            while j < scalar.used { data[used + j] = scalar.bytes[j]; j += 1; }
+            used += scalar.used;
+            i += 1;
+        }
+        self.raw(oid, &data, used)
+    }
+}
+
+macro_rules! array_sql {
+    ($ty:ty, $zero:expr, $oid:expr, $element:expr) => {
+        impl<const N: usize> SqlType for [$ty; N] {
+            fn oid() -> u32 { $oid }
+        }
+        impl<const N: usize> ToSql for [$ty; N] {
+            fn to_sql(&self, params: &mut Params) -> Result<(), Error> {
+                params.array(self, $oid, $element)
+            }
+        }
+        impl<const N: usize> ToSql for [core::Option<$ty>; N] {
+            fn to_sql(&self, params: &mut Params) -> Result<(), Error> {
+                params.array(self, $oid, $element)
+            }
+        }
+        impl<const N: usize> FromSql for [$ty; N] {
+            fn from_sql(row: &crate::Row, column: usize) -> Result<Self, Error> {
+                let mut values = [$zero; N];
+                match row.array(column, $oid, $element, &mut values) {
+                    Ok(()) => Ok(values),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+    };
+}
+
+array_sql!(i32, 0i32, INT4_ARRAY, INT4);
+array_sql!(i16, 0i16, INT2_ARRAY, INT2);
+array_sql!(i64, 0i64, INT8_ARRAY, INT8);
+array_sql!(u32, 0u32, OID_ARRAY, OID);
+array_sql!(bool, false, BOOL_ARRAY, BOOL);
+array_sql!(f32, 0.0f32, FLOAT4_ARRAY, FLOAT4);
+array_sql!(f64, 0.0f64, FLOAT8_ARRAY, FLOAT8);
