@@ -1,0 +1,81 @@
+//! Optional SCRAM-SHA-256. Only the startup future owns the transcript
+//! state. Password bytes remain borrowed from Config during each callback.
+use crate::{Client, Config, Error};
+
+#[derive(Copy, Drop)]
+pub enum Step { Initial, Continue, Final }
+
+#[derive(Copy, Drop)]
+pub enum Failure {
+    MissingPassword, MissingProvider, ChannelBinding, UnexpectedMethod(u32), Mechanism,
+    Challenge, Iterations, Crypto, ServerSignature, PasswordEncoding,
+}
+
+/// A trusted provider writes the initial and continuation responses in
+/// output and returns their lengths. Final must verify the server proof
+/// and return zero. The input frame includes the nine-byte wire header.
+pub type Provider = fn(Step, &mut State, &Config, &[u8; 4096], usize) -> Result<usize, Error>;
+
+#[derive(Drop)]
+pub struct State {
+    pub endpoint: [u8; 64],
+    pub endpoint_len: usize,
+    pub plus: bool,
+    pub nonce: [u8; 24],
+    pub signature: [u8; 32],
+    pub output: [u8; 512],
+}
+
+impl State {
+    pub fn new() -> Self {
+        State { endpoint: [0u8; 64], endpoint_len: 0, plus: false,
+            nonce: [0u8; 24], signature: [0u8; 32], output: [0u8; 512] }
+    }
+}
+
+impl Client {
+    pub(crate) async fn start_session(&mut self, config: &Config, endpoint: [u8; 64], len: usize) -> Result<(), Error> {
+        let provider = match config.provider {
+            core::Option::Some(p) => p,
+            core::Option::None => {
+                return match self.request(false).await { Ok(_) => Ok(()), Err(e) => Err(e) };
+            }
+        };
+        self.ready = false;
+        self.decoder.expect_auth(10);
+        if let Err(e) = self.write_queued().await { return Err(e); }
+        let mut state = State::new();
+        if let crate::config::ChannelBinding::Disable = config.get_channel_binding() {} else {
+            state.endpoint = endpoint;
+            state.endpoint_len = len;
+        }
+        let mut round = 0usize;
+        while round < 3 {
+            match self.read_event().await {
+                Ok(true) => {}, Ok(false) => return Err(Error::Protocol(0)), Err(e) => return Err(e),
+            }
+            let step = if round == 0 { Step::Initial } else if round == 1 { Step::Continue } else { Step::Final };
+            let (frame, size) = self.decoder.challenge();
+            if size < 9 { return Err(Error::Protocol(1)); }
+            let n = match provider(step, &mut state, config, frame, size) {
+                Ok(v) => v, Err(e) => return Err(e),
+            };
+            if round == 2 {
+                if n != 0 { return Err(Error::Protocol(1)); }
+                self.decoder.expect_auth(0);
+            } else {
+                if n == 0 || n > 512 { return Err(Error::Capacity(512)); }
+                if let crate::config::ChannelBinding::Require = config.get_channel_binding() {
+                    if !state.plus { return Err(Error::Authentication(Failure::ChannelBinding)); }
+                }
+                self.decoder.expect_auth(if round == 0 { 11 } else { 12 });
+                if let Err(e) = self.outbox.sasl(round == 0, state.plus, &state.output, n) { return Err(e); }
+                if let Err(e) = self.write_queued().await { return Err(e); }
+            }
+            round += 1;
+        }
+        match self.read_event().await {
+            Ok(false) => Ok(()), Ok(true) => Err(Error::Protocol(0)), Err(e) => Err(e),
+        }
+    }
+}

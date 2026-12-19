@@ -56,6 +56,7 @@ impl Packet {
         if N > 1536 { return Err(Error::InvalidQuery(1536)); }
         p.byte(b'Q');
         p.int(5 + N as u32);
+        if N == 0 { p.byte(0); return Ok(p); }
         if let Err(e) = p.sql(sql) { return Err(e); }
         Ok(p)
     }
@@ -72,7 +73,7 @@ impl Packet {
         let mut i = 0usize;
         p.short(count);
         while i < count { p.int(params.types[i]); i += 1; }
-        p.bind(0, params);
+        p.bind(0, params, &params.types);
         Ok(p)
     }
 
@@ -90,7 +91,28 @@ impl Packet {
         self.byte(0);
     }
 
-    fn bind(&mut self, id: u32, params: &Params) {
+    // Only retag the packet copy, after Statement::validate has checked
+    // compatibility. A typed array header always contains a four-byte OID.
+    fn arguments(&mut self, params: &Params, targets: &[u32; 16]) {
+        let base = self.used;
+        self.raw(&params.bytes, params.used);
+        let mut i = 0usize;
+        while i < params.len() {
+            if params.types[i] != targets[i] {
+                if let crate::types::Binding::Array(offset) = params.bindings[i] {
+                    let member = crate::types::compatible_member(params.types[i], targets[i]);
+                    let at = base + offset;
+                    self.bytes[at] = (member >> 24) as u8;
+                    self.bytes[at + 1] = (member >> 16) as u8;
+                    self.bytes[at + 2] = (member >> 8) as u8;
+                    self.bytes[at + 3] = member as u8;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn bind(&mut self, id: u32, params: &Params, targets: &[u32; 16]) {
         let size = if id == 0 { 0usize } else { 8usize };
         // One binary format code covers every input. Request binary results.
         self.byte(b'B');
@@ -100,15 +122,15 @@ impl Packet {
         self.short(1);
         self.short(1);
         self.short(params.len());
-        self.raw(&params.bytes, params.used);
+        self.arguments(params, targets);
         self.short(1);
         self.short(1);
         self.raw(b"D\0\0\0\x06P\0E\0\0\0\x09\0\0\0\0\0S\0\0\0\x04", 22);
     }
 
-    pub(crate) fn prepared(id: u32, params: &Params) -> Packet {
+    pub(crate) fn prepared(id: u32, params: &Params, targets: &[u32; 16]) -> Packet {
         let mut p = Packet::new();
-        p.bind(id, params);
+        p.bind(id, params, targets);
         p
     }
 
@@ -128,6 +150,19 @@ impl Packet {
         while i < T { p.int(types[i]); i += 1; }
         p.statement_op(b'D', id);
         Ok(p)
+    }
+
+    // Only for the Parse + Describe + Sync packet produced by prepare.
+    // The driver allocates the real name when it dequeues the request.
+    pub(crate) fn rename_prepared(&mut self, id: u32)
+        requires { id > 0 }
+    {
+        let end = self.used;
+        self.used = 5;
+        self.name(id);
+        self.used = end - 14;
+        self.name(id);
+        self.used = end;
     }
 
     fn statement_op(&mut self, tag: u8, id: u32)
@@ -162,8 +197,13 @@ impl Packet {
             p.raw(b"\0application_name\0", 18);
             p.raw(&config.application_name.bytes, config.application_name.len);
         }
+        if config.options.len > 0 {
+            p.raw(b"\0options\0", 9);
+            p.raw(&config.options.bytes, config.options.len);
+        }
         p.short(0);
-        // Three names of at most 63 bytes plus fixed fields fit in 255 bytes.
+        // Four 63-byte settings plus their keys can exceed one length byte.
+        p.bytes[2] = (p.used >> 8) as u8;
         p.bytes[3] = p.used as u8;
         p
     }
@@ -252,19 +292,46 @@ impl Packet {
         p
     }
 
-    pub(crate) fn bind_portal(id: u32, statement: u32, params: &Params) -> Packet
+    pub(crate) fn bind_portal(id: u32, statement: u32, params: &Params, targets: &[u32; 16]) -> Packet
         requires { id > 0 }
         requires { statement > 0 }
     {
+        Packet::portal_packet(id, statement, params, targets)
+    }
+
+    // Parse an unnamed statement with zero supplied OIDs. PostgreSQL
+    // infers the parameter types and returns them before ReadyForQuery.
+    pub(crate) fn describe_unnamed<const N: usize>(sql: &[u8; N]) -> Result<Packet, Error> {
+        if N > 1536 { return Err(Error::InvalidQuery(1536)); }
+        let mut p = Packet::new();
+        p.byte(b'P');
+        p.int((8 + N) as u32);
+        p.name(0);
+        if let Err(e) = p.sql(sql) { return Err(e); }
+        p.short(0);
+        p.literal(b"D\0\0\0\x06S\0S\0\0\0\x04");
+        Ok(p)
+    }
+
+    pub(crate) fn bind_unnamed(id: u32, params: &Params, targets: &[u32; 16]) -> Packet
+        requires { id > 0 }
+    {
+        Packet::portal_packet(id, 0, params, targets)
+    }
+
+    fn portal_packet(id: u32, statement: u32, params: &Params, targets: &[u32; 16]) -> Packet
+        requires { id > 0 }
+    {
         let mut p = Packet::new();
         p.byte(b'B');
-        p.int((32 + params.used) as u32);
+        let overhead = if statement == 0 { 24usize } else { 32usize };
+        p.int((overhead + params.used) as u32);
         p.name(id);
         p.name(statement);
         p.short(1);
         p.short(1);
         p.short(params.len());
-        p.raw(&params.bytes, params.used);
+        p.arguments(params, targets);
         p.short(1);
         p.short(1);
         p.literal(b"S\0\0\0\x04");
@@ -319,5 +386,25 @@ impl Packet {
             p.literal(b"c\0\0\0\x04");
         }
         p
+    }
+}
+
+impl Packet {
+    pub(crate) fn sasl(&mut self, initial: bool, plus: bool, message: &[u8; 512], n: usize) -> Result<(), Error> {
+        if n > 512 { return Err(Error::Capacity(512)); }
+        self.used = 0;
+        self.byte(b'p');
+        if initial {
+            if plus {
+                self.int(27 + n as u32);
+                self.raw(b"SCRAM-SHA-256-PLUS\0", 19);
+            } else {
+                self.int(22 + n as u32);
+                self.raw(b"SCRAM-SHA-256\0", 14);
+            }
+            self.int(n as u32);
+        } else { self.int(4 + n as u32); }
+        self.raw(message, n);
+        Ok(())
     }
 }

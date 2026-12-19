@@ -1,0 +1,241 @@
+//! PostgreSQL built-in catalog, following postgres-types at fba8a4b.
+//! These descriptors describe server types independently of codec support.
+use core::Option::{Some, None};
+pub type Oid = u32;
+
+#[derive(Copy, Drop)]
+pub enum Kind {
+    Simple,
+    Pseudo,
+    Array(Type),
+    Range(Type),
+    Multirange(Type),
+}
+
+#[derive(Copy, Drop)]
+pub struct Type(Builtin);
+
+// One entry supplies both lookup directions, the SQL name and the
+// relationship to an element or subtype. Unknown OIDs stay unknown.
+macro_rules! catalog {
+    ($($id:ident $key:ident $oid:literal $name:literal $kind:ident $(( $element:ident ))?;)+) => {
+        #[derive(Copy, Drop)]
+        enum Builtin { $($id,)+ }
+
+        $(pub const $key: Oid = $oid;)+
+
+        impl Type {
+            $(pub const $key: Self = Type(Builtin::$id);)+
+
+            pub fn from_oid(oid: Oid) -> core::Option<Type> {
+                match oid { $($oid => Some(Type::$key),)+ _ => None }
+            }
+
+            pub fn oid(&self) -> Oid {
+                match self.0 { $(Builtin::$id => $oid,)+ }
+            }
+
+            pub fn schema(&self) -> &'static str { "pg_catalog" }
+
+            pub fn name(&self) -> &'static str {
+                match self.0 { $(Builtin::$id => $name,)+ }
+            }
+
+            pub fn kind(&self) -> Kind {
+                match self.0 { $(Builtin::$id => Kind::$kind $((Type::$element))?,)+ }
+            }
+        }
+    };
+}
+
+catalog! {
+    Bool BOOL 16 "bool" Simple;
+    Bytea BYTEA 17 "bytea" Simple;
+    Char CHAR 18 "char" Simple;
+    Name NAME 19 "name" Simple;
+    Int8 INT8 20 "int8" Simple;
+    Int2 INT2 21 "int2" Simple;
+    Int2Vector INT2_VECTOR 22 "int2vector" Array(INT2);
+    Int4 INT4 23 "int4" Simple;
+    Regproc REGPROC 24 "regproc" Simple;
+    Text TEXT 25 "text" Simple;
+    Oid OID 26 "oid" Simple;
+    Tid TID 27 "tid" Simple;
+    Xid XID 28 "xid" Simple;
+    Cid CID 29 "cid" Simple;
+    OidVector OID_VECTOR 30 "oidvector" Array(OID);
+    PgDdlCommand PG_DDL_COMMAND 32 "pg_ddl_command" Pseudo;
+    Json JSON 114 "json" Simple;
+    Xml XML 142 "xml" Simple;
+    XmlArray XML_ARRAY 143 "_xml" Array(XML);
+    PgNodeTree PG_NODE_TREE 194 "pg_node_tree" Simple;
+    JsonArray JSON_ARRAY 199 "_json" Array(JSON);
+    TableAmHandler TABLE_AM_HANDLER 269 "table_am_handler" Pseudo;
+    Xid8Array XID8_ARRAY 271 "_xid8" Array(XID8);
+    IndexAmHandler INDEX_AM_HANDLER 325 "index_am_handler" Pseudo;
+    Point POINT 600 "point" Simple;
+    Lseg LSEG 601 "lseg" Simple;
+    Path PATH 602 "path" Simple;
+    Box BOX 603 "box" Simple;
+    Polygon POLYGON 604 "polygon" Simple;
+    Line LINE 628 "line" Simple;
+    LineArray LINE_ARRAY 629 "_line" Array(LINE);
+    Cidr CIDR 650 "cidr" Simple;
+    CidrArray CIDR_ARRAY 651 "_cidr" Array(CIDR);
+    Float4 FLOAT4 700 "float4" Simple;
+    Float8 FLOAT8 701 "float8" Simple;
+    Unknown UNKNOWN 705 "unknown" Simple;
+    Circle CIRCLE 718 "circle" Simple;
+    CircleArray CIRCLE_ARRAY 719 "_circle" Array(CIRCLE);
+    Macaddr8 MACADDR8 774 "macaddr8" Simple;
+    Macaddr8Array MACADDR8_ARRAY 775 "_macaddr8" Array(MACADDR8);
+    Money MONEY 790 "money" Simple;
+    MoneyArray MONEY_ARRAY 791 "_money" Array(MONEY);
+    Macaddr MACADDR 829 "macaddr" Simple;
+    Inet INET 869 "inet" Simple;
+    BoolArray BOOL_ARRAY 1000 "_bool" Array(BOOL);
+    ByteaArray BYTEA_ARRAY 1001 "_bytea" Array(BYTEA);
+    CharArray CHAR_ARRAY 1002 "_char" Array(CHAR);
+    NameArray NAME_ARRAY 1003 "_name" Array(NAME);
+    Int2Array INT2_ARRAY 1005 "_int2" Array(INT2);
+    Int2VectorArray INT2_VECTOR_ARRAY 1006 "_int2vector" Array(INT2_VECTOR);
+    Int4Array INT4_ARRAY 1007 "_int4" Array(INT4);
+    RegprocArray REGPROC_ARRAY 1008 "_regproc" Array(REGPROC);
+    TextArray TEXT_ARRAY 1009 "_text" Array(TEXT);
+    TidArray TID_ARRAY 1010 "_tid" Array(TID);
+    XidArray XID_ARRAY 1011 "_xid" Array(XID);
+    CidArray CID_ARRAY 1012 "_cid" Array(CID);
+    OidVectorArray OID_VECTOR_ARRAY 1013 "_oidvector" Array(OID_VECTOR);
+    BpcharArray BPCHAR_ARRAY 1014 "_bpchar" Array(BPCHAR);
+    VarcharArray VARCHAR_ARRAY 1015 "_varchar" Array(VARCHAR);
+    Int8Array INT8_ARRAY 1016 "_int8" Array(INT8);
+    PointArray POINT_ARRAY 1017 "_point" Array(POINT);
+    LsegArray LSEG_ARRAY 1018 "_lseg" Array(LSEG);
+    PathArray PATH_ARRAY 1019 "_path" Array(PATH);
+    BoxArray BOX_ARRAY 1020 "_box" Array(BOX);
+    Float4Array FLOAT4_ARRAY 1021 "_float4" Array(FLOAT4);
+    Float8Array FLOAT8_ARRAY 1022 "_float8" Array(FLOAT8);
+    PolygonArray POLYGON_ARRAY 1027 "_polygon" Array(POLYGON);
+    OidArray OID_ARRAY 1028 "_oid" Array(OID);
+    Aclitem ACLITEM 1033 "aclitem" Simple;
+    AclitemArray ACLITEM_ARRAY 1034 "_aclitem" Array(ACLITEM);
+    MacaddrArray MACADDR_ARRAY 1040 "_macaddr" Array(MACADDR);
+    InetArray INET_ARRAY 1041 "_inet" Array(INET);
+    Bpchar BPCHAR 1042 "bpchar" Simple;
+    Varchar VARCHAR 1043 "varchar" Simple;
+    Date DATE 1082 "date" Simple;
+    Time TIME 1083 "time" Simple;
+    Timestamp TIMESTAMP 1114 "timestamp" Simple;
+    TimestampArray TIMESTAMP_ARRAY 1115 "_timestamp" Array(TIMESTAMP);
+    DateArray DATE_ARRAY 1182 "_date" Array(DATE);
+    TimeArray TIME_ARRAY 1183 "_time" Array(TIME);
+    Timestamptz TIMESTAMPTZ 1184 "timestamptz" Simple;
+    TimestamptzArray TIMESTAMPTZ_ARRAY 1185 "_timestamptz" Array(TIMESTAMPTZ);
+    Interval INTERVAL 1186 "interval" Simple;
+    IntervalArray INTERVAL_ARRAY 1187 "_interval" Array(INTERVAL);
+    NumericArray NUMERIC_ARRAY 1231 "_numeric" Array(NUMERIC);
+    CstringArray CSTRING_ARRAY 1263 "_cstring" Array(CSTRING);
+    Timetz TIMETZ 1266 "timetz" Simple;
+    TimetzArray TIMETZ_ARRAY 1270 "_timetz" Array(TIMETZ);
+    Bit BIT 1560 "bit" Simple;
+    BitArray BIT_ARRAY 1561 "_bit" Array(BIT);
+    Varbit VARBIT 1562 "varbit" Simple;
+    VarbitArray VARBIT_ARRAY 1563 "_varbit" Array(VARBIT);
+    Numeric NUMERIC 1700 "numeric" Simple;
+    Refcursor REFCURSOR 1790 "refcursor" Simple;
+    RefcursorArray REFCURSOR_ARRAY 2201 "_refcursor" Array(REFCURSOR);
+    Regprocedure REGPROCEDURE 2202 "regprocedure" Simple;
+    Regoper REGOPER 2203 "regoper" Simple;
+    Regoperator REGOPERATOR 2204 "regoperator" Simple;
+    Regclass REGCLASS 2205 "regclass" Simple;
+    Regtype REGTYPE 2206 "regtype" Simple;
+    RegprocedureArray REGPROCEDURE_ARRAY 2207 "_regprocedure" Array(REGPROCEDURE);
+    RegoperArray REGOPER_ARRAY 2208 "_regoper" Array(REGOPER);
+    RegoperatorArray REGOPERATOR_ARRAY 2209 "_regoperator" Array(REGOPERATOR);
+    RegclassArray REGCLASS_ARRAY 2210 "_regclass" Array(REGCLASS);
+    RegtypeArray REGTYPE_ARRAY 2211 "_regtype" Array(REGTYPE);
+    Record RECORD 2249 "record" Pseudo;
+    Cstring CSTRING 2275 "cstring" Pseudo;
+    Any ANY 2276 "any" Pseudo;
+    Anyarray ANYARRAY 2277 "anyarray" Pseudo;
+    Void VOID 2278 "void" Pseudo;
+    Trigger TRIGGER 2279 "trigger" Pseudo;
+    LanguageHandler LANGUAGE_HANDLER 2280 "language_handler" Pseudo;
+    Internal INTERNAL 2281 "internal" Pseudo;
+    Anyelement ANYELEMENT 2283 "anyelement" Pseudo;
+    RecordArray RECORD_ARRAY 2287 "_record" Pseudo;
+    Anynonarray ANYNONARRAY 2776 "anynonarray" Pseudo;
+    TxidSnapshotArray TXID_SNAPSHOT_ARRAY 2949 "_txid_snapshot" Array(TXID_SNAPSHOT);
+    Uuid UUID 2950 "uuid" Simple;
+    UuidArray UUID_ARRAY 2951 "_uuid" Array(UUID);
+    TxidSnapshot TXID_SNAPSHOT 2970 "txid_snapshot" Simple;
+    FdwHandler FDW_HANDLER 3115 "fdw_handler" Pseudo;
+    PgLsn PG_LSN 3220 "pg_lsn" Simple;
+    PgLsnArray PG_LSN_ARRAY 3221 "_pg_lsn" Array(PG_LSN);
+    TsmHandler TSM_HANDLER 3310 "tsm_handler" Pseudo;
+    PgNdistinct PG_NDISTINCT 3361 "pg_ndistinct" Simple;
+    PgDependencies PG_DEPENDENCIES 3402 "pg_dependencies" Simple;
+    Anyenum ANYENUM 3500 "anyenum" Pseudo;
+    TsVector TS_VECTOR 3614 "tsvector" Simple;
+    Tsquery TSQUERY 3615 "tsquery" Simple;
+    GtsVector GTS_VECTOR 3642 "gtsvector" Simple;
+    TsVectorArray TS_VECTOR_ARRAY 3643 "_tsvector" Array(TS_VECTOR);
+    GtsVectorArray GTS_VECTOR_ARRAY 3644 "_gtsvector" Array(GTS_VECTOR);
+    TsqueryArray TSQUERY_ARRAY 3645 "_tsquery" Array(TSQUERY);
+    Regconfig REGCONFIG 3734 "regconfig" Simple;
+    RegconfigArray REGCONFIG_ARRAY 3735 "_regconfig" Array(REGCONFIG);
+    Regdictionary REGDICTIONARY 3769 "regdictionary" Simple;
+    RegdictionaryArray REGDICTIONARY_ARRAY 3770 "_regdictionary" Array(REGDICTIONARY);
+    Jsonb JSONB 3802 "jsonb" Simple;
+    JsonbArray JSONB_ARRAY 3807 "_jsonb" Array(JSONB);
+    AnyRange ANY_RANGE 3831 "anyrange" Pseudo;
+    EventTrigger EVENT_TRIGGER 3838 "event_trigger" Pseudo;
+    Int4Range INT4_RANGE 3904 "int4range" Range(INT4);
+    Int4RangeArray INT4_RANGE_ARRAY 3905 "_int4range" Array(INT4_RANGE);
+    NumRange NUM_RANGE 3906 "numrange" Range(NUMERIC);
+    NumRangeArray NUM_RANGE_ARRAY 3907 "_numrange" Array(NUM_RANGE);
+    TsRange TS_RANGE 3908 "tsrange" Range(TIMESTAMP);
+    TsRangeArray TS_RANGE_ARRAY 3909 "_tsrange" Array(TS_RANGE);
+    TstzRange TSTZ_RANGE 3910 "tstzrange" Range(TIMESTAMPTZ);
+    TstzRangeArray TSTZ_RANGE_ARRAY 3911 "_tstzrange" Array(TSTZ_RANGE);
+    DateRange DATE_RANGE 3912 "daterange" Range(DATE);
+    DateRangeArray DATE_RANGE_ARRAY 3913 "_daterange" Array(DATE_RANGE);
+    Int8Range INT8_RANGE 3926 "int8range" Range(INT8);
+    Int8RangeArray INT8_RANGE_ARRAY 3927 "_int8range" Array(INT8_RANGE);
+    Jsonpath JSONPATH 4072 "jsonpath" Simple;
+    JsonpathArray JSONPATH_ARRAY 4073 "_jsonpath" Array(JSONPATH);
+    Regnamespace REGNAMESPACE 4089 "regnamespace" Simple;
+    RegnamespaceArray REGNAMESPACE_ARRAY 4090 "_regnamespace" Array(REGNAMESPACE);
+    Regrole REGROLE 4096 "regrole" Simple;
+    RegroleArray REGROLE_ARRAY 4097 "_regrole" Array(REGROLE);
+    Regcollation REGCOLLATION 4191 "regcollation" Simple;
+    RegcollationArray REGCOLLATION_ARRAY 4192 "_regcollation" Array(REGCOLLATION);
+    Int4multiRange INT4MULTI_RANGE 4451 "int4multirange" Multirange(INT4);
+    NummultiRange NUMMULTI_RANGE 4532 "nummultirange" Multirange(NUMERIC);
+    TsmultiRange TSMULTI_RANGE 4533 "tsmultirange" Multirange(TIMESTAMP);
+    TstzmultiRange TSTZMULTI_RANGE 4534 "tstzmultirange" Multirange(TIMESTAMPTZ);
+    DatemultiRange DATEMULTI_RANGE 4535 "datemultirange" Multirange(DATE);
+    Int8multiRange INT8MULTI_RANGE 4536 "int8multirange" Multirange(INT8);
+    AnymultiRange ANYMULTI_RANGE 4537 "anymultirange" Pseudo;
+    AnycompatiblemultiRange ANYCOMPATIBLEMULTI_RANGE 4538 "anycompatiblemultirange" Pseudo;
+    PgBrinBloomSummary PG_BRIN_BLOOM_SUMMARY 4600 "pg_brin_bloom_summary" Simple;
+    PgBrinMinmaxMultiSummary PG_BRIN_MINMAX_MULTI_SUMMARY 4601 "pg_brin_minmax_multi_summary" Simple;
+    PgMcvList PG_MCV_LIST 5017 "pg_mcv_list" Simple;
+    PgSnapshot PG_SNAPSHOT 5038 "pg_snapshot" Simple;
+    PgSnapshotArray PG_SNAPSHOT_ARRAY 5039 "_pg_snapshot" Array(PG_SNAPSHOT);
+    Xid8 XID8 5069 "xid8" Simple;
+    Anycompatible ANYCOMPATIBLE 5077 "anycompatible" Pseudo;
+    Anycompatiblearray ANYCOMPATIBLEARRAY 5078 "anycompatiblearray" Pseudo;
+    Anycompatiblenonarray ANYCOMPATIBLENONARRAY 5079 "anycompatiblenonarray" Pseudo;
+    AnycompatibleRange ANYCOMPATIBLE_RANGE 5080 "anycompatiblerange" Pseudo;
+    Int4multiRangeArray INT4MULTI_RANGE_ARRAY 6150 "_int4multirange" Array(INT4MULTI_RANGE);
+    NummultiRangeArray NUMMULTI_RANGE_ARRAY 6151 "_nummultirange" Array(NUMMULTI_RANGE);
+    TsmultiRangeArray TSMULTI_RANGE_ARRAY 6152 "_tsmultirange" Array(TSMULTI_RANGE);
+    TstzmultiRangeArray TSTZMULTI_RANGE_ARRAY 6153 "_tstzmultirange" Array(TSTZMULTI_RANGE);
+    DatemultiRangeArray DATEMULTI_RANGE_ARRAY 6155 "_datemultirange" Array(DATEMULTI_RANGE);
+    Int8multiRangeArray INT8MULTI_RANGE_ARRAY 6157 "_int8multirange" Array(INT8MULTI_RANGE);
+    Oid8 OID8 6437 "oid8" Simple;
+    Oid8Array OID8_ARRAY 6442 "_oid8" Array(OID8);
+    Regdatabase REGDATABASE 6490 "regdatabase" Simple;
+    RegdatabaseArray REGDATABASE_ARRAY 6491 "_regdatabase" Array(REGDATABASE);
+}

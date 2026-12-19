@@ -1,6 +1,20 @@
+use rokio_postgres::types::{Text, Bytea};
+use core::Option::{Some, None};
+use rokio_postgres::error::{Severity, ErrorPosition};
+use rokio_postgres::error::SqlState;
 use rokio_postgres::{Client, Config, Error, MaybeRow, Params, types};
 
 async fn typed(client: &mut Client) -> u8 {
+    let masks = networks(client).await; if masks != 0 { return masks; }
+    let extra = crate::extended::run(client).await; if extra != 0 { return extra; }
+    let vectors = typed_arrays(client).await; if vectors != 0 { return vectors; }
+    let dates = timestamps(client).await; if dates != 0 { return dates; }
+    let ips = addresses(client).await; if ips != 0 { return ips; }
+    let chars = characters(client).await; if chars != 0 { return chars; }
+    let rc = variable_arrays(client).await;
+    if rc != 0 { return rc; }
+    let code = arrays(client).await;
+    if code != 0 { return code; }
     let mut p = Params::new();
     let negative = -2147483647i32 - 1;
     if let Err(_) = p.push(&negative) { return 50; }
@@ -95,22 +109,32 @@ async fn aborted(client: &mut Client) -> u8 {
     }
     let mut tx = match client.transaction().await { Ok(tx) => tx, Err(_) => return 96 };
     match tx.query_one(b"SELECT 1 / 0", &p).await {
-        Err(e) => if let Err(_) = e.code() { return 97; },
+        Err(e) => match e.sql_state() {
+            Ok(state) => if !state.equals(&SqlState::DIVISION_BY_ZERO) { return 97; },
+            _ => return 214,
+        },
         _ => return 98,
     }
+    match tx.as_db_error() { Some(d) => if !d.code().equals(&SqlState::DIVISION_BY_ZERO) { return 162; }, None => return 163 }
     match tx.commit().await { Err(Error::TransactionAborted) => {} _ => return 99, }
     if client.is_closed() || client.in_transaction() { return 100; }
     match client.execute(b"DELETE FROM records", &p).await { Ok(2) => 0, _ => 101 }
 }
 
 pub fn run(port: u16) -> u8 {
+    match rokio::block_on(failover(port)) { Ok(0) => {}, Ok(n) => return n, _ => return 207 }
+    match rokio::block_on(url_connection(port)) { Ok(0) => {}, Ok(n) => return n, _ => return 181 }
     let mut config = Config::new();
     config.port(port);
     if let Err(_) = config.user(b"postgres") { return 102; }
     if let Err(_) = config.dbname(b"postgres") { return 103; }
     if let Err(_) = config.application_name(b"rokio-check") { return 104; }
+    if let Err(_) = config.options(b"-c extra_float_digits=2") { return 109; }
     let mut client = match rokio::block_on(config.connect()) { Ok(Ok(c)) => c, _ => return 105 };
     match rokio::block_on(application_name(&mut client)) { Ok(0) => {} Ok(n) => return n, _ => return 108, }
+    match rokio::block_on(numbers(&mut client)) { Ok(0) => {}, Ok(n) => return n, _ => return 108 }
+    match rokio::block_on(diagnostics(&mut client)) { Ok(0) => {}, Ok(n) => return n, _ => return 108 }
+    match rokio::block_on(crate::metadata::check(&mut client)) { Ok(0) => {}, Ok(n) => return n, _ => return 108 }
     match rokio::block_on(typed(&mut client)) { Ok(0) => {} Ok(n) => return n, _ => return 108, }
     match rokio::block_on(cardinality(&mut client)) { Ok(0) => {} Ok(n) => return n, _ => return 108, }
     match rokio::block_on(commit_and_rollback(&mut client)) { Ok(0) => {} Ok(n) => return n, _ => return 108, }
@@ -120,9 +144,514 @@ pub fn run(port: u16) -> u8 {
 
 async fn application_name(client: &mut Client) -> u8 {
     let p = Params::new();
-    let row = match client.query_one(b"SELECT current_setting('application_name') = 'rokio-check'", &p).await {
+    let row = match client.query_one(b"SELECT current_setting('application_name') = 'rokio-check' AND current_setting('extra_float_digits') = '2'", &p).await {
         Ok(row) => row, Err(_) => return 106,
     };
     match row.boolean(0) { Ok(true) => {} _ => return 107, }
+    let mut buf = [0u8; 32];
+    match client.parameter(b"application_name", &mut buf) {
+        Ok(core::Option::Some(11)) => if buf[0] != b'r' { return 215; }, _ => return 216,
+    }
+    match client.parameter(b"unknown", &mut buf) { Ok(core::Option::None) => {}, _ => return 217 }
+    match client.parameter(b"application_name", &mut [0u8; 1]) {
+        Err(Error::Capacity(1)) => {}, _ => return 218,
+    }
+    if let Err(_) = client.batch_execute(b"SET application_name = 'new'").await { return 219; }
+    match client.parameter(b"application_name", &mut buf) {
+        Ok(core::Option::Some(3)) => if buf[0] != b'n' || buf[2] != b'w' { return 220; }, _ => return 221,
+    }
+    match client.parameter(b"server_version", &mut buf) {
+        Ok(core::Option::Some(n)) => if n == 0 { return 222; }, _ => return 223,
+    }
+    0
+}
+
+async fn numbers(client: &mut Client) -> u8 {
+    let mut p = Params::new();
+    if let Err(_) = p.push(&f32::from_bits(0x80000000)) { return 201; }
+    if let Err(_) = p.push(&f64::from_bits(0xbff8000000000000)) { return 202; }
+    if let Err(_) = p.push(&core::Option::Some(4294967295u32)) { return 203; }
+    let missing: core::Option<i32> = core::Option::None;
+    if let Err(_) = p.push(&missing) { return 212; }
+    let sql = b"SELECT $1 AS \"Value\", $2 AS value, $3, $4";
+    let row = match client.query_one(sql, &p).await { Ok(r) => r, Err(_) => return 204 };
+    if row.raw_size_bytes() != 32 { return 213; }
+    match row.try_get_named::<f32, 5>(b"VALUE") {
+        Ok(v) => if v.to_bits() != 0x80000000 { return 205; }, _ => return 206,
+    }
+    match row.try_get_named::<f64, 5>(b"value") {
+        Ok(v) => if v.to_bits() != 0xbff8000000000000 { return 207; }, _ => return 208,
+    }
+    match row.try_get::<u32>(2) { Ok(4294967295) => {}, _ => return 209 }
+    match row.try_get::<core::Option<i32>>(3) { Ok(core::Option::None) => {}, _ => return 210 }
+    match row.try_get::<f32>(1) { Err(Error::WrongType(701)) => 0, _ => 211 }
+}
+
+async fn arrays(client: &mut Client) -> u8 {
+    let mut p = Params::new();
+    if let Err(_) = p.push(&[1i32, 2i32]) { return 221; }
+    match p.push(&[0i32; 254]) { Err(Error::Capacity(_)) => {}, _ => return 222 }
+    if p.len() != 1 { return 223; }
+    if let Err(_) = p.push(&[0i32; 0]) { return 224; }
+    let null: core::Option<[i32; 2]> = core::Option::None;
+    if let Err(_) = p.push(&null) { return 225; }
+    let nullable = [core::Option::Some(1i32), core::Option::None, core::Option::Some(3i32)];
+    if let Err(_) = p.push(&nullable) { return 226; }
+    if let Err(_) = p.push(&[-1.5f64, 0.5f64]) { return 227; }
+    let sql = b"SELECT $1, $2, $3, $4, ARRAY[[1,2],[3,4]], 2=ANY($1), $5";
+    let r = match client.query_one(sql, &p).await { Ok(r) => r, Err(_) => return 228 };
+    match r.try_get::<[i32; 2]>(0) {
+        Ok(a) => if a[0] != 1 || a[1] != 2 { return 229; }, Err(_) => return 230,
+    }
+    if let Err(_) = r.try_get::<[i32; 0]>(1) { return 231; }
+    match r.try_get::<core::Option<[i32; 2]>>(2) {
+        Ok(core::Option::None) => {}, _ => return 232,
+    }
+    let mut out = [core::Option::None, core::Option::None, core::Option::None];
+    if let Err(_) = r.nullable_int4_array(3, &mut out) { return 233; }
+    match &out[1] { core::Option::None => {}, _ => return 234 }
+    match &out[2] { core::Option::Some(n) => if *n != 3 { return 235; }, _ => return 236 }
+    match r.try_get::<[i32; 3]>(3) { Err(Error::Null(_)) => {}, _ => return 237 }
+    match r.try_get::<[i32; 4]>(4) { Err(Error::Protocol(_)) => {}, _ => return 238 }
+    match r.boolean(5) { Ok(true) => {}, _ => return 239 }
+    match r.try_get::<[f64; 2]>(6) {
+        Ok(a) => if a[0] != -1.5 || a[1] != 0.5 { return 240; }, Err(_) => return 241,
+    }
+    match r.try_get::<[i32; 1]>(0) { Err(Error::Capacity(_)) => {}, _ => return 242 }
+    match r.try_get::<[bool; 2]>(0) { Err(Error::WrongType(_)) => {}, _ => return 243 }
+    p.clear();
+    if let Err(_) = p.push(&[false, true]) { return 244; }
+    if let Err(_) = p.push(&[-32767i16 - 1]) { return 245; }
+    if let Err(_) = p.push(&[-9223372036854775807i64 - 1]) { return 246; }
+    if let Err(_) = p.push(&[4294967295u32]) { return 247; }
+    if let Err(_) = p.push(&[-3.25f32]) { return 248; }
+    let values = match client.query_one(b"SELECT $1,$2,$3,$4,$5", &p).await {
+        Ok(r) => r, Err(_) => return 249,
+    };
+    match values.try_get::<[bool; 2]>(0) {
+        Ok(a) => if a[0] || !a[1] { return 250; }, Err(_) => return 250,
+    }
+    match values.try_get::<[i16; 1]>(1) {
+        Ok(a) => if a[0] != -32767i16 - 1 { return 251; }, Err(_) => return 251,
+    }
+    match values.try_get::<[i64; 1]>(2) {
+        Ok(a) => if a[0] != -9223372036854775807i64 - 1 { return 252; }, Err(_) => return 252,
+    }
+    match values.try_get::<[u32; 1]>(3) {
+        Ok(a) => if a[0] != 4294967295u32 { return 253; }, Err(_) => return 253,
+    }
+    match values.try_get::<[f32; 1]>(4) {
+        Ok(a) => if a[0] != -3.25 { return 254; }, Err(_) => return 254,
+    }
+    0
+}
+
+async fn diagnostics(client: &mut Client) -> u8 {
+    match client.batch_execute(b"SELECT missing_name").await {
+        Err(Error::Database(_)) => {}, _ => return 165,
+    }
+    {
+        let d = match client.as_db_error() { Some(d) => d, None => return 166 };
+        match d.position() { Some(ErrorPosition::Original(8)) => {}, _ => return 167 }
+        if !d.code().equals(&SqlState::UNDEFINED_COLUMN) { return 168; }
+        if let Some(_) = d.detail() { return 169; }
+    }
+    let statement = b"DO $$ BEGIN RAISE EXCEPTION 'oops' USING DETAIL='details', HINT='retry', COLUMN='name', TABLE='colors', SCHEMA='public', CONSTRAINT='unique_name', DATATYPE='text'; END $$";
+    match client.batch_execute(statement).await {
+        Err(Error::Database(_)) => {}, _ => return 170,
+    }
+    {
+        let d = match client.as_db_error() { Some(d) => d, None => return 171 };
+        if !d.message().is(b"oops") || d.severity().is_empty() { return 172; }
+        match d.parsed_severity() { Some(Severity::Error) => {}, _ => return 173 }
+        match d.detail() { Some(t) => if !t.is(b"details") { return 174; }, _ => return 175 }
+        match d.hint() { Some(t) => if !t.is(b"retry") { return 176; }, _ => return 177 }
+        match d.column() { Some(t) => if !t.is(b"name") { return 178; }, _ => return 179 }
+        match d.table() { Some(t) => if !t.is(b"colors") { return 180; }, _ => return 181 }
+        match d.schema() { Some(t) => if !t.is(b"public") { return 182; }, _ => return 183 }
+        match d.datatype() { Some(t) => if !t.is(b"text") { return 184; }, _ => return 185 }
+        match d.constraint() { Some(t) => if !t.is(b"unique_name") { return 186; }, _ => return 187 }
+        if let Some(_) = d.position() { return 188; }
+        if let None = d.line() { return 189; }
+        if let None = d.where_() { return 190; }
+        if let None = d.file() { return 191; }
+        if let None = d.routine() { return 192; }
+        let mut small = [1u8; 3];
+        match d.message().copy_to(&mut small) { Err(Error::Capacity(3)) => {}, _ => return 193 }
+        if small[0] != 1 { return 194; }
+    }
+    if let Err(_) = client.batch_execute(b"SELECT 1").await { return 195; }
+    match client.as_db_error() { None => 0, _ => 196 }
+}
+
+async fn variable_arrays(client: &mut Client) -> u8 {
+    if let Ok(_) = Text::<2>::new(b"abc") { return 141; }
+    let empty = match Text::<8>::new(b"") { Ok(v) => v, _ => return 142 };
+    let cafe = match Text::<8>::new(&[99u8, 97, 102, 195, 169]) { Ok(v) => v, _ => return 143 };
+    let data = match Bytea::<2>::new(&[0u8, 255]) { Ok(v) => v, _ => return 144 };
+    let blank = match Bytea::<2>::new(b"") { Ok(v) => v, _ => return 145 };
+    let mut p = Params::new();
+    if let Err(_) = p.push(&[Some(empty), None, Some(cafe)]) { return 146; }
+    if let Err(_) = p.push(&[data, blank]) { return 147; }
+    if let Err(_) = p.push(&[empty, cafe]) { return 148; }
+    if let Err(_) = p.push(&[None, Some(data)]) { return 149; }
+    let sql = b"SELECT $1::text[], $2::bytea[], $1::varchar[], $1[3], $3, $4";
+    let r = match client.query_one(sql, &p).await { Ok(r) => r, Err(_) => return 150 };
+    let mut texts: [core::Option<Text<8>>; 3] = [None, None, None];
+    if let Err(_) = r.nullable_text_array(0, &mut texts) { return 151; }
+    match &texts[0] { Some(t) => if !t.is_empty() { return 152; }, _ => return 153 }
+    if let Some(_) = &texts[1] { return 154; }
+    if let Err(_) = r.nullable_text_array(2, &mut texts) { return 155; }
+    match &texts[2] { Some(t) => if t.len() != 5 || t.bytes()[4] != 169 { return 156; }, _ => return 157 }
+    match r.try_get::<[Text<8>; 3]>(0) { Err(Error::Null(_)) => {}, _ => return 158 }
+    match r.try_get::<[Bytea<2>; 2]>(1) {
+        Ok(b) => if b[0].bytes()[1] != 255 || !b[1].is_empty() { return 159; }, _ => return 160,
+    }
+    match r.try_get::<Text<5>>(3) { Ok(t) => if t.len() != 5 { return 161; }, _ => return 162 }
+    match r.try_get::<Bytea<5>>(3) { Err(Error::WrongType(_)) => {}, _ => return 163 }
+    match r.try_get::<[Text<4>; 2]>(4) { Err(Error::Capacity(4)) => {}, _ => return 164 }
+    match r.try_get::<[Text<8>; 2]>(4) { Ok(a) => if a[1].len() != 5 { return 165; }, _ => return 166 }
+    let mut bytes: [core::Option<Bytea<2>>; 2] = [None, None];
+    if let Err(_) = r.nullable_bytea_array(5, &mut bytes) { return 167; }
+    if let Some(_) = &bytes[0] { return 168; }
+    match &bytes[1] { Some(b) => if b.len() != 2 { return 169; }, _ => return 170 }
+    0
+}
+
+async fn url_connection(port: u16) -> u8 {
+    use rokio_postgres::config::TargetSessionAttrs;
+    let url = b"postgresql://postgres@localhost/postgres?application_name=uri%20check&options=-c%20extra_float_digits%3D2&sslmode=disable&target_session_attrs=read-write";
+    let mut config = match Config::from_str(url) { Ok(v) => v, _ => return 182 };
+    config.port(port);
+    match config.get_target_session_attrs() { TargetSessionAttrs::ReadWrite => {}, _ => return 190 }
+    config.target_session_attrs(TargetSessionAttrs::ReadOnly);
+    match config.connect().await { Err(Error::SessionMismatch) => {}, _ => return 191 }
+    if let Err(_) = config.options(b"-c default_transaction_read_only=on -c extra_float_digits=2") { return 192; }
+    config.target_session_attrs(TargetSessionAttrs::ReadWrite);
+    match config.connect().await { Err(Error::SessionMismatch) => {}, _ => return 193 }
+    config.target_session_attrs(TargetSessionAttrs::ReadOnly);
+    let mut client = match config.connect().await { Ok(v) => v, _ => return 183 };
+    let mut app = [0u8; 9];
+    match client.parameter(b"application_name", &mut app) {
+        Ok(Some(9)) => if app[3] != 32 || app[8] != b'k' { return 184; }, _ => return 185,
+    }
+    let sql = b"SELECT current_setting('extra_float_digits')::int4";
+    match client.query_one(sql, &Params::new()).await {
+        Ok(r) => match r.int4(0) { Ok(2) => 0, _ => 186 }, _ => 187,
+    }
+}
+
+async fn failover(port: u16) -> u8 {
+    let code = numeric_hosts(port).await; if code != 0 { return code; }
+    let mut cfg = match Config::from_str(b"host=/nonexistent/rokio-test,localhost target_session_attrs=read-write") {
+        Ok(c) => c, _ => return 208,
+    };
+    cfg.port(port);
+    let mut c = match cfg.connect().await { Ok(c) => c, _ => return 209 };
+    if let Err(_) = c.check_connection().await { return 210; }
+    if let Err(_) = c.cancel_token().cancel_query().await { return 211; }
+    let mut cfg = match Config::from_str(b"postgresql://postgres@%2Fnonexistent%2Frokio-test,127.0.0.1/postgres") {
+        Ok(c) => c, _ => return 212,
+    };
+    cfg.port(port);
+    let mut c = match cfg.connect().await { Ok(c) => c, _ => return 213 };
+    if let Err(_) = c.check_connection().await { return 214; }
+    cfg.target_session_attrs(rokio_postgres::config::TargetSessionAttrs::ReadOnly);
+    match cfg.connect().await { Err(Error::SessionMismatch) => 0, _ => 215 }
+}
+
+async fn characters(client: &mut Client) -> u8 {
+    let mut p = Params::new();
+    let min = -127i8 - 1;
+    if let Err(_) = p.push(&min) { return 101; }
+    if let Err(_) = p.push(&[Some(min), None, Some(127i8)]) { return 102; }
+    let r = match client.query_one(
+        b"SELECT $1, $2, NULL::int, 'a'::char(3), 'role'::name, ARRAY['x'::name], ARRAY['y'::char(2)]", &p).await {
+        Ok(v) => v, _ => return 103,
+    };
+    match r.try_get::<i8>(0) { Ok(v) => if v != min { return 104; }, _ => return 105 }
+    let mut out: [core::Option<i8>; 3] = [None, None, None];
+    if let Err(_) = r.nullable_char_array(1, &mut out) { return 106; }
+    match &out[0] { Some(v) => if *v != min { return 107; }, _ => return 108 }
+    if let Some(_) = &out[1] { return 109; }
+    match &out[2] { Some(v) => if *v != 127 { return 110; }, _ => return 111 }
+    match r.try_get::<core::Option<i8>>(2) { Err(Error::WrongType(23)) => {}, _ => return 112 }
+    match r.try_get::<core::Option<i32>>(2) { Ok(None) => {}, _ => return 113 }
+    match r.try_get::<Text<3>>(3) {
+        Ok(v) => if v.len() != 3 || v.bytes()[2] != 32 { return 114; }, _ => return 115,
+    }
+    match r.try_get::<Text<4>>(4) { Ok(v) => if v.len() != 4 { return 116; }, _ => return 117 }
+    match r.try_get::<[Text<2>; 1]>(5) {
+        Ok(a) => if a[0].bytes()[0] != b'x' { return 118; }, _ => return 119,
+    }
+    match r.try_get::<[Text<2>; 1]>(6) {
+        Ok(a) => if a[0].bytes()[1] != 32 { return 120; }, _ => return 121,
+    }
+    let stmt = match client.prepare(b"SELECT $1::varchar, $2::name, $3::char(3)").await {
+        Ok(s) => s, _ => return 122,
+    };
+    let mut args = Params::new();
+    if let Err(_) = args.text(b"a") { return 123; }
+    if let Err(_) = args.text(b"b") { return 124; }
+    if let Err(_) = args.text(b"c") { return 125; }
+    let row = match client.query_one(&stmt, &args).await { Ok(r) => r, _ => return 126 };
+    match row.try_get::<Text<3>>(2) {
+        Ok(v) => if v.bytes()[0] != b'c' || v.bytes()[2] != 32 { return 127; }, _ => return 128,
+    }
+    match client.close_statement(stmt).await { Ok(()) => 0, _ => 129 }
+}
+
+async fn addresses(client: &mut Client) -> u8 {
+    let mut p = Params::new();
+    let a = types::IpAddr::V4([192, 0, 2, 17]);
+    let b = types::IpAddr::V6([32, 1, 13, 184, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 15]);
+    let id = types::Uuid::from_bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 255]);
+    let missing: core::Option<types::IpAddr> = None;
+    if let Err(_) = p.push(&a) { return 131; }
+    if let Err(_) = p.push(&b) { return 132; }
+    if let Err(_) = p.push(&id) { return 133; }
+    if let Err(_) = p.push(&missing) { return 134; }
+    let r = match client.query_one(
+        b"SELECT $1, $2, $3, $4, masklen($1), masklen($2), '192.0.2.17/24'::inet, '2001:db8::f/64'::inet, $3::text", &p).await {
+        Ok(v) => v, _ => return 135,
+    };
+    let mut i = 0usize;
+    while i <= 6 {
+        match r.try_get::<types::IpAddr>(i) {
+            Ok(types::IpAddr::V4(v)) => if v[0] != 192 || v[1] != 0 || v[2] != 2 || v[3] != 17 { return 136; },
+            _ => return 137,
+        }
+        match r.try_get::<types::IpAddr>(i + 1) {
+            Ok(types::IpAddr::V6(v)) => if v[0] != 32 || v[1] != 1 || v[2] != 13 || v[3] != 184 || v[15] != 15 { return 138; },
+            _ => return 139,
+        }
+        i += 6;
+    }
+    let uuid = match r.try_get::<types::Uuid>(2) { Ok(v) => v, _ => return 140 };
+    i = 0;
+    while i < 16 { if uuid.as_bytes()[i] != id.as_bytes()[i] { return 141; } i += 1; }
+    match r.try_get::<core::Option<types::IpAddr>>(3) { Ok(None) => {}, _ => return 142 }
+    match r.try_get::<i32>(4) { Ok(32) => {}, _ => return 143 }
+    match r.try_get::<i32>(5) { Ok(128) => {}, _ => return 144 }
+    match r.try_get::<types::IpAddr>(2) { Err(Error::WrongType(2950)) => {}, _ => return 145 }
+    match r.try_get::<core::Option<types::Uuid>>(3) { Err(Error::WrongType(869)) => {}, _ => return 146 }
+    let mut text = [0u8; 36];
+    match r.bytes(8, &mut text) { Ok(36) => {}, _ => return 147 }
+    i = 0;
+    while i < 36 { if text[i] != b"00010203-0405-0607-0809-0a0b0c0d0eff"[i] { return 148; } i += 1; }
+    0
+}
+
+async fn timestamps(client: &mut Client) -> u8 {
+    use types::SystemTime;
+    let epoch = 946684800000000000i128;
+    let min = -9222425352054775808000i128;
+    let max = 9224318721654775807000i128;
+    match SystemTime::from_unix_nanos(min - 1000) { Err(Error::TimestampOutOfRange) => {}, _ => return 147 }
+    match SystemTime::from_unix_nanos(max + 1000) { Err(Error::TimestampOutOfRange) => {}, _ => return 148 }
+    match SystemTime::from_unix_nanos(min - 999) {
+        Ok(v) => if v.unix_nanos() != min { return 177; }, _ => return 178,
+    }
+    match SystemTime::from_unix_nanos(max + 999) {
+        Ok(v) => if v.unix_nanos() != max { return 179; }, _ => return 180,
+    }
+    let a = match SystemTime::from_unix_nanos(-123456789) { Ok(v) => v, _ => return 149 };
+    let b = match SystemTime::from_unix_nanos(epoch + 1999) { Ok(v) => v, _ => return 150 };
+    let d = match SystemTime::from_unix_nanos(epoch - 999) { Ok(v) => v, _ => return 151 };
+    let missing: core::Option<SystemTime> = None;
+    let mut p = Params::new();
+    if let Err(_) = p.push(&a) { return 152; }
+    if let Err(_) = p.push(&b) { return 153; }
+    if let Err(_) = p.push(&d) { return 154; }
+    if let Err(_) = p.push(&missing) { return 155; }
+    let stmt = match client.prepare(b"SELECT $1::timestamp, $2::timestamptz, $3::timestamp, $4::timestamptz, '1970-01-01 03:00:00+03'::timestamptz, '1969-12-31 23:59:59.876544'::timestamp, NULL::bigint, '-infinity'::timestamp, 'infinity'::timestamptz").await {
+        Ok(s) => s, _ => return 156,
+    };
+    let r = match client.query_one(&stmt, &p).await { Ok(r) => r, _ => return 157 };
+    let expected = [-123456000i128, epoch + 1000, epoch, 0, 0, -123456000, 0, min, max];
+    let mut i = 0usize;
+    while i < 9 {
+        if i != 3 && i != 6 {
+            match r.try_get::<SystemTime>(i) {
+                Ok(v) => if v.unix_nanos() != expected[i] { return 158 + i as u8; },
+                _ => return 167,
+            }
+        }
+        i += 1;
+    }
+    match r.try_get::<core::Option<SystemTime>>(3) { Ok(None) => {}, _ => return 168 }
+    match r.try_get::<SystemTime>(3) { Err(Error::Null(3)) => {}, _ => return 169 }
+    match r.try_get::<core::Option<SystemTime>>(6) { Err(Error::WrongType(20)) => {}, _ => return 170 }
+    if let Err(_) = client.close_statement(stmt).await { return 171; }
+    p.clear();
+    if let Err(_) = p.timestamp(&a) { return 172; }
+    if let Err(_) = p.push(&b) { return 173; }
+    let r = match client.query_one(b"SELECT $1, $2", &p).await { Ok(r) => r, _ => return 174 };
+    match r.column_type(0) { Ok(1114) => {}, _ => return 175 }
+    match r.column_type(1) { Ok(1184) => {}, _ => return 176 }
+    0
+}
+
+async fn typed_arrays(client: &mut Client) -> u8 {
+    use types::{IpAddr, Uuid, SystemTime};
+    let a = IpAddr::V4([192, 0, 2, 17]);
+    let b = IpAddr::V6([32, 1, 13, 184, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 15]);
+    let id = Uuid::from_bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 255]);
+    let epoch = 946684800000000000i128;
+    let t = match SystemTime::from_unix_nanos(epoch - 1999) { Ok(v) => v, _ => return 1 };
+    let u = match SystemTime::from_unix_nanos(epoch + 1999) { Ok(v) => v, _ => return 2 };
+    let mut p = Params::new();
+    match p.push(&[id; 102]) { Err(Error::Capacity(_)) => {}, _ => return 3 }
+    if !p.is_empty() { return 4; }
+    if let Err(_) = p.push(&[a, b]) { return 5; }
+    if let Err(_) = p.push(&[Some(id), None]) { return 6; }
+    if let Err(_) = p.push(&[t, u]) { return 7; }
+    if let Err(_) = p.nullable_timestamp_array(&[None, Some(t)]) { return 8; }
+    let null: core::Option<[SystemTime; 2]> = None;
+    if let Err(_) = p.push(&null) { return 9; }
+    if let Err(_) = p.push(&[id; 0]) { return 10; }
+    if let Err(_) = p.push(&[Some(b), None]) { return 11; }
+    let name = match Text::<8>::new(b"kiwi") { Ok(v) => v, _ => return 12 };
+    if let Err(_) = p.push(&[name]) { return 13; }
+    let stmt = match client.prepare(b"SELECT $1::inet[], $2::uuid[], $3::timestamp[], $4::timestamptz[], $5::timestamp[], $6::uuid[], $7::inet[], $8::varchar[]").await {
+        Ok(s) => s, _ => return 14,
+    };
+    let r = match client.query_one(&stmt, &p).await { Ok(r) => r, _ => return 15 };
+    let ips = match r.try_get::<[IpAddr; 2]>(0) { Ok(v) => v, _ => return 16 };
+    match ips[0] { IpAddr::V4(v) => if v[3] != 17 { return 17; }, _ => return 18 }
+    match ips[1] { IpAddr::V6(v) => if v[15] != 15 { return 19; }, _ => return 20 }
+    let mut ids = [None, None];
+    if let Err(_) = r.nullable_uuid_array(1, &mut ids) { return 21; }
+    match &ids[0] { Some(v) => if v.as_bytes()[15] != 255 { return 22; }, _ => return 23 }
+    if let Some(_) = &ids[1] { return 24; }
+    match r.try_get::<[Uuid; 2]>(1) { Err(Error::Null(_)) => {}, _ => return 25 }
+    let times = match r.try_get::<[SystemTime; 2]>(2) { Ok(v) => v, _ => return 26 };
+    if times[0].unix_nanos() != epoch - 1000 || times[1].unix_nanos() != epoch + 1000 { return 27; }
+    let mut dates = [None, None];
+    if let Err(_) = r.nullable_timestamp_array(3, &mut dates) { return 28; }
+    if let Some(_) = &dates[0] { return 29; }
+    match &dates[1] { Some(v) => if v.unix_nanos() != epoch - 1000 { return 30; }, _ => return 31 }
+    match r.try_get::<core::Option<[SystemTime; 2]>>(4) { Ok(None) => {}, _ => return 32 }
+    match r.try_get::<core::Option<[Uuid; 2]>>(4) { Err(Error::WrongType(1115)) => {}, _ => return 33 }
+    if let Err(_) = r.try_get::<[Uuid; 0]>(5) { return 34; }
+    let mut addresses = [None, None];
+    if let Err(_) = r.nullable_inet_array(6, &mut addresses) { return 35; }
+    match &addresses[0] { Some(IpAddr::V6(v)) => if v[15] != 15 { return 36; }, _ => return 37 }
+    if let Some(_) = &addresses[1] { return 38; }
+    match r.try_get::<[Text<8>; 1]>(7) {
+        Ok(v) => if v[0].len() != 4 { return 39; }, _ => return 40,
+    }
+    let mut tx = match client.transaction().await { Ok(v) => v, _ => return 41 };
+    let portal = match tx.bind(&stmt, &p).await { Ok(v) => v, _ => return 42 };
+    let rows = match tx.query_portal(&portal, 1).await { Ok(v) => v, _ => return 43 };
+    let row = match rows.get(0) { Ok(v) => v, _ => return 44 };
+    if let Err(_) = row.try_get::<[SystemTime; 2]>(2) { return 45; }
+    if let Err(_) = tx.rollback().await { return 46; }
+    if let Err(_) = client.close_statement(stmt).await { return 47; }
+    // Retagging a prepared packet must leave the source bindings unchanged.
+    let r = match client.query_one(b"SELECT $1,$2,$3,$4,$5,$6,$7,$8", &p).await {
+        Ok(r) => r, _ => return 48,
+    };
+    match r.column_type(2) { Ok(1185) => {}, _ => return 49 }
+    match r.column_type(3) { Ok(1115) => {}, _ => return 50 }
+    if let Err(_) = r.try_get::<[SystemTime; 2]>(2) { return 51; }
+    p.clear();
+    let stmt = match client.prepare(b"SELECT $1::timestamp[]").await { Ok(v) => v, _ => return 52 };
+    if let Err(_) = p.raw(types::TIMESTAMPTZ_ARRAY, b"", 0) { return 53; }
+    match client.query_one(&stmt, &p).await { Err(Error::WrongType(1115)) => {}, _ => return 54 }
+    p.clear();
+    if let Err(_) = p.push(&[id]) { return 55; }
+    match client.query_one(&stmt, &p).await { Err(Error::WrongType(1115)) => {}, _ => return 56 }
+    p.clear();
+    if let Err(_) = p.timestamp_array(&[t]) { return 57; }
+    if let Err(_) = client.query_one(&stmt, &p).await { return 58; }
+    if let Err(_) = client.close_statement(stmt).await { return 59; }
+    let stmt = match client.prepare(b"SELECT $1::name[], $2::bpchar[]").await {
+        Ok(s) => s, _ => return 60,
+    };
+    p.clear();
+    if let Err(_) = p.push(&[name]) { return 61; }
+    if let Err(_) = p.push(&[Some(name), None]) { return 62; }
+    let r = match client.query_one(&stmt, &p).await { Ok(r) => r, _ => return 63 };
+    match r.try_get::<[Text<8>; 1]>(0) {
+        Ok(v) => if v[0].len() != 4 || v[0].bytes()[3] != b'i' { return 64; }, _ => return 65,
+    }
+    let mut chars: [core::Option<Text<8>>; 2] = [None, None];
+    if let Err(_) = r.nullable_text_array(1, &mut chars) { return 66; }
+    match &chars[0] { Some(v) => if v.len() != 4 || v.bytes()[3] != b'i' { return 67; }, _ => return 68 }
+    if let Some(_) = &chars[1] { return 69; }
+    if let Err(_) = client.close_statement(stmt).await { return 70; }
+    0
+}
+
+async fn numeric_hosts(port: u16) -> u8 {
+    use rokio_postgres::config::LoadBalanceHosts;
+    // Neither the label nor the socket directory identifies a live server.
+    // The numeric override must also be used for out-of-band cancellation.
+    let mut cfg = match Config::from_str(b"host=/nonexistent/rokio-test,db.invalid hostaddr=127.0.0.1,127.0.0.1") {
+        Ok(c) => c, _ => return 220,
+    };
+    cfg.port(port);
+    cfg.load_balance_hosts(LoadBalanceHosts::Random);
+    let mut client = match cfg.connect().await { Ok(c) => c, _ => return 221 };
+    if let Err(_) = client.check_connection().await { return 222; }
+    if let Err(_) = client.cancel_token().cancel_query().await { return 223; }
+    if let Err(_) = cfg.hostaddr(types::IpAddr::V4([127, 0, 0, 1])) { return 224; }
+    match cfg.connect().await { Err(Error::InvalidConfig(0)) => {}, _ => return 225 }
+    let mut cfg = match Config::from_str(b"postgres://db.invalid/postgres?hostaddr=127.0.0.1") {
+        Ok(c) => c, _ => return 226,
+    };
+    cfg.port(port);
+    let mut client = match cfg.connect().await { Ok(c) => c, _ => return 227 };
+    match client.check_connection().await { Ok(()) => 0, _ => 228 }
+}
+
+async fn networks(client: &mut Client) -> u8 {
+    use types::{IpAddr, IpInet, IpCidr};
+    let host = match IpInet::new(IpAddr::V4([192, 0, 2, 159]), 25) { Ok(v) => v, _ => return 160 };
+    let addr = IpAddr::V6([32, 1, 13, 184, 0, 0, 0, 0, 128, 0, 0, 0, 0, 0, 0, 0]);
+    let net = match IpCidr::new(addr, 65) { Ok(v) => v, _ => return 161 };
+    let other = match IpInet::new(addr, 32) { Ok(v) => v, _ => return 162 };
+    let subnet = match IpCidr::new(IpAddr::V4([192, 0, 2, 128]), 25) { Ok(v) => v, _ => return 163 };
+    let mut p = Params::new();
+    if let Err(_) = p.push(&host) { return 164; }
+    if let Err(_) = p.push(&net) { return 165; }
+    if let Err(_) = p.push(&[host, other]) { return 166; }
+    if let Err(_) = p.push(&[Some(net), None, Some(subnet)]) { return 167; }
+    let missing: core::Option<IpCidr> = None;
+    if let Err(_) = p.push(&missing) { return 168; }
+    if let Err(_) = p.push(&[None, Some(host)]) { return 169; }
+    if let Err(_) = p.push(&[net, subnet]) { return 170; }
+    let stmt = match client.prepare(b"SELECT $1::inet,$2::cidr,$3::inet[],$4::cidr[],$5::cidr,$6::inet[],masklen($1),masklen($2),network($1),$2::inet,'::/0'::cidr,$7::cidr[]").await {
+        Ok(v) => v, _ => return 171,
+    };
+    let r = match client.query_one(&stmt, &p).await { Ok(v) => v, _ => return 172 };
+    if let Err(_) = client.close_statement(stmt).await { return 173; }
+    let a = match r.try_get::<IpInet>(0) { Ok(v) => v, _ => return 174 };
+    match a.address() { IpAddr::V4(v) => if v[3] != 159 || a.network_length() != 25 { return 175; }, _ => return 176 }
+    let b = match r.try_get::<IpCidr>(1) { Ok(v) => v, _ => return 177 };
+    match b.first_address() { IpAddr::V6(v) => if v[8] != 128 || b.network_length() != 65 { return 178; }, _ => return 179 }
+    let ips = match r.try_get::<[IpInet; 2]>(2) { Ok(v) => v, _ => return 180 };
+    if ips[0].network_length() != 25 || ips[1].network_length() != 32 { return 181; }
+    let mut nets = [None, None, None];
+    if let Err(_) = r.nullable_cidr_array(3, &mut nets) { return 182; }
+    match &nets[2] { Some(v) => if v.network_length() != 25 { return 183; }, _ => return 184 }
+    if let Some(_) = &nets[1] { return 185; }
+    match r.try_get::<core::Option<IpCidr>>(4) { Ok(None) => {}, _ => return 186 }
+    let mut hosts = [None, None];
+    if let Err(_) = r.nullable_ip_inet_array(5, &mut hosts) { return 187; }
+    match &hosts[1] { Some(v) => if v.network_length() != 25 { return 188; }, _ => return 189 }
+    match r.try_get::<i32>(6) { Ok(25) => {}, _ => return 190 }
+    match r.try_get::<i32>(7) { Ok(65) => {}, _ => return 191 }
+    match r.try_get::<IpCidr>(8) {
+        Ok(v) => match v.first_address() { IpAddr::V4(ip) => if ip[3] != 128 { return 192; }, _ => return 193 },
+        _ => return 194,
+    }
+    match r.try_get::<IpInet>(9) { Ok(v) => if v.network_length() != 65 { return 195; }, _ => return 196 }
+    match r.try_get::<IpCidr>(10) { Ok(v) => if v.network_length() != 0 { return 197; }, _ => return 198 }
+    let both = match r.try_get::<[IpCidr; 2]>(11) { Ok(v) => v, _ => return 199 };
+    if both[0].network_length() != 65 || both[1].network_length() != 25 { return 200; }
+    match r.try_get::<IpInet>(1) { Err(Error::WrongType(650)) => {}, _ => return 201 }
+    match r.try_get::<IpCidr>(0) { Err(Error::WrongType(869)) => {}, _ => return 202 }
     0
 }

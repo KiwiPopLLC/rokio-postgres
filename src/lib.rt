@@ -1,9 +1,14 @@
 //! Single exchanges and ordered pipelines on exclusively borrowed streams.
+mod diagnostics;
+pub mod error;
+pub use error::SqlState;
 pub mod pipeline;
+pub mod driver;
 pub use pipeline::{Pipeline, PipelineResponses};
 pub mod config;
+pub mod auth;
 pub mod notification;
-pub use notification::Notification;
+pub use notification::{Connection, Notification, AsyncMessage};
 use notification::Inbox;
 pub mod copy;
 pub mod binary_copy;
@@ -13,20 +18,23 @@ pub mod portal;
 pub use cancel_token::CancelToken;
 pub use portal::Portal;
 pub mod simple_query;
-pub use simple_query::{SimpleQueryMessage, SimpleQueryMessages, SimpleQueryRow};
+pub use simple_query::{SimpleQueryMessage, SimpleQueryMessages, SimpleQueryStream, SimpleQueryRow};
 pub mod statement;
 pub use statement::{Statement, ToStatement};
 pub mod row;
+pub use row::{Column, Columns};
 pub mod row_stream;
 pub use row_stream::RowStream;
 pub mod scalar;
 pub use scalar::{ScalarRows, MaybeScalar};
+mod catalog;
 pub mod types;
 pub mod wire;
 pub mod transaction;
 pub mod transaction_builder;
 pub use transaction_builder::{TransactionBuilder, IsolationLevel};
 mod packet;
+mod parameters;
 pub use config::Config;
 pub use row::{Row, Rows, MaybeRow};
 pub use types::Params;
@@ -34,21 +42,21 @@ pub use wire::Error;
 pub use transaction::Transaction;
 use packet::{Packet, Savepoint};
 use wire::Decoder;
-use rokio::net::TcpStream;
+mod transport;
 
 #[derive(Drop)]
-enum Exchange { Query, Prepare, Close, Batch, Text, BindPortal, QueryPortal }
+enum Exchange { Query, Execute, Prepare, Close, Batch, Text, BindPortal, QueryPortal }
 
 #[derive(Drop)]
 pub struct Client {
-    stream: TcpStream,
-    // Store large buffers once per connection. Stage 0 reserves stack for
+    stream: transport::Stream,
+    // Store large buffers once per connection. The bootstrap compiler reserves stack for
     // the sum of every await site in a future, even for sequential calls.
     outbox: Packet,
     decoder: Decoder,
     ready: bool,
     status: u8,
-    port: u16,
+    address: crate::transport::Address,
     backend: u32,
     key: u32,
     last_id: u32,
@@ -59,27 +67,81 @@ pub struct Client {
     lengths: [usize; 16],
     cleanup: Packet,
     inbox: Inbox,
+    parameters: parameters::Parameters,
     read_buf: [u8; 128],
     read_pos: usize,
     read_len: usize,
 }
 
-/// Open a loopback connection. The client owns and polls the socket directly.
+/// Open a trusted connection. The client owns and polls the socket directly.
 pub async fn connect(config: &Config) -> Result<Client, Error> {
-    let stream = match TcpStream::connect(config.get_port()).await {
+    if let Err(e) = config.check_plain() { return Err(e); }
+    let order = match config.order() { Ok(v) => v, Err(e) => return Err(e) };
+    let mut index = 0usize;
+    loop {
+        match connect_host(config, order[index]).await {
+            Ok(client) => return Ok(client),
+            Err(e) => {
+                index += 1;
+                if index == config.host_count() { return Err(e); }
+            }
+        }
+    }
+}
+
+// Exhaust one hostname before advancing to the next host/port pair.
+// Retain the selected numeric peer for cancellation, even if DNS changes.
+async fn connect_host(config: &Config, index: usize) -> Result<Client, Error> {
+    let mut address = config.address(index);
+    if address.directory.len != 0 { return connect_one(config, address).await; }
+    let mut resolved = match config.resolve_host(index).await { Ok(v) => v, Err(e) => return Err(e) };
+    let mut peers = [address.tcp; 16];
+    let mut count = 0usize;
+    while let core::Option::Some(peer) = resolved.next() {
+        if count == 16 { return Err(Error::Capacity(16)); }
+        peers[count] = peer;
+        count += 1;
+    }
+    if count == 0 { return Err(Error::Io(-2)); }
+    let order = match config.indices(count) { Ok(v) => v, Err(e) => return Err(e) };
+    let mut i = 0usize;
+    loop {
+        address.tcp = peers[order[i]];
+        match connect_one(config, address).await {
+            Ok(client) => return Ok(client),
+            Err(e) => {
+                i += 1;
+                if i == count { return Err(e); }
+            }
+        }
+    }
+}
+
+async fn connect_one(config: &Config, address: transport::Address) -> Result<Client, Error> {
+    let stream = match address.connect().await {
         Ok(s) => s,
         Err(code) => return Err(Error::Io(code)),
     };
+    startup(config, address, transport::Stream::Local(stream), [0u8; 64], 0).await
+}
+
+async fn startup(config: &Config, address: transport::Address, stream: transport::Stream,
+    endpoint: [u8; 64], len: usize)
+    -> Result<Client, Error> {
     let mut client = Client {
+        parameters: parameters::Parameters::new(),
         inbox: Inbox::new(), read_buf: [0u8; 128], read_pos: 0, read_len: 0,
         stream, outbox: Packet::startup(config), decoder: Decoder::startup(),
         ready: true, status: 0, depth: 0, savepoints: [[0u8; 64]; 16],
-        lengths: [0usize; 16], cleanup: Packet::new(), port: config.get_port(), backend: 0, key: 0, last_id: 0,
+        lengths: [0usize; 16], cleanup: Packet::new(), address, backend: 0, key: 0, last_id: 0,
     };
-    match client.request(false).await {
+    match client.start_session(config, endpoint, len).await {
         Ok(_) => {
             client.backend = client.decoder.backend;
             client.key = client.decoder.key;
+            if address.raw_id == 0 {
+                if let Err(e) = client.check_target(config.get_target_session_attrs()).await { return Err(e); }
+            }
             Ok(client)
         }
         Err(e) => Err(e),
@@ -87,6 +149,10 @@ pub async fn connect(config: &Config) -> Result<Client, Error> {
 }
 
 impl Client {
+    pub fn as_db_error(&self) -> core::Option<&crate::error::DbError> {
+        self.decoder.as_db_error()
+    }
+
     /// For disposable local clusters with trusted loopback authentication.
     pub async fn connect_loopback(port: u16) -> Result<Client, Error> {
         let mut config = Config::new();
@@ -94,8 +160,8 @@ impl Client {
         connect(&config).await
     }
 
-    fn owns(&self, backend: u32, key: u32, port: u16) -> bool {
-        self.backend != 0 && self.backend == backend && self.key == key && self.port == port
+    fn owns(&self, backend: u32, key: u32, address: crate::transport::Address) -> bool {
+        self.backend != 0 && self.backend == backend && self.key == key && self.address.same(&address)
     }
 
     pub async fn copy_in<const N: usize>(&mut self, sql: &[u8; N])
@@ -114,8 +180,19 @@ impl Client {
 
     pub fn pipeline(&mut self) -> Pipeline<'_> { Pipeline::new(self, 0) }
 
+    pub async fn cancel_query(&self) -> Result<(), Error> {
+        let token = self.cancel_token();
+        token.cancel_query().await
+    }
+
+    pub async fn cancel_query_raw<S: rokio::io::AsyncRead + rokio::io::AsyncWrite + Drop>(&self, stream: S)
+        -> Result<(), Error> {
+        let token = self.cancel_token();
+        token.cancel_query_raw(stream).await
+    }
+
     pub fn cancel_token(&self) -> CancelToken {
-        CancelToken { port: self.port, backend: self.backend, key: self.key }
+        CancelToken { address: self.address, backend: self.backend, key: self.key }
     }
 
     /// Send an empty simple query and wait for synchronization.
@@ -161,6 +238,21 @@ impl Client {
         Ok(self.decoder.messages.snapshot())
     }
 
+    pub async fn simple_query_raw<const N: usize>(&mut self, sql: &[u8; N])
+        -> Result<crate::SimpleQueryStream<'_>, Error> {
+        self.begin_simple(sql, 0).await
+    }
+
+    async fn begin_simple<const N: usize>(&mut self, sql: &[u8; N], depth: usize)
+        -> Result<crate::SimpleQueryStream<'_>, Error> {
+        if let Err(e) = self.queue(Packet::simple(sql)) { return Err(e); }
+        if let Err(e) = self.restore(depth).await { return Err(e); }
+        self.ready = false;
+        self.decoder = Decoder::text_stream();
+        if let Err(e) = self.write_queued().await { return Err(e); }
+        Ok(crate::SimpleQueryStream::new(self))
+    }
+
     /// Retain one row at a time until the stream is exhausted or finished.
     pub async fn query_raw<S: ToStatement>(&mut self, sql: &S, params: &Params)
         -> Result<crate::RowStream<'_>, Error> {
@@ -176,10 +268,7 @@ impl Client {
     }
 
     pub async fn execute_raw<S: ToStatement>(&mut self, sql: &S, params: &Params) -> Result<u64, Error> {
-        match self.query_raw(sql, params).await {
-            Ok(stream) => stream.finish().await,
-            Err(e) => Err(e),
-        }
+        self.execute(sql, params).await
     }
 
     pub async fn query_scalar<S: ToStatement>(&mut self, sql: &S, params: &Params)
@@ -192,17 +281,12 @@ impl Client {
 
     pub async fn query_one_scalar<T: crate::types::FromSql, S: ToStatement>(&mut self, sql: &S, params: &Params)
         -> Result<T, Error> {
-        let rows = match self.query_scalar(sql, params).await { Ok(r) => r, Err(e) => return Err(e) };
-        if rows.len() != 1 { return Err(Error::RowCount(rows.len())); }
-        rows.get(0)
+        match self.query(sql, params).await { Ok(r) => r.one_scalar(), Err(e) => Err(e) }
     }
 
     pub async fn query_opt_scalar<T: crate::types::FromSql, S: ToStatement>(&mut self, sql: &S, params: &Params)
         -> Result<crate::MaybeScalar<T>, Error> {
-        let rows = match self.query_scalar(sql, params).await { Ok(r) => r, Err(e) => return Err(e) };
-        if rows.is_empty() { return Ok(crate::MaybeScalar::None); }
-        if rows.len() != 1 { return Err(Error::RowCount(rows.len())); }
-        match rows.get(0) { Ok(value) => Ok(crate::MaybeScalar::Some(value)), Err(e) => Err(e) }
+        match self.query(sql, params).await { Ok(r) => r.optional_scalar(), Err(e) => Err(e) }
     }
 
     pub async fn query<S: ToStatement>(&mut self, sql: &S, params: &Params) -> Result<Rows, Error> {
@@ -220,7 +304,15 @@ impl Client {
     }
 
     pub async fn execute<S: ToStatement>(&mut self, sql: &S, params: &Params) -> Result<u64, Error> {
-        match self.query(sql, params).await { Ok(rows) => Ok(rows.rows_affected()), Err(e) => Err(e) }
+        self.execute_at(sql, params, 0).await
+    }
+
+    async fn execute_at<S: ToStatement>(&mut self, sql: &S, params: &Params, depth: usize) -> Result<u64, Error> {
+        let encoded = sql.bind(params, self);
+        if let Err(e) = self.queue(encoded) { return Err(e); }
+        match self.exchange(Exchange::Execute, depth).await {
+            Ok(rows) => Ok(rows.rows_affected()), Err(e) => Err(e),
+        }
     }
 
     /// Simple-query protocol. Use only trusted, static SQL. Discards rows.
@@ -244,14 +336,14 @@ impl Client {
         if let Err(e) = self.queue(Packet::prepare(sql, types, id)) { return Err(e); }
         self.last_id = id;
         match self.exchange(Exchange::Prepare, depth).await {
-            Ok(columns) => Ok(Statement { id, backend: self.backend, key: self.key, port: self.port, columns,
+            Ok(columns) => Ok(Statement { id, backend: self.backend, key: self.key, address: self.address, columns,
                 params: self.decoder.params, count: self.decoder.count }),
             Err(e) => Err(e),
         }
     }
 
     async fn close_inner(&mut self, statement: Statement, depth: usize) -> Result<(), Error> {
-        if !self.owns(statement.backend, statement.key, statement.port) { return Err(Error::WrongConnection); }
+        if !self.owns(statement.backend, statement.key, statement.address) { return Err(Error::WrongConnection); }
         self.outbox = Packet::close(statement.id);
         match self.exchange(Exchange::Close, depth).await { Ok(_) => Ok(()), Err(e) => Err(e) }
     }
@@ -267,6 +359,11 @@ impl Client {
     // Roll back to the nearest abandoned savepoint before using its parent.
     async fn restore(&mut self, depth: usize) -> Result<(), Error> {
         if !self.ready { return Err(Error::NotReady); }
+        // A canceled idle wait may have consumed part of a backend frame.
+        // Finish exactly that frame before replacing the decoder.
+        if self.decoder.is_waiting() && self.decoder.partial_len() != 0 {
+            if let Err(e) = self.read_idle().await { return Err(e); }
+        }
         if depth > self.depth { return Err(Error::TransactionAborted); }
         if self.depth == depth { return Ok(()); }
         if depth == 0 {
@@ -291,6 +388,7 @@ impl Client {
             Exchange::Batch => Decoder::simple(),
             Exchange::Text => Decoder::text(),
             Exchange::Close => Decoder::close(),
+            Exchange::Execute => Decoder::execute(self.outbox.bytes[0] == b'B'),
             Exchange::Prepare => Decoder::prepare(),
             Exchange::Query => {
                 if self.outbox.bytes[0] == b'B' { Decoder::prepared() } else { Decoder::query() }
@@ -341,47 +439,78 @@ impl Client {
         self.read_response(false).await
     }
 
-    async fn read_response(&mut self, more: bool) -> Result<bool, Error> {
-        loop {
-            if self.read_pos == self.read_len {
-                let n = match self.stream.read(&mut self.read_buf).await {
-                    Ok(n) => n,
-                    Err(code) => return Err(Error::Io(code)),
-                };
-                if n == 0 { return Err(Error::Eof(self.decoder.partial_len())); }
-                self.read_pos = 0;
-                self.read_len = n;
-            }
-            while self.read_pos < self.read_len {
-                let byte = self.read_buf[self.read_pos];
-                self.read_pos += 1;
-                match self.decoder.push(byte) {
-                    Ok(true) => {
-                        // A later pipelined response may already be in read_buf.
-                        // After the final Sync, only asynchronous tags are valid.
-                        if !more && self.read_pos != self.read_len {
-                            let tag = self.read_buf[self.read_pos];
-                            if tag != b'A' && tag != b'N' && tag != b'S' { return Err(Error::Protocol(0)); }
-                        }
-                        self.synchronized();
-                        return match self.decoder.check() {
-                            Ok(_) => Ok(false),
-                            Err(e) => Err(e),
-                        };
+    fn read_response(&mut self, more: bool) -> ReadResponse<'_> {
+        ReadResponse { client: self, more }
+    }
+
+    // Return None only when the next step needs another socket read.
+    fn consume_buffer(&mut self, more: bool) -> Result<core::Option<bool>, Error> {
+        while self.read_pos < self.read_len {
+            let byte = self.read_buf[self.read_pos];
+            self.read_pos += 1;
+            match self.decoder.push(byte) {
+                Ok(true) => {
+                    // A later pipelined response may already be in read_buf.
+                    // After the final Sync, only asynchronous tags are valid.
+                    if !more && self.read_pos != self.read_len {
+                        let tag = self.read_buf[self.read_pos];
+                        if tag != b'A' && tag != b'N' && tag != b'S' { return Err(Error::Protocol(0)); }
                     }
-                    Ok(false) => {
-                        if self.decoder.has_notification() {
-                            if let Err(e) = self.decoder.enqueue(&mut self.inbox) { return Err(e); }
-                            if self.decoder.is_waiting() { return Ok(true); }
-                        }
-                        if self.decoder.event_pending() { return Ok(true); }
-                    }
-                    Err(e) => return Err(e),
+                    self.synchronized();
+                    return match self.decoder.check() {
+                        Ok(_) => Ok(core::Option::Some(false)),
+                        Err(e) => Err(e),
+                    };
                 }
+                Ok(false) => {
+                    if let Err(e) = self.decoder.store_parameter(&mut self.parameters) { return Err(e); }
+                    if self.decoder.has_message() {
+                        if let Err(e) = self.decoder.enqueue(&mut self.inbox) { return Err(e); }
+                    }
+                    // A complete idle ParameterStatus also ends this read.
+                    // A subsequent query can now replace the decoder.
+                    if self.decoder.is_waiting() && self.decoder.partial_len() == 0 {
+                        return Ok(core::Option::Some(true));
+                    }
+                    if self.decoder.event_pending() { return Ok(core::Option::Some(true)); }
+                }
+                Err(e) => return Err(e),
             }
-            rokio::task::yield_now().await;
+        }
+        Ok(core::Option::None)
+    }
+
+    fn poll_response(&mut self, cx: &mut Context<'_>, more: bool) -> Poll<Result<bool, Error>> {
+        if self.read_pos == self.read_len {
+            let n = match self.stream.poll_read(cx, &mut self.read_buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(n)) => n,
+                Poll::Ready(Err(code)) => return Poll::Ready(Err(Error::Io(code))),
+            };
+            if n == 0 { return Poll::Ready(Err(Error::Eof(self.decoder.partial_len()))); }
+            self.read_pos = 0;
+            self.read_len = n;
+        }
+        match self.consume_buffer(more) {
+            Err(e) => Poll::Ready(Err(e)),
+            Ok(core::Option::Some(event)) => Poll::Ready(Ok(event)),
+            Ok(core::Option::None) => {
+                // Preserve the old fairness point after each 128-byte chunk.
+                cx.wake_by_ref();
+                Poll::Pending
+            }
         }
     }
+}
+
+struct ReadResponse<'a> { client: &'a mut Client, more: bool }
+impl<'a> Drop for ReadResponse<'a> { fn drop(&mut self) {} }
+impl<'a> Future for ReadResponse<'a> {
+    type Output = Result<bool, Error>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.client.poll_response(cx, self.more)
+    }
+    fn finish(pin self) {}
 }
 
 impl Client {
@@ -404,5 +533,39 @@ impl Client {
     pub async fn execute_typed<const N: usize>(&mut self, sql: &[u8; N], params: &Params)
         -> Result<u64, Error> {
         self.execute(sql, params).await
+    }
+}
+
+impl Client {
+    async fn check_target(&mut self, target: config::TargetSessionAttrs) -> Result<(), Error> {
+        use crate::config::TargetSessionAttrs;
+        use core::Option::{Some, None};
+        let expected = match target {
+            TargetSessionAttrs::Any => return Ok(()),
+            TargetSessionAttrs::ReadOnly => true,
+            TargetSessionAttrs::ReadWrite => false,
+        };
+        let mut stream = match self.simple_query_raw(b"SHOW transaction_read_only").await {
+            Ok(s) => s, Err(e) => return Err(e),
+        };
+        let mut seen = false;
+        // Drain through ReadyForQuery before handing the connection to the caller.
+        loop {
+            match stream.next().await {
+                Ok(Some(SimpleQueryMessage::Row(row))) => {
+                    if seen { return Err(Error::Protocol(0)); }
+                    let mut buf = [0u8; 3];
+                    let n = match row.try_get(0, &mut buf) { Ok(n) => n, Err(e) => return Err(e) };
+                    let on = n == 2 && buf[0] == b'o' && buf[1] == b'n';
+                    let off = n == 3 && buf[0] == b'o' && buf[1] == b'f' && buf[2] == b'f';
+                    if !on && !off { return Err(Error::Protocol(0)); }
+                    if on != expected { return Err(Error::SessionMismatch); }
+                    seen = true;
+                }
+                Ok(Some(_)) => {},
+                Ok(None) => return if seen { Ok(()) } else { Err(Error::Protocol(0)) },
+                Err(e) => return Err(e),
+            }
+        }
     }
 }

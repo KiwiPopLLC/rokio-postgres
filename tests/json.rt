@@ -1,0 +1,118 @@
+use rokio_postgres::{Config, Error, Params};
+use rokio_postgres::types::{JSON, JSONB, INT4};
+use rokio_postgres_json::Json;
+use ravel::{Serialize, Deserialize};
+use core::Option::{None, Some};
+
+#[derive(Serialize, Deserialize, Drop)]
+struct Item { id: u32, ok: bool }
+
+async fn live(port: u16) -> u8 {
+    let mut cfg = Config::new();
+    cfg.port(port);
+    let mut client = match cfg.connect().await { Ok(c) => c, _ => return 10 };
+    let mut p = Params::new();
+    let value = Json(Item { id: 42, ok: true });
+    if let Err(_) = p.push(&value) { return 11; }
+    if let Err(_) = value.to_sql_as(JSON, &mut p) { return 12; }
+    let absent: core::Option<Json<Item>> = None;
+    if let Err(_) = p.push(&absent) { return 13; }
+    let null: Json<core::Option<Item>> = Json(None);
+    if let Err(_) = null.to_sql_as(JSON, &mut p) { return 14; }
+    let stmt = match client.prepare(b"SELECT $1::jsonb AS data, $2::json, $3::jsonb, $4::json, 1::int4, '{}'::jsonb").await {
+        Ok(s) => s, _ => return 15,
+    };
+    let row = match client.query_one(&stmt, &p).await { Ok(v) => v, _ => return 16 };
+    match row.try_get_named::<Json<Item>, 4>(b"data") {
+        Ok(Json(v)) => if v.id != 42 || !v.ok { return 17; }, _ => return 18,
+    }
+    match row.try_get::<Json<Item>>(1) {
+        Ok(Json(v)) => if v.id != 42 || !v.ok { return 19; }, _ => return 20,
+    }
+    match row.try_get::<core::Option<Json<Item>>>(2) { Ok(None) => {}, _ => return 21 }
+    match row.try_get::<Json<Item>>(2) { Err(Error::Null(2)) => {}, _ => return 22 }
+    match row.try_get::<core::Option<Json<core::Option<Item>>>>(3) { Ok(Some(Json(None))) => {}, _ => return 23 }
+    match row.try_get::<Json<Item>>(4) { Err(Error::WrongType(23)) => {}, _ => return 24 }
+    match row.try_get::<Json<Item>>(5) { Err(Error::JsonData(_)) => {}, _ => return 25 }
+    let rc = tagged(&mut client).await; if rc != 0 { return rc; }
+    let code = roundtrip(&mut client).await; if code != 0 { return code; }
+    match client.check_connection().await { Ok(()) => 0, _ => 26 }
+}
+
+fn main() -> u8 {
+    match RawJson::<8>::from_bytes(JSONB, b"\x02true", 5) { Err(Error::JsonVersion(2)) => {}, _ => return 42 }
+    match RawJson::<8>::from_bytes(JSON, b"true!", 5) { Err(Error::JsonData(4)) => {}, _ => return 43 }
+    match Json::<bool>::from_bytes(JSONB, b"\x01true", 5) { Ok(Json(true)) => {}, _ => return 1 }
+    match Json::<bool>::from_bytes(JSONB, b"\x02true", 5) { Err(Error::JsonVersion(2)) => {}, _ => return 2 }
+    match Json::<bool>::from_bytes(JSONB, b"", 0) { Err(Error::JsonData(0)) => {}, _ => return 3 }
+    match Json::<bool>::from_bytes(JSON, b"true!", 5) { Err(Error::JsonData(4)) => {}, _ => return 4 }
+    let mut p = Params::new();
+    if let Ok(_) = Json(true).to_sql_as(INT4, &mut p) { return 5; }
+    if !p.is_empty() { return 6; }
+    let mut port = 0u16;
+    loop {
+        let mut b = 0u8;
+        // Read at most one byte into this live local.
+        let n = unsafe { os::read(0, &raw mut b, 1) };
+        if n == -4 { continue; }
+        if n == 0 || b == 10 { break; }
+        if n < 0 || b < 48 || b > 57 || port > 6553 || (port == 6553 && b > 53) { return 7; }
+        port = port * 10 + (b - 48) as u16;
+    }
+    if port == 0 { return 0; }
+    match rokio::block_on(live(port)) { Ok(code) => code, _ => 8 }
+}
+
+use rokio_postgres_json::RawJson;
+
+fn same<const N: usize>(value: &RawJson<64>, expected: &[u8; N]) -> bool {
+    let (bytes, n) = value.0.get();
+    if n != N { return false; }
+    let mut i = 0usize;
+    while i < n { if bytes[i] != expected[i] { return false; } i += 1; }
+    true
+}
+
+async fn roundtrip(client: &mut rokio_postgres::Client) -> u8 {
+    let v = match RawJson::<64>::from_bytes(JSON, b" [ 1e2, \"\\u0061\" ] ", 19) {
+        Ok(v) => v, _ => return 30,
+    };
+    let mut params = Params::new();
+    if let Err(_) = v.to_sql_as(JSON, &mut params) { return 31; }
+    if let Err(_) = params.push(&v) { return 32; }
+    let row = match client.query_one(b"SELECT $1::json, $2::jsonb, NULL::json, 'null'::jsonb", &params).await {
+        Ok(row) => row, _ => return 33,
+    };
+    match row.try_get::<RawJson<64>>(0) {
+        Ok(x) => if !same(&x, b"[ 1e2, \"\\u0061\" ]") { return 34; }, _ => return 35,
+    }
+    match row.try_get::<RawJson<64>>(1) {
+        Ok(x) => if !same(&x, b"[100, \"a\"]") { return 36; }, _ => return 37,
+    }
+    match row.try_get::<core::Option<RawJson<64>>>(2) { Ok(None) => {}, _ => return 38 }
+    match row.try_get::<core::Option<RawJson<64>>>(3) {
+        Ok(Some(x)) => if !same(&x, b"null") { return 39; }, _ => return 40,
+    }
+    match row.try_get::<RawJson<4>>(1) { Err(Error::Capacity(4)) => 0, _ => 41 }
+}
+
+ravel::record! {
+    #[ravel(tag = "kind")]
+    enum Change { Add(Item), Empty }
+}
+
+async fn tagged(client: &mut rokio_postgres::Client) -> u8 {
+    let mut p = Params::new();
+    if let Err(_) = p.push(&Json(Change::Add(Item { id: 71, ok: true }))) { return 45; }
+    let row = match client.query_one(b"SELECT $1::jsonb AS data, $1::jsonb ->> 'kind', '{\"kind\":\"Add\"}'::json", &p).await {
+        Ok(v) => v, _ => return 46,
+    };
+    match row.try_get::<Json<Change>>(0) {
+        Ok(Json(Change::Add(v))) => if v.id != 71 || !v.ok { return 47; },
+        _ => return 48,
+    }
+    let mut buf = [0u8; 3];
+    match row.bytes(1, &mut buf) { Ok(3) => {}, _ => return 49 }
+    if buf[0] != 65 || buf[1] != 100 || buf[2] != 100 { return 50; }
+    match row.try_get::<Json<Change>>(2) { Err(Error::JsonData(_)) => 0, _ => 51 }
+}

@@ -1,0 +1,209 @@
+//! Binary adapters for geo-types, eui48 and bit-vec values.
+use super::{Row, integer};
+use crate::{Error, Params};
+use crate::types::{ToSql, FromSql, SqlType, POINT, BOX, PATH, MACADDR, VARBIT, bit_type};
+
+fn field(row: &Row, col: usize, oid: u32, width: usize) -> Result<usize, Error> {
+    let n = match row.size(col) { Ok(n) => n, Err(e) => return Err(e) };
+    if row.oids[col] != oid { return Err(Error::WrongType(row.oids[col])); }
+    let at = row.fields[col] + 4;
+    if n != width { return Err(Error::Protocol(at)); }
+    Ok(at)
+}
+
+fn read_f64(row: &Row, i: usize) -> f64 {
+    f64::from_bits(((integer(&row.bytes, i) as u64) << 32) | integer(&row.bytes, i + 4) as u64)
+}
+
+fn write_f64<const N: usize>(bytes: &mut [u8; N], at: usize, value: f64) {
+    let bits = value.to_bits();
+    let mut i = 0usize;
+    while i < 8 {
+        bytes[at + i] = ((bits >> (56 - i * 8)) & 255) as u8;
+        i += 1;
+    }
+}
+
+#[derive(Copy, Drop)]
+pub struct Point { x: f64, y: f64 }
+impl Point {
+    pub fn new(x: f64, y: f64) -> Self { Point { x, y } }
+    pub fn x(&self) -> f64 { self.x }
+    pub fn y(&self) -> f64 { self.y }
+
+    fn read(row: &Row, at: usize) -> Self { Self::new(read_f64(row, at), read_f64(row, at + 8)) }
+    fn write<const N: usize>(&self, bytes: &mut [u8; N], at: usize) {
+        write_f64(bytes, at, self.x);
+        write_f64(bytes, at + 8, self.y);
+    }
+}
+impl SqlType for Point { fn oid() -> u32 { POINT } }
+impl ToSql for Point {
+    fn to_sql(&self, params: &mut Params) -> Result<(), Error> {
+        let mut bytes = [0u8; 16];
+        self.write(&mut bytes, 0);
+        params.raw(POINT, &bytes, 16)
+    }
+}
+impl FromSql for Point {
+    fn accepts(oid: u32) -> bool { oid == POINT }
+    fn from_sql(row: &Row, col: usize) -> Result<Self, Error> {
+        match field(row, col, POINT, 16) { Ok(i) => Ok(Self::read(row, i)), Err(e) => Err(e) }
+    }
+}
+
+#[derive(Copy, Drop)]
+pub struct Rect { low: Point, high: Point }
+impl Rect {
+    pub fn new(a: Point, b: Point) -> Self {
+        let (x, right) = if a.x < b.x { (a.x, b.x) } else { (b.x, a.x) };
+        let (y, top) = if a.y < b.y { (a.y, b.y) } else { (b.y, a.y) };
+        Rect { low: Point::new(x, y), high: Point::new(right, top) }
+    }
+    pub fn min(&self) -> Point { self.low }
+    pub fn max(&self) -> Point { self.high }
+}
+impl SqlType for Rect { fn oid() -> u32 { BOX } }
+impl ToSql for Rect {
+    fn to_sql(&self, params: &mut Params) -> Result<(), Error> {
+        let mut bytes = [0u8; 32];
+        self.low.write(&mut bytes, 0);
+        self.high.write(&mut bytes, 16);
+        params.raw(BOX, &bytes, 32)
+    }
+}
+impl FromSql for Rect {
+    fn accepts(oid: u32) -> bool { oid == BOX }
+    fn from_sql(row: &Row, col: usize) -> Result<Self, Error> {
+        match field(row, col, BOX, 32) {
+            Ok(i) => Ok(Self::new(Point::read(row, i), Point::read(row, i + 16))),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// A PATH is encoded as open, including after decoding a closed path.
+#[derive(Copy, Drop)]
+pub struct LineString { points: [Point; 127], len: usize }
+impl LineString {
+    pub fn empty() -> Self { LineString { points: [Point::new(0.0, 0.0); 127], len: 0 } }
+    pub fn new<const N: usize>(points: &[Point; N]) -> Result<Self, Error> {
+        if N > 127 { return Err(Error::Capacity(127)); }
+        let mut line = Self::empty();
+        while line.len < N { line.points[line.len] = points[line.len]; line.len += 1; }
+        Ok(line)
+    }
+    pub fn len(&self) -> usize { self.len }
+    pub fn point(&self, index: usize) -> core::Option<Point> {
+        if index < self.len { core::Option::Some(self.points[index]) } else { core::Option::None }
+    }
+}
+impl SqlType for LineString { fn oid() -> u32 { PATH } }
+impl ToSql for LineString {
+    fn to_sql(&self, params: &mut Params) -> Result<(), Error> {
+        let mut bytes = [0u8; 2037];
+        bytes[4] = self.len as u8;
+        let mut i = 0usize;
+        while i < self.len { self.points[i].write(&mut bytes, 5 + 16 * i); i += 1; }
+        params.raw(PATH, &bytes, 5 + 16 * self.len)
+    }
+}
+impl FromSql for LineString {
+    fn accepts(oid: u32) -> bool { oid == PATH }
+    fn from_sql(row: &Row, col: usize) -> Result<Self, Error> {
+        let n = match row.size(col) { Ok(n) => n, Err(e) => return Err(e) };
+        if row.oids[col] != PATH { return Err(Error::WrongType(row.oids[col])); }
+        let at = row.fields[col] + 4;
+        if n < 5 || row.bytes[at] > 1 { return Err(Error::Protocol(at)); }
+        let count = integer(&row.bytes, at + 1) as usize;
+        if (n - 5) % 16 != 0 || count != (n - 5) / 16 { return Err(Error::Protocol(at + 1)); }
+        if count > 127 { return Err(Error::Capacity(127)); }
+        let mut line = Self::empty();
+        while line.len < count {
+            line.points[line.len] = Point::read(row, at + 5 + 16 * line.len);
+            line.len += 1;
+        }
+        Ok(line)
+    }
+}
+
+#[derive(Copy, Drop)]
+pub struct MacAddress { bytes: [u8; 6] }
+impl MacAddress {
+    pub fn new(bytes: [u8; 6]) -> Self { MacAddress { bytes } }
+    pub fn as_bytes(&self) -> &[u8; 6] { &self.bytes }
+}
+impl SqlType for MacAddress { fn oid() -> u32 { MACADDR } }
+impl ToSql for MacAddress {
+    fn to_sql(&self, params: &mut Params) -> Result<(), Error> { params.raw(MACADDR, &self.bytes, 6) }
+}
+impl FromSql for MacAddress {
+    fn accepts(oid: u32) -> bool { oid == MACADDR }
+    fn from_sql(row: &Row, col: usize) -> Result<Self, Error> {
+        if let Err(e) = field(row, col, MACADDR, 6) { return Err(e); }
+        let mut bytes = [0u8; 6];
+        match row.bytes(col, &mut bytes) { Ok(_) => Ok(Self::new(bytes)), Err(e) => Err(e) }
+    }
+}
+
+/// The wire length counts bits. The first bit occupies the high bit of byte 0.
+#[derive(Copy, Drop)]
+pub struct BitVec { bytes: [u8; 2040], len: usize }
+impl BitVec {
+    pub fn new() -> Self { BitVec { bytes: [0u8; 2040], len: 0 } }
+    pub fn len(&self) -> usize { self.len }
+    pub fn from_bytes<const N: usize>(bytes: &[u8; N], bits: usize) -> Result<Self, Error> {
+        if bits > 16320 { return Err(Error::Capacity(16320)); }
+        let count = (bits + 7) / 8;
+        if count > N { return Err(Error::Capacity(N)); }
+        let mut v = Self::new();
+        let mut i = 0usize;
+        while i < count { v.bytes[i] = bytes[i]; i += 1; }
+        v.len = bits;
+        v.mask_tail();
+        Ok(v)
+    }
+    fn mask_tail(&mut self) {
+        if self.len % 8 != 0 { self.bytes[self.len / 8] &= 255u8 << (8 - self.len % 8); }
+    }
+    pub fn get(&self, index: usize) -> core::Option<bool> {
+        if index >= self.len { return core::Option::None; }
+        core::Option::Some(self.bytes[index / 8] & (128u8 >> (index % 8)) != 0)
+    }
+    pub fn to_bytes<const N: usize>(&self, out: &mut [u8; N]) -> Result<usize, Error> {
+        let n = (self.len + 7) / 8;
+        if n > N { return Err(Error::Capacity(N)); }
+        let mut i = 0usize;
+        while i < n { out[i] = self.bytes[i]; i += 1; }
+        Ok(n)
+    }
+}
+impl SqlType for BitVec { fn oid() -> u32 { VARBIT } }
+impl ToSql for BitVec {
+    fn to_sql(&self, params: &mut Params) -> Result<(), Error> {
+        let mut bytes = [0u8; 2044];
+        bytes[2] = (self.len / 256) as u8;
+        bytes[3] = (self.len % 256) as u8;
+        let mut i = 0usize;
+        while i < (self.len + 7) / 8 { bytes[4+i] = self.bytes[i]; i += 1; }
+        params.raw(VARBIT, &bytes, i + 4)
+    }
+}
+impl FromSql for BitVec {
+    fn accepts(oid: u32) -> bool { bit_type(oid) }
+    fn from_sql(row: &Row, col: usize) -> Result<Self, Error> {
+        let n = match row.size(col) { Ok(n) => n, Err(e) => return Err(e) };
+        if !bit_type(row.oids[col]) { return Err(Error::WrongType(row.oids[col])); }
+        let at = row.fields[col] + 4;
+        if n < 4 { return Err(Error::Protocol(at)); }
+        let bits = integer(&row.bytes, at) as usize;
+        if bits > (n - 4) * 8 || (bits + 7) / 8 != n - 4 { return Err(Error::Protocol(at)); }
+        if bits > 16320 { return Err(Error::Capacity(16320)); }
+        let mut v = Self::new();
+        let mut i = 0usize;
+        while i < n - 4 { v.bytes[i] = row.bytes[at + 4 + i]; i += 1; }
+        v.len = bits;
+        v.mask_tail();
+        Ok(v)
+    }
+}

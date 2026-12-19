@@ -1,0 +1,125 @@
+//! A Client is independent of its transport type. Store the owned stream
+//! at a stable address and erase only the three polls used by the protocol.
+use core::{mem, Wait, UnsafeCell};
+use rokio::io::{AsyncRead, AsyncWrite};
+
+// Do not identify sessions by allocation address. A prepared statement
+// can outlive a connection and its released pages can be reused.
+static LAST: UnsafeCell<u64> = UnsafeCell::new(0);
+
+fn next_id() -> Result<u64, isize> {
+    let p = LAST.get();
+    loop {
+        let n = unsafe { core::worker::load(p) };
+        if n == 18446744073709551615 { return Err(-75); }
+        if unsafe { core::worker::compare_exchange(p, n, n + 1) } == n { return Ok(n + 1); }
+    }
+}
+
+pub(crate) struct Raw {
+    ptr: *mut u8,
+    read: fn(*mut u8, &mut Wait, &mut [u8; 128]) -> Poll<Result<usize, isize>>,
+    write: fn(*mut u8, &mut Wait, &[u8; 4096], usize, usize) -> Poll<Result<usize, isize>>,
+    flush: fn(*mut u8, &mut Wait) -> Poll<Result<(), isize>>,
+    release: fn(*mut u8),
+}
+
+// Only new::<S> pairs these callbacks with an allocation. The Client
+// grants one exclusive borrow per poll. No borrow survives Pending.
+fn read<S: AsyncRead>(ptr: *mut u8, wait: &mut Wait, data: &mut [u8; 128]) -> Poll<Result<usize, isize>> {
+    let stream = unsafe { &mut *(ptr as *mut S) };
+    stream.poll_read(&mut Context(wait), data)
+}
+
+fn write<S: AsyncWrite>(ptr: *mut u8, wait: &mut Wait, data: &[u8; 4096], at: usize, len: usize)
+    -> Poll<Result<usize, isize>> {
+    let stream = unsafe { &mut *(ptr as *mut S) };
+    stream.poll_write(&mut Context(wait), data, at, len)
+}
+
+fn flush<S: AsyncWrite>(ptr: *mut u8, wait: &mut Wait) -> Poll<Result<(), isize>> {
+    let stream = unsafe { &mut *(ptr as *mut S) };
+    stream.poll_flush(&mut Context(wait))
+}
+
+fn pages<S>() -> usize {
+    let size = mem::size_of::<S>();
+    if size > 18446744073709547520 || mem::align_of::<S>() > 4096 { return 0; }
+    if size == 0 { return 4096; }
+    ((size + 4095) / 4096) * 4096
+}
+
+fn release<S: Drop>(ptr: *mut u8) {
+    // Sole owner, called once on every exit including canceled startup.
+    unsafe {
+        mem::drop_in_place(ptr as *mut S);
+        mem::unmap_pages(ptr, pages::<S>());
+    }
+}
+
+impl Drop for Raw {
+    fn drop(&mut self) { (self.release)(self.ptr); }
+}
+
+impl Raw {
+    pub(super) fn new<S: AsyncRead + AsyncWrite + Drop + 'static>(stream: S) -> Result<(Self, u64), isize> {
+        let id = match next_id() { Ok(id) => id, Err(e) => return Err(e) };
+        let size = pages::<S>();
+        if size == 0 { return Err(-75); }
+        let ptr = unsafe { mem::map_pages(size) };
+        if mem::addr(ptr) == 0 { return Err(-12); }
+        // Fresh memory, page-aligned, large enough for S. Only this
+        // instance's typed poll and release functions can reach it.
+        unsafe { mem::store(ptr as *mut S, stream); }
+        Ok((Raw { ptr, read: read::<S>, write: write::<S>, flush: flush::<S>, release: release::<S> }, id))
+    }
+
+    pub(super) fn poll_read(&mut self, cx: &mut Context<'_>, data: &mut [u8; 128])
+        -> Poll<Result<usize, isize>> {
+        match (self.read)(self.ptr, &mut *cx.0, data) {
+            Poll::Ready(Ok(n)) => if n <= 128 { Poll::Ready(Ok(n)) } else { Poll::Ready(Err(-22)) },
+            other => other,
+        }
+    }
+
+    pub(super) fn poll_write(&mut self, cx: &mut Context<'_>, data: &[u8; 4096], at: usize, len: usize)
+        -> Poll<Result<usize, isize>> { (self.write)(self.ptr, &mut *cx.0, data, at, len) }
+
+    pub(super) fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        (self.flush)(self.ptr, &mut *cx.0)
+    }
+
+    pub(super) async fn write_all(&mut self, data: &[u8; 4096], len: usize) -> Result<(), isize> {
+        let packet = WritePacket { stream: self, data, len, sent: 0 };
+        packet.await
+    }
+}
+
+#[derive(Drop)]
+struct WritePacket<'a> {
+    stream: &'a mut Raw, data: &'a [u8; 4096], len: usize, sent: usize,
+}
+
+impl<'a> Future for WritePacket<'a> {
+    type Output = Result<(), isize>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if self.len > 4096 { return Poll::Ready(Err(-22)); }
+        if self.sent == self.len {
+            // Buffered transports must publish the request before we read.
+            return (self.stream.flush)(self.stream.ptr, &mut *cx.0);
+        }
+        let left = self.len - self.sent;
+        match (self.stream.write)(self.stream.ptr, &mut *cx.0, self.data, self.sent, left) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Ready(Ok(n)) => {
+                if n == 0 { return Poll::Ready(Err(-32)); }
+                if n > left { return Poll::Ready(Err(-22)); }
+                self.sent += n;
+                cx.wake_by_ref();
+                Poll::Pending
+            },
+        }
+    }
+    fn finish(pin self) {}
+}

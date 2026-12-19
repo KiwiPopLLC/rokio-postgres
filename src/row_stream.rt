@@ -30,17 +30,22 @@ impl<'a> RowStream<'a> {
         }
     }
 
+    /// No CommandComplete is available for a suspended page.
+    pub fn is_suspended(&self) -> bool { self.done && self.client.decoder.suspended }
+
     pub fn rows_affected(&self) -> Result<u64, Error> {
-        if !self.done { return Err(Error::NotReady); }
+        if !self.done || self.is_suspended() { return Err(Error::NotReady); }
         Ok(self.client.decoder.affected())
     }
 
-    /// Discard remaining rows and return the final count.
+    /// Discard remaining rows. Preserve the original finish convention
+    /// of returning zero on suspension. For an exact count use next()
+    /// through None followed by rows_affected().
     pub async fn finish(mut self) -> Result<u64, Error> {
         loop {
             match self.next().await {
                 Ok(MaybeRow::Some(_)) => {}
-                Ok(MaybeRow::None) => return self.rows_affected(),
+                Ok(MaybeRow::None) => return Ok(self.client.decoder.affected()),
                 Err(e) => return Err(e),
             }
         }

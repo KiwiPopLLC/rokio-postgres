@@ -1,0 +1,195 @@
+//! A caller-owned snapshot. Relationships are OIDs so shared dependencies
+//! only occupy one slot and lookup never recurses on the async stack.
+use super::{Type, Text, Oid};
+use crate::{Client, Error, Params, Rows, Statement, Exchange, ToStatement};
+use core::Option::{Some, None};
+
+#[derive(Copy, Drop)]
+pub enum CustomKind {
+    Simple, Pseudo, Enum, Composite, Domain(Oid), Array(Oid), Range(Oid),
+}
+
+#[derive(Copy, Drop)]
+pub struct CustomType {
+    oid: Oid,
+    name: Text<63>,
+    schema: Text<63>,
+    kind: CustomKind,
+    start: usize,
+    count: usize,
+}
+
+impl CustomType {
+    pub fn oid(&self) -> Oid { self.oid }
+    pub fn name(&self) -> &Text<63> { &self.name }
+    pub fn schema(&self) -> &Text<63> { &self.schema }
+    pub fn kind(&self) -> CustomKind { self.kind }
+    pub fn len(&self) -> usize { self.count }
+}
+
+#[derive(Copy, Drop)]
+pub struct Field { name: Text<63>, oid: Oid }
+
+impl Field {
+    pub fn name(&self) -> &Text<63> { &self.name }
+    pub fn type_(&self) -> Oid { self.oid }
+}
+
+#[derive(Drop)]
+pub struct TypeCatalog {
+    entries: [CustomType; 32],
+    count: usize,
+    members: [Field; 64],
+    used: usize,
+}
+
+impl TypeCatalog {
+    fn new() -> Self {
+        let empty = Text { bytes: [0u8; 63], len: 0 };
+        let entry = CustomType { oid: 0, name: empty, schema: empty, kind: CustomKind::Simple,
+            start: 0, count: 0 };
+        TypeCatalog { entries: [entry; 32], count: 0,
+            members: [Field { name: empty, oid: 0 }; 64], used: 0 }
+    }
+
+    pub fn len(&self) -> usize { self.count }
+    pub fn get(&self, oid: Oid) -> core::Option<&CustomType> {
+        let mut i = 0usize;
+        while i < self.count {
+            if self.entries[i].oid == oid { return Some(&self.entries[i]); }
+            i += 1;
+        }
+        None
+    }
+    pub fn variant(&self, oid: Oid, index: usize) -> core::Option<&Text<63>> {
+        if let Some(t) = self.get(oid) {
+            if let CustomKind::Enum = t.kind {
+                if index < t.count { return Some(&self.members[t.start + index].name); }
+            }
+        }
+        None
+    }
+    pub fn field(&self, oid: Oid, index: usize) -> core::Option<&Field> {
+        if let Some(t) = self.get(oid) {
+            if let CustomKind::Composite = t.kind {
+                if index < t.count { return Some(&self.members[t.start + index]); }
+            }
+        }
+        None
+    }
+
+    fn include(&mut self, oid: Oid) -> Result<(), Error> {
+        if let Some(_) = Type::from_oid(oid) { return Ok(()); }
+        if let Some(_) = self.get(oid) { return Ok(()); }
+        if self.count == 32 { return Err(Error::Capacity(32)); }
+        self.entries[self.count].oid = oid;
+        self.count += 1;
+        Ok(())
+    }
+
+    fn members(&mut self, rows: &Rows, composite: bool) -> Result<(), Error> {
+        if rows.len() > 64 - self.used { return Err(Error::Capacity(64)); }
+        let mut i = 0usize;
+        while i < rows.len() {
+            let row = match rows.get(i) { Ok(v) => v, Err(e) => return Err(e) };
+            let name = match row.try_get::<Text<63>>(0) { Ok(v) => v, Err(e) => return Err(e) };
+            let mut oid = 0u32;
+            if composite {
+                oid = match row.try_get::<u32>(1) { Ok(v) => v, Err(e) => return Err(e) };
+                if let Err(e) = self.include(oid) { return Err(e); }
+            }
+            self.members[self.used] = Field { name, oid };
+            self.used += 1;
+            i += 1;
+        }
+        Ok(())
+    }
+}
+
+async fn query<const N: usize>(client: &mut Client, depth: usize, sql: &[u8; N], oid: Oid)
+    -> Result<Rows, Error> {
+    let mut params = Params::new();
+    if let Err(e) = params.push(&oid) { return Err(e); }
+    let packet = sql.bind(&params, client);
+    if let Err(e) = client.queue(packet) { return Err(e); }
+    client.exchange(Exchange::Query, depth).await
+}
+
+impl Client {
+    pub async fn describe_types(&mut self, stmt: &Statement) -> Result<TypeCatalog, Error> {
+        self.describe_inner(stmt, 0).await
+    }
+
+    pub async fn resolve_type(&mut self, oid: Oid) -> Result<TypeCatalog, Error> {
+        self.resolve_inner(oid, 0).await
+    }
+
+    pub(crate) async fn resolve_inner(&mut self, oid: Oid, depth: usize) -> Result<TypeCatalog, Error> {
+        let mut catalog = TypeCatalog::new();
+        if let Err(e) = catalog.include(oid) { return Err(e); }
+        self.load_catalog(catalog, depth).await
+    }
+
+    pub(crate) async fn describe_inner(&mut self, stmt: &Statement, depth: usize) -> Result<TypeCatalog, Error> {
+        if !self.owns(stmt.backend, stmt.key, stmt.address) { return Err(Error::WrongConnection); }
+        let mut catalog = TypeCatalog::new();
+        let mut i = 0usize;
+        while i < stmt.param_count() {
+            if let Err(e) = catalog.include(stmt.params()[i]) { return Err(e); }
+            i += 1;
+        }
+        i = 0;
+        while i < stmt.columns() {
+            let oid = match stmt.column_type(i) { Ok(v) => v, Err(e) => return Err(e) };
+            if let Err(e) = catalog.include(oid) { return Err(e); }
+            i += 1;
+        }
+        self.load_catalog(catalog, depth).await
+    }
+
+    async fn load_catalog(&mut self, mut catalog: TypeCatalog, depth: usize) -> Result<TypeCatalog, Error> {
+        let mut i = 0usize;
+        while i < catalog.count {
+            let oid = catalog.entries[i].oid;
+            let rows = match query(self, depth, b"SELECT t.typname,t.typtype,t.typelem,r.rngsubtype,t.typbasetype,n.nspname,t.typrelid FROM pg_catalog.pg_type t LEFT JOIN pg_catalog.pg_range r ON r.rngtypid OPERATOR(pg_catalog.=) t.oid JOIN pg_catalog.pg_namespace n ON t.typnamespace OPERATOR(pg_catalog.=) n.oid WHERE t.oid OPERATOR(pg_catalog.=) $1", oid).await {
+                Ok(v) => v, Err(e) => return Err(e),
+            };
+            let row = match rows.one() { Ok(v) => v, Err(e) => return Err(e) };
+            let name = match row.try_get::<Text<63>>(0) { Ok(v) => v, Err(e) => return Err(e) };
+            let tag = match row.try_get::<i8>(1) { Ok(v) => v, Err(e) => return Err(e) };
+            let elem = match row.try_get::<u32>(2) { Ok(v) => v, Err(e) => return Err(e) };
+            let range = match row.try_get::<core::Option<u32>>(3) { Ok(v) => v, Err(e) => return Err(e) };
+            let base = match row.try_get::<u32>(4) { Ok(v) => v, Err(e) => return Err(e) };
+            let schema = match row.try_get::<Text<63>>(5) { Ok(v) => v, Err(e) => return Err(e) };
+            let relation = match row.try_get::<u32>(6) { Ok(v) => v, Err(e) => return Err(e) };
+            let start = catalog.used;
+            let kind = if tag == b'e' as i8 {
+                let labels = match query(self, depth, b"SELECT enumlabel FROM pg_catalog.pg_enum WHERE enumtypid OPERATOR(pg_catalog.=) $1 ORDER BY enumsortorder", oid).await {
+                    Ok(v) => v, Err(e) => return Err(e),
+                };
+                if let Err(e) = catalog.members(&labels, false) { return Err(e); }
+                CustomKind::Enum
+            } else if tag == b'p' as i8 {
+                CustomKind::Pseudo
+            } else if base != 0 {
+                if let Err(e) = catalog.include(base) { return Err(e); }
+                CustomKind::Domain(base)
+            } else if elem != 0 {
+                if let Err(e) = catalog.include(elem) { return Err(e); }
+                CustomKind::Array(elem)
+            } else if relation != 0 {
+                let fields = match query(self, depth, b"SELECT attname,atttypid FROM pg_catalog.pg_attribute WHERE attrelid OPERATOR(pg_catalog.=) $1 AND NOT attisdropped AND attnum OPERATOR(pg_catalog.>) 0 ORDER BY attnum", relation).await {
+                    Ok(v) => v, Err(e) => return Err(e),
+                };
+                if let Err(e) = catalog.members(&fields, true) { return Err(e); }
+                CustomKind::Composite
+            } else if let Some(subtype) = range {
+                if let Err(e) = catalog.include(subtype) { return Err(e); }
+                CustomKind::Range(subtype)
+            } else { CustomKind::Simple };
+            catalog.entries[i] = CustomType { oid, name, schema, kind, start, count: catalog.used - start };
+            i += 1;
+        }
+        Ok(catalog)
+    }
+}

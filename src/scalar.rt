@@ -9,7 +9,7 @@ pub struct ScalarRows { rows: Rows }
 
 impl ScalarRows {
     pub(crate) fn new(rows: Rows) -> Result<ScalarRows, Error> {
-        if rows.column_count() != 1 { return Err(Error::Column(1)); }
+        if !rows.is_empty() && rows.column_count() != 1 { return Err(Error::Column(1)); }
         Ok(ScalarRows { rows })
     }
 
@@ -18,5 +18,20 @@ impl ScalarRows {
 
     pub fn get<T: FromSql>(&self, index: usize) -> Result<T, Error> {
         match self.rows.get(index) { Ok(row) => row.try_get(0), Err(e) => Err(e) }
+    }
+}
+
+// query_one_scalar and query_opt_scalar check cardinality before the
+// column count. No column or decoder is consulted for absent rows.
+impl Rows {
+    pub(crate) fn one_scalar<T: FromSql>(&self) -> Result<T, Error> {
+        if self.len() != 1 { return Err(Error::RowCount(self.len())); }
+        if self.column_count() != 1 { return Err(Error::Column(1)); }
+        match self.get(0) { Ok(row) => row.try_get(0), Err(e) => Err(e) }
+    }
+
+    pub(crate) fn optional_scalar<T: FromSql>(&self) -> Result<MaybeScalar<T>, Error> {
+        if self.is_empty() { return Ok(MaybeScalar::None); }
+        match self.one_scalar() { Ok(value) => Ok(MaybeScalar::Some(value)), Err(e) => Err(e) }
     }
 }

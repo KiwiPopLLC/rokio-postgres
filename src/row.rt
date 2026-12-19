@@ -9,12 +9,77 @@ fn short(frame: &[u8; 4096], i: usize) -> usize
     (frame[i] as usize) * 256 + frame[i + 1] as usize
 }
 
+#[derive(Copy, Drop)]
+struct Origin { table: u32, id: i16, modifier: i32 }
+
+/// A borrowed view over a result's validated column name and wire metadata.
+#[derive(Copy, Drop)]
+pub struct Column<'a> {
+    bytes: &'a [u8; 4096],
+    start: usize,
+    oid: u32,
+    origin: Origin,
+}
+
+impl<'a> Column<'a> {
+    pub fn name<const N: usize>(&self, out: &mut [u8; N]) -> Result<usize, Error> {
+        let mut len = 0usize;
+        while self.start + len < 4096 && self.bytes[self.start + len] != 0 { len += 1; }
+        if len > N { return Err(Error::Capacity(N)); }
+        let mut i = 0usize;
+        while i < len { out[i] = self.bytes[self.start + i]; i += 1; }
+        Ok(len)
+    }
+    pub fn table_oid(&self) -> core::Option<u32> {
+        if self.origin.table == 0 { core::Option::None } else { core::Option::Some(self.origin.table) }
+    }
+    pub fn column_id(&self) -> core::Option<i16> {
+        if self.origin.id == 0 { core::Option::None } else { core::Option::Some(self.origin.id) }
+    }
+    pub fn type_modifier(&self) -> i32 { self.origin.modifier }
+    pub fn type_(&self) -> u32 { self.oid }
+    pub fn builtin_type(&self) -> core::Option<types::Type> { types::Type::from_oid(self.oid) }
+}
+
+#[derive(Drop)]
+pub struct Columns<'a> {
+    bytes: &'a [u8; 4096],
+    names: &'a [usize; 16],
+    oids: &'a [u32; 16],
+    origins: &'a [Origin; 16],
+    front: usize,
+    back: usize,
+}
+
+impl<'a> Columns<'a> {
+    pub fn len(&self) -> usize { self.back - self.front }
+    pub fn is_empty(&self) -> bool { self.front == self.back }
+
+    fn at(&self, i: usize) -> Column<'a> {
+        Column { bytes: self.bytes, start: self.names[i], oid: self.oids[i], origin: self.origins[i] }
+    }
+
+    pub fn next(&mut self) -> core::Option<Column<'a>> {
+        if self.is_empty() { return core::Option::None; }
+        let i = self.front;
+        self.front += 1;
+        core::Option::Some(self.at(i))
+    }
+
+    pub fn next_back(&mut self) -> core::Option<Column<'a>> {
+        if self.is_empty() { return core::Option::None; }
+        self.back -= 1;
+        core::Option::Some(self.at(self.back))
+    }
+}
+
 /// A result set owns its column names, field lengths and payloads.
 #[derive(Drop)]
 pub struct Rows {
     bytes: [u8; 4096],
     names: [usize; 16],
     oids: [u32; 16],
+    origins: [Origin; 16],
     starts: [usize; 64],
     used: usize,
     cols: usize,
@@ -25,6 +90,7 @@ pub struct Rows {
 impl Rows {
     pub(crate) fn new() -> Rows {
         Rows { bytes: [0u8; 4096], names: [0usize; 16], oids: [0u32; 16],
+            origins: [Origin { table: 0, id: 0, modifier: -1 }; 16],
             starts: [0usize; 64], used: 0, cols: 0, count: 0, affected: 0 }
     }
 
@@ -45,19 +111,22 @@ impl Rows {
     pub fn len(&self) -> usize { self.count }
     pub fn is_empty(&self) -> bool { self.count == 0 }
     pub fn column_count(&self) -> usize { self.cols }
+    pub fn columns(&self) -> Columns<'_> {
+        Columns { bytes: &self.bytes, names: &self.names, oids: &self.oids,
+            origins: &self.origins, front: 0, back: self.cols }
+    }
+
+    pub fn column(&self, index: usize) -> Result<Column<'_>, Error> {
+        if index >= self.cols { return Err(Error::Column(index)); }
+        Ok(self.columns().at(index))
+    }
+
     pub fn column_type(&self, column: usize) -> Result<u32, Error> {
         if column >= self.cols { return Err(Error::Column(column)); }
         Ok(self.oids[column])
     }
     pub fn column_name<const N: usize>(&self, column: usize, out: &mut [u8; N]) -> Result<usize, Error> {
-        if column >= self.cols { return Err(Error::Column(column)); }
-        let start = self.names[column];
-        let mut len = 0usize;
-        while self.bytes[start + len] != 0 { len += 1; }
-        if len > N { return Err(Error::Capacity(N)); }
-        let mut i = 0usize;
-        while i < len { out[i] = self.bytes[start + i]; i += 1; }
-        Ok(len)
+        match self.column(column) { Ok(c) => c.name(out), Err(e) => Err(e) }
     }
 
     pub fn rows_affected(&self) -> u64 { self.affected }
@@ -79,8 +148,14 @@ impl Rows {
                 i += 1;
             }
             if i + 19 > end { return Err(Error::Protocol(i)); }
+            self.bytes[self.used] = 0;
             self.used += 1;
             i += 1;
+            self.origins[c] = Origin {
+                table: integer(frame, i),
+                id: short(frame, i + 4) as i16,
+                modifier: integer(frame, i + 12) as i32,
+            };
             self.oids[c] = integer(frame, i + 6);
             if short(frame, i + 16) != format { return Err(Error::Protocol(i + 16)); }
             i += 18;
@@ -158,7 +233,7 @@ impl Rows {
             if size != 4294967295 { i += size as usize; }
             c += 1;
         }
-        Ok(Row { bytes: self.bytes, names: self.names, oids: self.oids, fields, cols: self.cols })
+        Ok(Row { bytes: self.bytes, names: self.names, oids: self.oids, origins: self.origins, fields, cols: self.cols })
     }
 }
 
@@ -170,30 +245,73 @@ pub struct Row {
     bytes: [u8; 4096],
     names: [usize; 16],
     oids: [u32; 16],
+    origins: [Origin; 16],
     fields: [usize; 16],
     cols: usize,
 }
 
 impl Row {
+    /// Bytes in the DataRow after its column count, including length words.
+    pub fn raw_size_bytes(&self) -> usize {
+        let mut n = self.cols * 4;
+        let mut i = 0usize;
+        while i < self.cols {
+            if let Ok(size) = self.size(i) { n += size; }
+            i += 1;
+        }
+        n
+    }
+
     pub fn len(&self) -> usize { self.cols }
     pub fn is_empty(&self) -> bool { self.cols == 0 }
+
+    pub fn columns(&self) -> Columns<'_> {
+        Columns { bytes: &self.bytes, names: &self.names, oids: &self.oids,
+            origins: &self.origins, front: 0, back: self.cols }
+    }
+
+    pub fn column(&self, index: usize) -> Result<Column<'_>, Error> {
+        if index >= self.cols { return Err(Error::Column(index)); }
+        Ok(self.columns().at(index))
+    }
 
     pub fn column_type(&self, column: usize) -> Result<u32, Error> {
         if column >= self.cols { return Err(Error::Column(column)); }
         Ok(self.oids[column])
     }
 
+    /// Exact names win even if an earlier column matches after ASCII folding.
     pub fn column_index<const N: usize>(&self, name: &[u8; N]) -> Result<usize, Error> {
         if N == 0 { return Err(Error::UnknownColumn); }
+        let mut folded = self.cols;
         let mut c = 0usize;
         while c < self.cols {
             let at = self.names[c];
+            let mut exact = true;
             let mut i = 0usize;
-            while i < N && self.bytes[at + i] != 0 && self.bytes[at + i] == name[i] { i += 1; }
-            if i == N && self.bytes[at + i] == 0 { return Ok(c); }
+            while i < N && self.bytes[at + i] != 0 {
+                let byte = self.bytes[at + i];
+                if byte != name[i] {
+                    if lower(byte) != lower(name[i]) { break; }
+                    exact = false;
+                }
+                i += 1;
+            }
+            if i == N && self.bytes[at + i] == 0 {
+                if exact { return Ok(c); }
+                if folded == self.cols { folded = c; }
+            }
             c += 1;
         }
+        if folded < self.cols { return Ok(folded); }
         Err(Error::UnknownColumn)
+    }
+
+    pub fn try_get_named<T: types::FromSql, const N: usize>(&self, name: &[u8; N]) -> Result<T, Error> {
+        match self.column_index(name) {
+            Ok(column) => self.try_get(column),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn is_null(&self, column: usize) -> Result<bool, Error> {
@@ -217,7 +335,7 @@ impl Row {
         Ok(size)
     }
 
-    fn number(&self, column: usize, oid: u32, width: usize) -> Result<i64, Error> {
+    pub(crate) fn number(&self, column: usize, oid: u32, width: usize) -> Result<i64, Error> {
         let size = match self.size(column) { Ok(n) => n, Err(e) => return Err(e) };
         if self.oids[column] != oid { return Err(Error::WrongType(self.oids[column])); }
         if size != width { return Err(Error::Protocol(self.fields[column])); }
@@ -252,6 +370,8 @@ impl Row {
     }
 
     pub fn try_get<T: types::FromSql>(&self, column: usize) -> Result<T, Error> {
+        let oid = match self.column_type(column) { Ok(v) => v, Err(e) => return Err(e) };
+        if !T::accepts(oid) { return Err(Error::WrongType(oid)); }
         T::from_sql(self, column)
     }
 }
@@ -277,7 +397,152 @@ impl Rows {
     }
 
     pub(crate) fn snapshot(&self) -> Rows {
-        Rows { bytes: self.bytes, names: self.names, oids: self.oids, starts: self.starts,
+        Rows { bytes: self.bytes, names: self.names, oids: self.oids, origins: self.origins, starts: self.starts,
             used: self.used, cols: self.cols, count: self.count, affected: self.affected }
     }
 }
+
+fn lower(byte: u8) -> u8 {
+    if byte >= b'A' && byte <= b'Z' { byte + 32 } else { byte }
+}
+
+impl Row {
+    pub(crate) fn array<T: types::FromSql + Drop, const N: usize>(&self, column: usize,
+        oid: u32, element: u32, values: &mut [T; N]) -> Result<(), Error> {
+        let size = match self.size(column) { Ok(n) => n, Err(e) => return Err(e) };
+        let actual = self.oids[column];
+        let element = if actual == oid { element } else { types::compatible_member(oid, actual) };
+        if element == 0 { return Err(Error::WrongType(actual)); }
+        let start = self.fields[column] + 4;
+        let end = start + size;
+        if size < 12 || integer(&self.bytes, start + 8) != element {
+            return Err(Error::Protocol(start));
+        }
+        let dimensions = integer(&self.bytes, start);
+        if dimensions == 0 && size == 12 && N == 0 { return Ok(()); }
+        if dimensions != 1 || size < 20 { return Err(Error::Protocol(start)); }
+        if integer(&self.bytes, start + 12) as usize != N { return Err(Error::Capacity(N)); }
+        // Reuse scalar FromSql, including its width, boolean and NULL checks.
+        let mut view = Row { bytes: self.bytes, names: self.names, oids: self.oids, origins: self.origins,
+            fields: self.fields, cols: self.cols };
+        view.oids[column] = element;
+        let mut at = start + 20;
+        let mut i = 0usize;
+        while i < N {
+            if at + 4 > end { return Err(Error::Protocol(at)); }
+            view.fields[column] = at;
+            let len = integer(&self.bytes, at);
+            at += 4;
+            if len != 4294967295 {
+                if len as usize > end - at { return Err(Error::Protocol(at)); }
+                at += len as usize;
+            }
+            values[i] = match view.try_get::<T>(column) {
+                Ok(v) => v,
+                Err(e) => return Err(e),
+            };
+            i += 1;
+        }
+        if at != end { return Err(Error::Protocol(at)); }
+        Ok(())
+    }
+}
+
+macro_rules! nullable_array {
+    ($name:ident, $ty:ty, $oid:expr, $element:expr) => {
+        impl Row {
+            /// On error, discard the partially decoded output.
+            pub fn $name<const N: usize>(&self, column: usize,
+                values: &mut [core::Option<$ty>; N]) -> Result<(), Error> {
+                self.array(column, $oid, $element, values)
+            }
+        }
+    };
+}
+
+nullable_array!(nullable_char_array, i8, types::CHAR_ARRAY, types::CHAR);
+nullable_array!(nullable_int2_array, i16, types::INT2_ARRAY, types::INT2);
+nullable_array!(nullable_int4_array, i32, types::INT4_ARRAY, types::INT4);
+nullable_array!(nullable_int8_array, i64, types::INT8_ARRAY, types::INT8);
+nullable_array!(nullable_oid_array, u32, types::OID_ARRAY, types::OID);
+nullable_array!(nullable_bool_array, bool, types::BOOL_ARRAY, types::BOOL);
+nullable_array!(nullable_float4_array, f32, types::FLOAT4_ARRAY, types::FLOAT4);
+nullable_array!(nullable_float8_array, f64, types::FLOAT8_ARRAY, types::FLOAT8);
+
+nullable_array!(nullable_inet_array, types::IpAddr, types::INET_ARRAY, types::INET);
+nullable_array!(nullable_uuid_array, types::Uuid, types::UUID_ARRAY, types::UUID);
+nullable_array!(nullable_timestamp_array, types::SystemTime, types::TIMESTAMPTZ_ARRAY, types::TIMESTAMPTZ);
+
+nullable_array!(nullable_ip_inet_array, types::IpInet, types::INET_ARRAY, types::INET);
+nullable_array!(nullable_cidr_array, types::IpCidr, types::CIDR_ARRAY, types::CIDR);
+
+fn network(row: &Row, column: usize, oid: u32) -> Result<(types::IpAddr, u8), Error> {
+    let n = match row.size(column) { Ok(n) => n, Err(e) => return Err(e) };
+    if row.oids[column] != oid { return Err(Error::WrongType(row.oids[column])); }
+    let at = row.fields[column] + 4;
+    if n != 8 && n != 20 { return Err(Error::Protocol(at)); }
+    let family = row.bytes[at];
+    let mask = row.bytes[at + 1];
+    let len = row.bytes[at + 3];
+    let mut i = 0usize;
+    if family == 2 && n == 8 && mask <= 32 && len == 4 {
+        let mut addr = [0u8; 4];
+        while i < 4 { addr[i] = row.bytes[at + 4 + i]; i += 1; }
+        return Ok((types::IpAddr::V4(addr), mask));
+    }
+    if family == 3 && n == 20 && mask <= 128 && len == 16 {
+        let mut addr = [0u8; 16];
+        while i < 16 { addr[i] = row.bytes[at + 4 + i]; i += 1; }
+        return Ok((types::IpAddr::V6(addr), mask));
+    }
+    Err(Error::Protocol(at))
+}
+
+impl types::FromSql for types::IpAddr {
+    fn accepts(oid: u32) -> bool { oid == types::INET }
+    fn from_sql(row: &Row, column: usize) -> Result<Self, Error> {
+        match network(row, column, types::INET) { Ok((addr, _)) => Ok(addr), Err(e) => Err(e) }
+    }
+}
+
+impl types::FromSql for types::IpInet {
+    fn accepts(oid: u32) -> bool { oid == types::INET }
+    fn from_sql(row: &Row, column: usize) -> Result<Self, Error> {
+        match network(row, column, types::INET) {
+            Ok((addr, prefix)) => Self::new(addr, prefix), Err(e) => Err(e),
+        }
+    }
+}
+
+impl types::FromSql for types::IpCidr {
+    fn accepts(oid: u32) -> bool { oid == types::CIDR }
+    fn from_sql(row: &Row, column: usize) -> Result<Self, Error> {
+        match network(row, column, types::CIDR) {
+            Ok((addr, prefix)) => match Self::new(addr, prefix) {
+                Ok(v) => Ok(v),
+                Err(_) => Err(Error::Protocol(row.fields[column] + 4)),
+            },
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl types::FromSql for types::Uuid {
+    fn accepts(oid: u32) -> bool { oid == types::UUID }
+    fn from_sql(row: &Row, column: usize) -> Result<Self, Error> {
+        let n = match row.size(column) { Ok(n) => n, Err(e) => return Err(e) };
+        if row.oids[column] != types::UUID { return Err(Error::WrongType(row.oids[column])); }
+        if n != 16 { return Err(Error::Protocol(row.fields[column] + 4)); }
+        let mut bytes = [0u8; 16];
+        match row.bytes(column, &mut bytes) {
+            Ok(_) => Ok(types::Uuid::from_bytes(bytes)), Err(e) => Err(e),
+        }
+    }
+}
+
+pub(crate) mod extended;
+nullable_array!(nullable_point_array, types::Point, types::POINT_ARRAY, types::POINT);
+nullable_array!(nullable_box_array, types::Rect, types::BOX_ARRAY, types::BOX);
+nullable_array!(nullable_path_array, types::LineString, types::PATH_ARRAY, types::PATH);
+nullable_array!(nullable_macaddr_array, types::MacAddress, types::MACADDR_ARRAY, types::MACADDR);
+nullable_array!(nullable_bit_array, types::BitVec, types::VARBIT_ARRAY, types::VARBIT);

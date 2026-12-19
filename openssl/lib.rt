@@ -1,0 +1,153 @@
+//! PostgreSQL SCRAM-SHA-256 with optional channel binding. The transport is
+//! unchanged. This adapter provides authentication, not encryption.
+mod crypto;
+pub mod tls;
+use rokio_postgres::{Config, Error, auth::{Step, State, Failure}};
+
+pub fn enable(config: &mut Config) { config.scram_sha256(scram_sha256); }
+
+fn offered<const N: usize>(frame: &[u8; 4096], n: usize, mechanism: &[u8; N]) -> bool {
+    let mut start = 9usize;
+    let mut found = false;
+    while start < n {
+        let mut end = start;
+        while end < n && frame[end] != 0 { end += 1; }
+        if end == n { return false; }
+        if end == start { return found && end + 1 == n; }
+        if end - start == N {
+            let mut i = 0usize;
+            while i < N && frame[start + i] == mechanism[i] { i += 1; }
+            if i == N { found = true; }
+        }
+        start = end + 1;
+    }
+    false
+}
+
+fn put<const N: usize, const M: usize>(out: &mut [u8; N], at: usize,
+    input: &[u8; M], start: usize, n: usize) -> bool {
+    if at > N || n > N - at || start > M || n > M - start { return false; }
+    let mut i = 0usize;
+    while i < n { out[at + i] = input[start + i]; i += 1; }
+    true
+}
+
+fn header(state: &State, out: &mut [u8; 88]) -> usize {
+    if state.plus {
+        if !put(out, 0, b"p=tls-server-end-point,,", 0, 24) { return 0; }
+        return 24;
+    }
+    out[0] = if state.endpoint_len == 0 { b'n' } else { b'y' };
+    out[1] = 44;
+    out[2] = 44;
+    3
+}
+
+fn respond(state: &mut State, config: &Config, frame: &[u8; 4096], n: usize) -> Result<usize, Failure> {
+    // Server-first-message: r=<client nonce plus server nonce>,s=<salt>,i=<count>.
+    if n < 46 || n > 521 || frame[9] != b'r' || frame[10] != 61 { return Err(Failure::Challenge); }
+    let mut i = 0usize;
+    while i < 24 {
+        if frame[11 + i] != state.nonce[i] { return Err(Failure::Challenge); }
+        i += 1;
+    }
+    i = 35;
+    while i < n && frame[i] != 44 {
+        if frame[i] < 33 || frame[i] > 126 { return Err(Failure::Challenge); }
+        i += 1;
+    }
+    let nonce_len = i - 11;
+    if nonce_len <= 24 || nonce_len > 256 || i + 3 >= n || frame[i + 1] != b's' || frame[i + 2] != 61 {
+        return Err(Failure::Challenge);
+    }
+    i += 3;
+    let start = i;
+    while i < n && frame[i] != 44 { i += 1; }
+    let mut salt = [0u8; 96];
+    let len = crypto::salt(frame, start, i, &mut salt);
+    if len == 0 || i + 3 >= n || frame[i + 1] != b'i' || frame[i + 2] != 61 { return Err(Failure::Challenge); }
+    i += 3;
+    if frame[i] == 48 { return Err(Failure::Iterations); }
+    let mut rounds = 0u32;
+    while i < n {
+        if frame[i] < 48 || frame[i] > 57 || rounds > 10000 { return Err(Failure::Iterations); }
+        rounds = rounds * 10 + (frame[i] - 48) as u32;
+        i += 1;
+    }
+    if rounds < 4096 || rounds > 100000 { return Err(Failure::Iterations); }
+    let (password, size) = match config.get_password() {
+        core::Option::Some(v) => v, _ => return Err(Failure::MissingPassword),
+    };
+    // Printable ASCII is already normalized by SASLprep.
+    i = 0;
+    while i < size {
+        if password[i] < 32 || password[i] > 126 { return Err(Failure::PasswordEncoding); }
+        i += 1;
+    }
+    let mut transcript = [0u8; 1024];
+    let mut data = [0u8; 88];
+    let mut bytes = header(state, &mut data);
+    if state.plus {
+        if state.endpoint_len == 0 || !put(&mut data, bytes, &state.endpoint, 0, state.endpoint_len) {
+            return Err(Failure::ChannelBinding);
+        }
+        bytes += state.endpoint_len;
+    }
+    let mut binding = [0u8; 121];
+    let size64 = crypto::channel(&data, bytes, &mut binding);
+    if size64 == 0 { return Err(Failure::Crypto); }
+    let prefix = 5 + size64 + nonce_len;
+    let first = n - 9;
+    if !put(&mut state.output, 0, b"c=", 0, 2)
+        || !put(&mut state.output, 2, &binding, 0, size64)
+        || !put(&mut state.output, 2 + size64, b",r=", 0, 3)
+        || !put(&mut state.output, 5 + size64, frame, 11, nonce_len)
+        || !put(&mut transcript, 0, b"n=,r=", 0, 5)
+        || !put(&mut transcript, 5, &state.nonce, 0, 24)
+        || !put(&mut transcript, 29, b",", 0, 1)
+        || !put(&mut transcript, 30, frame, 9, first)
+        || !put(&mut transcript, 30 + first, b",", 0, 1)
+        || !put(&mut transcript, 31 + first, &state.output, 0, prefix) { return Err(Failure::Challenge); }
+    let mut proof = [0u8; 32];
+    let mut encoded = [0u8; 45];
+    if !crypto::proofs(password, size, &salt, len, rounds, &transcript, 31 + first + prefix,
+        &mut proof, &mut state.signature) || !crypto::encode(&proof, &mut encoded) { return Err(Failure::Crypto); }
+    if !put(&mut state.output, prefix, b",p=", 0, 3) || !put(&mut state.output, prefix + 3, &encoded, 0, 44) {
+        return Err(Failure::Challenge);
+    }
+    Ok(prefix + 47)
+}
+
+fn exchange(step: Step, state: &mut State, config: &Config, frame: &[u8; 4096], n: usize) -> Result<usize, Failure> {
+    if n < 9 || n > 4096 { return Err(Failure::Challenge); }
+    match step {
+        Step::Initial => {
+            state.plus = state.endpoint_len != 0 && offered(frame, n, b"SCRAM-SHA-256-PLUS");
+            if !state.plus && !offered(frame, n, b"SCRAM-SHA-256") { return Err(Failure::Mechanism); }
+            if let rokio_postgres::config::ChannelBinding::Require = config.get_channel_binding() {
+                if !state.plus { return Err(Failure::ChannelBinding); }
+            }
+            if !crypto::nonce(&mut state.nonce) { return Err(Failure::Crypto); }
+            let mut gs2 = [0u8; 88];
+            let len = header(state, &mut gs2);
+            if !put(&mut state.output, 0, &gs2, 0, len)
+                || !put(&mut state.output, len, b"n=,r=", 0, 5)
+                || !put(&mut state.output, len + 5, &state.nonce, 0, 24) { return Err(Failure::Challenge); }
+            Ok(len + 29)
+        }
+        Step::Continue => respond(state, config, frame, n),
+        Step::Final => {
+            if n != 55 || frame[9] != b'v' || frame[10] != 61 || !crypto::verify(&state.signature, frame) {
+                return Err(Failure::ServerSignature);
+            }
+            Ok(0)
+        }
+    }
+}
+
+pub fn scram_sha256(step: Step, state: &mut State, config: &Config, frame: &[u8; 4096], n: usize)
+    -> Result<usize, Error> {
+    match exchange(step, state, config, frame, n) {
+        Ok(v) => Ok(v), Err(e) => Err(Error::Authentication(e)),
+    }
+}

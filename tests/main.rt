@@ -1,8 +1,11 @@
+mod metadata;
+mod raw;
 use rokio_postgres::{Client, Error};
 
 mod wire;
 mod pipeline;
 mod advanced;
+mod extended;
 mod prepared;
 mod nested;
 mod text;
@@ -87,14 +90,17 @@ async fn reuse(port: u16) -> u8 {
 }
 
 fn main() -> u8 {
+    let malformed = extended::invalid(); if malformed != 0 { return malformed; }
+    let raw_code = raw::check(); if raw_code != 0 { mark(b'R'); return raw_code; }
     let code = binary_copy::check();
     if code != 0 { return code; }
     let code = wire::check();
     if code != 0 { return code; }
-    // Empty input runs just the wire tests. A decimal port opts into the
+    // Empty input runs the wire and in-memory transport tests. A decimal port opts into the
     // integration suite against a disposable server on IPv4 loopback.
     let mut port = 0u16;
     let mut digits = 0usize;
+    let mut transport = 0u8;
     loop {
         let mut byte = 0u8;
         // Read at most one byte into the live local.
@@ -102,14 +108,27 @@ fn main() -> u8 {
         if n == -4 { continue; }
         if n < 0 { return 8; }
         if n == 0 || byte == 10 { break; }
+        if digits == 0 && transport == 0 && (byte == b'v' || byte == b'u' || byte == b'n') {
+            transport = byte;
+            continue;
+        }
         if digits >= 5 || byte < 48 || byte > 57 { return 8; }
         if port > 6553 || (port == 6553 && byte > 53) { return 8; }
         port = port * 10 + (byte - 48) as u16;
         digits += 1;
     }
+    if transport != 0 {
+        if port == 0 { return 8; }
+        return portal::run(port, transport);
+    }
     if port == 0 { return 0; }
+    let rc = raw::run(port); if rc != 0 { mark(b'R'); return rc; }
+    let rc = notify::poll_cases(true); if rc != 0 { return rc; }
+    let rc = notify::poll_cases(false); if rc != 0 { return rc; }
     let code = pipeline::run(port);
     if code != 0 { mark(b'P'); return code; }
+    let code = notify::fragmented();
+    if code != 0 { return code; }
     let code = notify::run(port);
     if code != 0 { mark(b'N'); return code; }
     let code = streaming::run(port);
@@ -118,7 +137,7 @@ fn main() -> u8 {
     if code != 0 { mark(b'B'); return code; }
     let code = copy::run(port);
     if code != 0 { return code; }
-    let code = portal::run(port);
+    let code = portal::run(port, 0);
     if code != 0 { return code; }
     let code = text::run(port);
     if code != 0 { return code; }

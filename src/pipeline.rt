@@ -66,6 +66,10 @@ pub struct PipelineResponses<'a> {
 }
 
 impl<'a> PipelineResponses<'a> {
+    pub fn as_db_error(&self) -> core::Option<&crate::error::DbError> {
+        self.client.as_db_error()
+    }
+
     pub fn remaining(&self) -> usize
         requires { self.index ≤ self.count }
         ensures { result ≡ self.count - self.index }

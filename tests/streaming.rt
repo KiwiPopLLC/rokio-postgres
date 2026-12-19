@@ -27,10 +27,14 @@ async fn reuse(client: &mut Client) -> u8 {
     let p = Params::new();
     match client.execute_raw(b"SELECT generate_series(1, 120)", &p).await { Ok(120) => {} _ => return 10, }
     let stmt = match client.prepare(b"SELECT generate_series(1, 200)").await { Ok(s) => s, _ => return 11 };
+    match client.execute(&stmt, &p).await { Ok(200) => {}, _ => return 151 }
     let mut rows = match client.query_raw(&stmt, &p).await { Ok(r) => r, _ => return 12 };
     match rows.next().await { Ok(MaybeRow::Some(_)) => {} _ => return 13, }
     match rows.finish().await { Ok(200) => {} _ => return 14, }
     let mut tx = match client.transaction().await { Ok(t) => t, _ => return 15 };
+    match tx.execute_typed(b"SELECT repeat('a', 250) FROM generate_series(1,100)", &p).await {
+        Ok(100) => {}, _ => return 152,
+    }
     let portal = match tx.bind(&stmt, &p).await { Ok(c) => c, _ => return 16 };
     let stream = match tx.query_portal_raw(&portal, 0).await { Ok(s) => s, _ => return 17 };
     match stream.finish().await { Ok(200) => {} _ => return 18, }
@@ -41,6 +45,11 @@ async fn reuse(client: &mut Client) -> u8 {
 
 async fn scalar(client: &mut Client) -> u8 {
     let p = Params::new();
+    match client.query_scalar(b"SELECT 1, 2 WHERE false", &p).await {
+        Ok(v) => if !v.is_empty() { return 27; }, _ => return 28,
+    }
+    let none: Result<i32, Error> = client.query_one_scalar(b"SELECT 1, 2 WHERE false", &p).await;
+    match none { Err(Error::RowCount(0)) => {}, _ => return 29 }
     let one: Result<i32, Error> = client.query_one_scalar(b"SELECT 17", &p).await;
     match one { Ok(17) => {} _ => return 21, }
     let value: Result<MaybeScalar<bool>, Error> = client.query_opt_scalar(b"SELECT true", &p).await;

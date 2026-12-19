@@ -54,15 +54,225 @@ async fn slow(client: &mut Client) -> u8 {
     match client.check_connection().await { Ok(()) => 0, Err(_) => 214 }
 }
 
-pub fn run(port: u16) -> u8 {
-    let mut client = match rokio::block_on(Client::connect_loopback(port)) {
+pub fn run(port: u16, transport: u8) -> u8 {
+    if transport == b'n' { return network(port); }
+    let mut config = rokio_postgres::Config::new();
+    if transport == b'u' {
+        config = match rokio_postgres::Config::from_str(b"postgresql:///postgres?host=%2Frun%2Fpostgresql") {
+            Ok(c) => c, _ => return 221,
+        };
+    } else if transport == b'v' {
+        config = match rokio_postgres::Config::from_str(b"postgresql://postgres@[::1]/postgres") {
+            Ok(c) => c, _ => return 218,
+        };
+    }
+    config.port(port);
+    use rokio::time::Duration;
+    config.connect_timeout(Duration::from_secs(3));
+    config.tcp_user_timeout(Duration::from_millis(1500));
+    config.keepalives_idle(Duration::from_secs(30));
+    config.keepalives_interval(Duration::from_secs(5));
+    config.keepalives_retries(0);
+    if transport == 0 {
+        // Linux rejects zero probes. Disabling keepalives bypasses this setting.
+        match rokio::block_on(config.connect()) { Ok(Err(Error::Io(-22))) => {}, _ => return 224 }
+        config.keepalives(false);
+    } else if transport == b'v' { config.keepalives_retries(4); }
+    let mut client = match rokio::block_on(config.connect()) {
         Ok(Ok(c)) => c, _ => return 215,
     };
+    if transport == b'u' {
+        let params = Params::new();
+        match rokio::block_on(client.query(b"SELECT 1::int4 WHERE inet_client_addr() IS NULL", &params)) {
+            Ok(Ok(rows)) => if rows.len() != 1 { return 222; }, _ => return 223,
+        }
+    } else if transport == b'v' {
+        let params = Params::new();
+        match rokio::block_on(client.query(b"SELECT 1::int4 WHERE inet_client_addr() = inet '::1'", &params)) {
+            Ok(Ok(rows)) => if rows.len() != 1 { return 219; }, _ => return 220,
+        }
+    }
     match rokio::block_on(pages(&mut client)) {
         Ok(0) => {} Ok(n) => return n, _ => return 216,
+    }
+    match rokio::block_on(text_portals(&mut client)) { Ok(0) => {}, Ok(n) => return n, _ => return 60 }
+    match rokio::block_on(validation(&mut client)) { Ok(0) => {}, Ok(n) => return n, _ => return 61 }
+    match rokio::block_on(suspension(&mut client)) { Ok(0) => {}, Ok(n) => return n, _ => return 62 }
+    if transport == 0 {
+        let token = client.cancel_token();
+        match rokio::block_on(raw_cancel(token, port, &mut client)) {
+            Ok(0) => {}, Ok(n) => return n, _ => return 63,
+        }
     }
     let token = client.cancel_token();
     match rokio::Runtime::new().spawn(after_delay(token)).block_on(slow(&mut client)) {
         Ok(n) => n, _ => 217,
+    }
+}
+
+// Rebinding the unnamed statement must not disturb earlier named portals.
+async fn text_portals(client: &mut Client) -> u8 {
+    let mut tx = match client.transaction().await { Ok(t) => t, _ => return 31 };
+    let empty = Params::new();
+    let absent: Result<rokio_postgres::MaybeScalar<i32>, Error> =
+        tx.query_opt_scalar(b"SELECT 1, 2 WHERE false", &empty).await;
+    match absent { Ok(rokio_postgres::MaybeScalar::None) => {}, _ => return 66 }
+    let many: Result<i32, Error> = tx.query_one_scalar(b"SELECT 1, generate_series(1,2)", &empty).await;
+    match many { Err(Error::RowCount(2)) => {}, _ => return 67 }
+    let sql = b"SELECT generate_series($1::int4, $2::int4)";
+    let first = match tx.bind_raw(sql, &[1i32, 3]).await { Ok(p) => p, _ => return 32 };
+    let second = match tx.bind(b"SELECT generate_series(8, 12)", &empty).await {
+        Ok(p) => p, _ => return 33,
+    };
+    // Named statements remain the caller's responsibility. Temporary
+    // statements should not add entries to pg_prepared_statements.
+    let n: Result<i32, Error> = tx.query_one_scalar(
+        b"SELECT count(*)::int4 FROM pg_prepared_statements", &empty,
+    ).await;
+    match n { Ok(0) => {}, _ => return 34 }
+    let rows = match tx.query_portal(&first, 2u32).await { Ok(r) => r, _ => return 35 };
+    if !check_page(&rows, 2, 1) { return 36; }
+    let rows = match tx.query_portal(&second, -1i32).await { Ok(r) => r, _ => return 37 };
+    if !check_page(&rows, 5, 8) { return 38; }
+    let rows = match tx.query_portal(&first, 2i32).await { Ok(r) => r, _ => return 39 };
+    if !check_page(&rows, 1, 3) { return 40; }
+    let rows = match tx.query_portal(&first, 2).await { Ok(r) => r, _ => return 41 };
+    if rows.len() != 0 { return 42; }
+    if let Err(_) = tx.close_portal(first).await { return 43; }
+    if let Err(_) = tx.close_portal(second).await { return 44; }
+    match tx.commit().await { Ok(()) => 0, _ => 45 }
+}
+
+async fn validation(client: &mut Client) -> u8 {
+    let mut tx = match client.transaction().await { Ok(t) => t, _ => return 46 };
+    let empty = Params::new();
+    match tx.bind(b"SELECT $1::int4", &empty).await {
+        Err(Error::ParameterCount(1)) => {}, _ => return 47,
+    }
+    match tx.bind_raw(b"SELECT $1::int4", &[true]).await {
+        Err(Error::WrongType(23)) => {}, _ => return 48,
+    }
+    match tx.bind_raw(b"SELECT 1", &[1i32; 17]).await {
+        Err(Error::Capacity(16)) => {}, _ => return 49,
+    }
+    match tx.bind(b"SELECT\0 1", &empty).await { Err(Error::InvalidQuery(6)) => {}, _ => return 50 }
+    let stmt = match tx.prepare(b"SELECT generate_series(1, $1::int4)").await {
+        Ok(s) => s, _ => return 51,
+    };
+    let portal = match tx.bind_raw(&stmt, &[80i32]).await { Ok(p) => p, _ => return 52 };
+    let stream = match tx.query_portal_raw(&portal, -2i32).await { Ok(s) => s, _ => return 53 };
+    match stream.finish().await { Ok(80) => {}, _ => return 54 }
+    if let Err(_) = tx.close_statement(stmt).await { return 55; }
+    match tx.bind(b"SELECT )", &empty).await {
+        Err(Error::Database(code)) => {
+            if code[0] != b'4' || code[1] != b'2' || code[2] != b'6' || code[3] != b'0' || code[4] != b'1' {
+                return 56;
+            }
+        }
+        _ => return 57,
+    }
+    if let Err(_) = tx.rollback().await { return 58; }
+    match client.check_connection().await { Ok(()) => 0, _ => 59 }
+}
+
+async fn suspension(client: &mut Client) -> u8 {
+    use rokio_postgres::MaybeRow;
+    let mut tx = match client.transaction().await { Ok(t) => t, _ => return 64 };
+    if !tx.client().in_transaction() { return 65; }
+    let params = Params::new();
+    let cursor = match tx.bind_raw(b"SELECT generate_series(1,3)", &params).await {
+        Ok(p) => p, _ => return 66,
+    };
+    {
+        let mut page = match tx.query_portal_raw(&cursor, 2).await { Ok(p) => p, _ => return 67 };
+        if page.is_suspended() { return 68; }
+        match page.next().await { Ok(MaybeRow::Some(_)) => {}, _ => return 69 }
+        match page.next().await { Ok(MaybeRow::Some(_)) => {}, _ => return 70 }
+        match page.next().await { Ok(MaybeRow::None) => {}, _ => return 71 }
+        if !page.is_suspended() { return 72; }
+        match page.rows_affected() { Err(Error::NotReady) => {}, _ => return 73 }
+    }
+    {
+        let mut page = match tx.query_portal_raw(&cursor, 2).await { Ok(p) => p, _ => return 74 };
+        match page.next().await { Ok(MaybeRow::Some(_)) => {}, _ => return 75 }
+        match page.next().await { Ok(MaybeRow::None) => {}, _ => return 76 }
+        if page.is_suspended() { return 77; }
+        match page.rows_affected() { Ok(1) => {}, _ => return 78 }
+    }
+    match tx.commit().await { Ok(()) => 0, _ => 79 }
+}
+
+async fn send_raw(token: CancelToken, port: u16) -> u8 {
+    rokio::time::sleep(40).await;
+    let stream = match rokio::net::TcpStream::connect_loopback(port).await {
+        Ok(s) => s, _ => return 80,
+    };
+    match token.cancel_query_raw(stream).await { Ok(()) => 0, _ => 81 }
+}
+
+async fn raw_cancel(token: CancelToken, port: u16, client: &mut Client) -> u8 {
+    let (sent, result) = rokio::join!(send_raw(token, port), slow(client));
+    if sent != 0 { return sent; }
+    result
+}
+
+// Isolated test network. pgsrv is a DNS alias. pgpair has a closed
+// loopback address followed by the actual server in the hosts file.
+fn network(port: u16) -> u8 {
+    use rokio_postgres::Config;
+    let mut named = Config::new_network();
+    if let Err(_) = named.host(b"pgsrv") { return 1; }
+    named.port(port);
+    let mut resolved = match rokio::block_on(named.resolve_host(0)) {
+        Ok(Ok(v)) => v, _ => return 2,
+    };
+    let ip = match resolved.next() {
+        core::Option::Some(v) => v.ip(), _ => return 3,
+    };
+    if ip[0] == 127 || ip[0] == 0 { return 4; }
+    let mut pair = match Config::from_network_str(b"postgresql://postgres@pgpair/postgres") {
+        Ok(v) => v, _ => return 5,
+    };
+    pair.port(port);
+    let mut both = match rokio::block_on(pair.resolve_host(0)) {
+        Ok(Ok(v)) => v, _ => return 6,
+    };
+    match both.next() { core::Option::Some(a) => if a.ip()[0] != 127 { return 7; }, _ => return 8 }
+    match both.next() { core::Option::Some(a) => if a.ip()[0] != ip[0] { return 9; }, _ => return 10 }
+    let ports = match Config::from_network_str(b"host=pgsrv,pgsrv port=1,5432") {
+        Ok(v) => v, _ => return 11,
+    };
+    let mut pinned = Config::new_network();
+    if let Err(_) = pinned.host(b"missing.invalid") { return 12; }
+    if let Err(_) = pinned.hostaddr(rokio::net::IpAddr::V4(ip)) { return 13; }
+    pinned.port(port);
+    let mut numeric = Config::new_network();
+    if let Err(_) = numeric.hostaddr(rokio::net::IpAddr::V4(ip)) { return 14; }
+    numeric.port(port);
+    let mut fallback = match Config::from_network_str(b"host=missing.invalid,pgsrv") {
+        Ok(v) => v, _ => return 15,
+    };
+    fallback.port(port);
+    if !reachable(&named) { return 16; }
+    if !reachable(&pair) { return 17; }
+    if !reachable(&ports) { return 18; }
+    if !reachable(&pinned) { return 19; }
+    if !reachable(&numeric) { return 20; }
+    if !reachable(&fallback) { return 21; }
+    0
+}
+
+fn reachable(config: &rokio_postgres::Config) -> bool {
+    let mut client = match rokio::block_on(config.connect()) {
+        Ok(Ok(c)) => c, _ => return false,
+    };
+    let p = Params::new();
+    let sql = b"SELECT 1 WHERE inet_client_addr() <> inet '127.0.0.1' AND inet_server_addr() <> inet '127.0.0.1'";
+    match rokio::block_on(client.query(sql, &p)) {
+        Ok(Ok(rows)) => if rows.len() != 1 { return false; }, _ => return false,
+    }
+    let token = client.cancel_token();
+    match rokio::Runtime::new().spawn(after_delay(token)).block_on(slow(&mut client)) {
+        Ok(0) => true, _ => false,
     }
 }

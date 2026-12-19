@@ -2,6 +2,35 @@
 use rokio_postgres::wire::{Decoder, Error, encode};
 
 fn packets() -> u8 {
+    // A complete RowDescription followed by zero rows still has metadata.
+    let mut d = Decoder::query();
+    let header = b"1\0\0\0\x042\0\0\0\x04T\0\0\0\x1a\0\x01x\0";
+    match d.feed(header, 19) { Ok(false) => {}, _ => return 211 }
+    let metadata = b"\0\0\0\x09\xff\xff\0\0\0\x17\0\x04\xff\xff\xff\xff\0\x01";
+    match d.feed(metadata, 18) { Ok(false) => {}, _ => return 212 }
+    match d.feed(b"C\0\0\0\x0dSELECT 0\0Z\0\0\0\x05I", 20) { Ok(true) => {}, _ => return 213 }
+    let rows = match d.finish_rows() { Ok(v) => v, _ => return 214 };
+    if !rows.is_empty() || rows.columns().len() != 1 { return 215; }
+    let col = match rows.column(0) { Ok(c) => c, _ => return 216 };
+    match col.column_id() { core::Option::Some(-1) => {}, _ => return 217 }
+    match col.table_oid() { core::Option::Some(9) => {}, _ => return 218 }
+    match col.builtin_type() {
+        core::Option::Some(t) => if t.oid() != col.type_() { return 218; }, _ => return 218,
+    }
+    if col.type_() != 23 || col.type_modifier() != -1 { return 219; }
+    let mut short = [0u8; 0];
+    match col.name(&mut short) { Err(Error::Capacity(0)) => {}, _ => return 220 }
+    let mut notice = Decoder::simple();
+    match notice.feed(b"N\0\0\0\x09C12\0\0", 10) {
+        Err(Error::Protocol(6)) => {}, _ => return 239,
+    }
+    let mut malformed = Decoder::startup();
+    match malformed.feed(b"S\0\0\0\x07x\0a", 8) {
+        Err(Error::Protocol(8)) => {}, _ => return 250,
+    }
+    let state = rokio_postgres::SqlState::from_code(b"ZX001");
+    if state.code()[0] != 90 || state.equals(&rokio_postgres::SqlState::UNIQUE_VIOLATION) { return 240; }
+    if let Ok(_) = Error::NotReady.sql_state() { return 241; }
     let mut first = [0u8; 512];
     let mut second = [0u8; 512];
     match encode(&mut first, b"SELECT $1::int4", -1) {
@@ -44,6 +73,10 @@ fn fragmented() -> u8 {
     match d.feed(b"\0\0\x0cC220", 7) { Ok(false) => {} _ => return 31, }
     match d.feed(b"12\0\0Z\0\0", 7) { Ok(false) => {} _ => return 32, }
     match d.feed(b"\0\x05I", 3) { Ok(true) => {} _ => return 33, }
+    match d.as_db_error() {
+        core::Option::Some(e) => if !e.code().equals(&rokio_postgres::SqlState::DIVISION_BY_ZERO) { return 212; },
+        _ => return 213,
+    }
     match d.finish() {
         Err(Error::Database(code)) => if code[4] != b'2' { return 34; },
         _ => return 35,
@@ -69,7 +102,42 @@ fn failures() -> u8 {
     0
 }
 
+fn catalog() -> u8 {
+    use core::Option::{Some, None};
+    use rokio_postgres::types::{Kind, Type, INT4};
+    let mut oid = 0u32;
+    let mut count = 0usize;
+    while oid < 65536 {
+        if let Some(t) = Type::from_oid(oid) {
+            if t.oid() != oid || t.schema().len() != 10 || t.name().len() == 0 { return 201; }
+            count += 1;
+        }
+        oid += 1;
+    }
+    if count != 189 { return 202; }
+    if let Some(_) = Type::from_oid(0) { return 203; }
+    if let Some(_) = Type::from_oid(4294967295) { return 204; }
+    match Type::INT4.kind() { Kind::Simple => {}, _ => return 205 }
+    match Type::VOID.kind() { Kind::Pseudo => {}, _ => return 206 }
+    let array = match Type::from_oid(3905) { Some(t) => t, None => return 207 };
+    if array.name().as_bytes()[0] != b'_' { return 208; }
+    let range = match array.kind() { Kind::Array(t) => t, _ => return 209 };
+    match range.kind() { Kind::Range(t) => if t.oid() != INT4 { return 210; }, _ => return 211 }
+    match Type::INT4MULTI_RANGE.kind() {
+        Kind::Multirange(t) => if t.oid() != INT4 { return 212; }, _ => return 213,
+    }
+    0
+}
+
 pub fn check() -> u8 {
+    let prefix = prefixes(); if prefix != 0 { return prefix; }
+    let net = network(); if net != 0 { return net; }
+    let types = catalog(); if types != 0 { return types; }
+    let addresses = host_addresses(); if addresses != 0 { return addresses; }
+    let options = socket_settings();
+    if options != 0 { return options; }
+    let status = diagnostics();
+    if status != 0 { return status; }
     let code = packets();
     if code != 0 { return code; }
     let code = fragmented();
@@ -80,6 +148,8 @@ pub fn check() -> u8 {
 }
 
 fn bounds() -> u8 {
+    let rc = options();
+    if rc != 0 { return rc; }
     let mut p = rokio_postgres::Params::new();
     if let Err(_) = p.bytea(&[0u8; 2044]) { return 110; }
     match p.int4(1) { Err(Error::Capacity(_)) => {} _ => return 111, }
@@ -93,6 +163,12 @@ fn bounds() -> u8 {
     match config.user(b"u\0x") { Err(Error::InvalidConfig(1)) => {} _ => return 115, }
     match config.dbname(&[b'x'; 64]) { Err(Error::InvalidConfig(63)) => {} _ => return 116, }
     if let Err(_) = config.dbname(&[b'x'; 63]) { return 117; }
+    if config.get_user().1 != 8 || config.get_dbname().1 != 63 { return 121; }
+    if config.get_application_name().1 != 0 || config.get_options().1 != 0 { return 122; }
+    if let Err(_) = config.options(b"-c jit=off") { return 123; }
+    match config.options(b"x\0y") { Err(Error::InvalidConfig(1)) => {}, _ => return 124 }
+    let (bytes, len) = config.get_options();
+    if len != 10 || bytes[9] != b'f' { return 125; }
     let mut d = Decoder::query();
     // An unterminated name followed by a truncated metadata block.
     let first = b"1\0\0\0\x042\0\0\0\x04T\0\0\0\x08\0\x01ab";
@@ -105,5 +181,312 @@ fn bounds() -> u8 {
     match d.feed(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05T", 15) {
         Err(Error::Protocol(5)) => {} _ => return 120,
     }
+    0
+}
+
+fn options() -> u8 {
+    let rc = urls();
+    if rc != 0 { return rc; }
+    let input = b"host=127.0.0.1 port = 5433 user='a\\'b' dbname=my\\ db options='-c jit=off'";
+    let config = match rokio_postgres::Config::from_str(input) { Ok(c) => c, _ => return 241 };
+    if config.get_port() != 5433 || config.get_dbname().1 != 5 { return 242; }
+    if config.get_user().1 != 3 || config.get_user().0[1] != 39 { return 243; }
+    if config.get_options().1 != 10 { return 244; }
+    match rokio_postgres::Config::from_str(b"port=65536") {
+        Err(Error::InvalidConfig(9)) => {}, _ => return 245,
+    }
+    if let Ok(_) = rokio_postgres::Config::from_str(b"host=example.org") { return 246; }
+    if let Ok(_) = rokio_postgres::Config::from_str(b"dbname='bad") { return 247; }
+    if let Ok(_) = rokio_postgres::Config::from_str(b"port=12 port=34") { return 249; }
+    if encrypted_options() != 0 { return 248; }
+    0
+}
+
+fn diagnostics() -> u8 {
+    let mut d = Decoder::query();
+    match d.feed(b"E\x00\x00\x006CZX001\x00Mbusy\x00VERROR\x00p123\x00qselect bad\x00L4294967296\x00\x00", 55) {
+        Ok(false) => {}, _ => return 201,
+    }
+    match d.feed(b"Z\0\0\0\x05I", 6) { Ok(true) => {}, _ => return 202 }
+    let diag = match d.as_db_error() { core::Option::Some(e) => e, _ => return 203 };
+    if !diag.message().is(b"busy") { return 204; }
+    if let core::Option::Some(_) = diag.line() { return 205; }
+    match diag.position() {
+        core::Option::Some(rokio_postgres::error::ErrorPosition::Internal { position, query }) => {
+            if position != 123 || !query.is(b"select bad") { return 206; }
+        }
+        _ => return 207,
+    }
+    let mut invalid = Decoder::query();
+    match invalid.feed(b"E\x00\x00\x00\x0fC22012\x00Mbad", 16) {
+        Err(Error::Protocol(_)) => {}, _ => return 208,
+    }
+    let mut invalid = Decoder::query();
+    match invalid.feed(b"E\x00\x00\x00\x13C22012\x00C00000\x00\x00", 20) {
+        Err(Error::Protocol(_)) => {}, _ => return 209,
+    }
+    let mut invalid = Decoder::query();
+    match invalid.feed(b"E\x00\x00\x00\x0bC22012\x00", 12) {
+        Err(Error::Protocol(_)) => {}, _ => return 210,
+    }
+    let mut invalid = Decoder::query();
+    match invalid.feed(b"E\x00\x00\x00\x11C22012\x00\x00extra", 18) {
+        Err(Error::Protocol(_)) => {}, _ => return 211,
+    }
+    0
+}
+
+fn urls() -> u8 {
+    use rokio_postgres::Config;
+    let uri = b"postgres://alice%40lab@127.0.0.1:5544/db%2Fone?application_name=one+two%20three&options=-c%20TimeZone%3DUTC&sslmode=disable";
+    let config = match Config::from_str(uri) { Ok(c) => c, _ => return 151 };
+    if config.get_user().1 != 9 || config.get_user().0[5] != 64 { return 152; }
+    if config.get_dbname().1 != 6 || config.get_dbname().0[2] != 47 { return 153; }
+    let (app, n) = config.get_application_name();
+    if n != 13 || app[3] != 43 || app[7] != 32 { return 154; }
+    if config.get_options().1 != 15 || config.get_port() != 5544 { return 155; }
+    let input = b"postgresql://localhost/postgres?user=pg&application_name=first&application_name=second";
+    let config = match Config::from_str(input) { Ok(v) => v, _ => return 156 };
+    if config.get_application_name().1 != 6 || config.get_user().1 != 2 { return 157; }
+    match Config::from_str(b"postgres:///postgres?host=127.0.0.1&port=1234") {
+        Ok(c) => if c.get_port() != 1234 { return 158; }, _ => return 159,
+    }
+    match Config::from_str(b"postgres://127.0.0.1:65536/db") {
+        Err(Error::InvalidConfig(25)) => {}, _ => return 160,
+    }
+    match Config::from_str(b"postgres:///a%00") { Err(Error::InvalidConfig(13)) => {}, _ => return 161 }
+    let mut local = match Config::from_str(b"postgresql://%2Fvar%2Flib%2Fpostgresql:5433/database") {
+        Ok(v) => v, _ => return 185,
+    };
+    if local.get_host_path().1 != 19 || local.get_port() != 5433 { return 186; }
+    if let Ok(_) = local.host_path(b"relative") { return 187; }
+    if local.get_host_path().1 != 19 { return 188; }
+    if let Err(_) = local.host(b"::1") { return 189; }
+    if local.get_host_path().1 != 0 || !local.endpoint().is_ipv6() { return 190; }
+    if let Err(_) = local.host_path(b"/tmp/") { return 191; }
+    if local.get_host_path().1 != 5 { return 192; }
+    match Config::from_str(b"host='/tmp/socket dir'") {
+        Ok(v) => if v.get_host_path().1 != 15 { return 193; }, _ => return 194,
+    }
+    let mut v6 = match Config::from_str(b"postgresql://[::1]:5433/database") {
+        Ok(v) => v, _ => return 171,
+    };
+    if !v6.endpoint().is_ipv6() || v6.get_port() != 5433 { return 172; }
+    if let Ok(_) = v6.host(b"::2") { return 173; }
+    if !v6.endpoint().is_ipv6() { return 174; }
+    if let Err(_) = v6.host(b"localhost") { return 175; }
+    if !v6.endpoint().is_ipv4() { return 176; }
+    match Config::from_str(b"host=::1 port=5433") {
+        Ok(v) => if !v.endpoint().is_ipv6() { return 177; }, _ => return 178,
+    }
+    match Config::from_str(b"postgres:///postgres?host=%3A%3A1") {
+        Ok(v) => if !v.endpoint().is_ipv6() { return 179; }, _ => return 180,
+    }
+    if let Ok(_) = Config::from_str(b"postgres://[::1/db") { return 181; }
+    if let Ok(_) = Config::from_str(b"postgres://[::1]x/db") { return 182; }
+    if let Ok(_) = Config::from_str(b"postgres://[localhost]/db") { return 183; }
+    if let Ok(_) = Config::from_str(b"postgres://[2001:db8::1234]/db") { return 184; }
+    if let Ok(_) = Config::from_str(b"postgres://localhost/db?bogus=1") { return 162; }
+    if passwords() != 0 { return 163; }
+    if let Ok(_) = Config::from_str(b"postgres://example.org/db") { return 164; }
+    let secure = match Config::from_str(b"postgres://localhost/db?sslmode=require") {
+        Ok(c) => c, _ => return 165,
+    };
+    match rokio::block_on(secure.connect()) { Ok(Err(Error::TlsRequired)) => {}, _ => return 165 }
+    if let Ok(_) = Config::from_str(b"postgres://localhost/db?host=127.0.0.1") { return 166; }
+    if let Ok(_) = Config::from_str(b"postgres://localhost:5432/db?port=5433") { return 167; }
+    if let Ok(_) = Config::from_str(b"postgres:///bad%2") { return 168; }
+    if let Ok(_) = Config::from_str(b"postgres:///bad%x1") { return 169; }
+    let shared = match Config::from_str(b"postgres://127.0.0.1,localhost/db") { Ok(c) => c, _ => return 170 };
+    if shared.host_count() != 2 || shared.get_port() != 5432 { return 201; }
+    let mixed = match Config::from_str(b"postgres://[::1]:5433,localhost,127.0.0.1:5434/db") {
+        Ok(c) => c, _ => return 202,
+    };
+    let (ports, n) = mixed.get_ports();
+    if !mixed.endpoint().is_ipv6() || n != 3 || ports[0] != 5433 || ports[1] != 5432 || ports[2] != 5434 { return 203; }
+    let mixed = match Config::from_str(b"port=5400,,5402 host=localhost,::1,/tmp") { Ok(c) => c, _ => return 204 };
+    let (ports, n) = mixed.get_ports();
+    if n != 3 || ports[0] != 5400 || ports[1] != 5432 || ports[2] != 5402 { return 205; }
+    if let Ok(_) = Config::from_str(b"host=localhost,::1 port=1,2,3") { return 206; }
+    if let Ok(_) = Config::from_str(b"postgres://localhost,example.org/db") { return 207; }
+    if let Ok(_) = Config::from_str(b"postgres://localhost,/db") { return 208; }
+    if let Ok(_) = Config::from_str(b"host=::1,::1,::1,::1,::1,::1,::1,::1,::1") { return 209; }
+    if let Ok(_) = Config::from_str(b"host=/tmp,example.org") { return 210; }
+    if let Ok(_) = Config::from_str(b"postgres://localhost,localhost:65536/db") { return 211; }
+    0
+}
+
+fn socket_settings() -> u8 {
+    use rokio_postgres::Config;
+    use core::Option::Some;
+    let d = Config::new();
+    use rokio_postgres::config::TargetSessionAttrs;
+    match d.get_target_session_attrs() { TargetSessionAttrs::Any => {}, _ => return 184 }
+    if let Ok(_) = Config::from_str(b"target_session_attrs=primary") { return 185; }
+    if let Ok(_) = Config::from_str(b"postgres://localhost/postgres?target_session_attrs=invalid") { return 186; }
+    let t = match Config::from_str(b"target_session_attrs=any target_session_attrs=read-only") { Ok(c) => c, _ => return 187 };
+    match t.get_target_session_attrs() { TargetSessionAttrs::ReadOnly => {}, _ => return 188 }
+    if !d.get_keepalives() || d.get_keepalives_idle().as_secs() != 7200 { return 160; }
+    if let Some(_) = d.get_tcp_user_timeout() { return 161; }
+    let c = match Config::from_str(b"connect_timeout=2 tcp_user_timeout=1500 keepalives=2 keepalives_idle=30 keepalives_interval=5 keepalives_retries=4") {
+        Ok(v) => v, _ => return 162,
+    };
+    if !c.get_keepalives() || c.get_keepalives_idle().as_secs() != 30 { return 163; }
+    match c.get_connect_timeout() { Some(t) => if t.as_secs() != 2 { return 164; }, _ => return 165 }
+    match c.get_tcp_user_timeout() { Some(t) => if t.as_millis() != 1500 { return 166; }, _ => return 167 }
+    match c.get_keepalives_interval() { Some(t) => if t.as_secs() != 5 { return 168; }, _ => return 169 }
+    match c.get_keepalives_retries() { Some(4) => {}, _ => return 170 }
+    let url = match Config::from_str(b"postgres://localhost/postgres?keepalives=0&connect_timeout=3&connect_timeout=0") {
+        Ok(v) => v, _ => return 171,
+    };
+    if url.get_keepalives() { return 172; }
+    match url.get_connect_timeout() { Some(t) => if t.as_secs() != 3 { return 173; }, _ => return 174 }
+    let zero = match Config::from_str(b"connect_timeout=-1 keepalives_idle=0 keepalives_interval=0 tcp_user_timeout=-2 keepalives_retries=0") {
+        Ok(v) => v, _ => return 175,
+    };
+    if let Some(_) = zero.get_connect_timeout() { return 176; }
+    if let Some(_) = zero.get_tcp_user_timeout() { return 177; }
+    if let Some(_) = zero.get_keepalives_interval() { return 178; }
+    if zero.get_keepalives_idle().as_secs() != 7200 { return 179; }
+    match zero.get_keepalives_retries() { Some(0) => {}, _ => return 180 }
+    if let Ok(_) = Config::from_str(b"keepalives=-1") { return 181; }
+    if let Ok(_) = Config::from_str(b"keepalives_retries=4294967296") { return 182; }
+    if let Ok(_) = Config::from_str(b"connect_timeout=9223372036854775808") { return 183; }
+    if let Ok(_) = Config::from_str(b"postgres:///test?keepalives_idle=bad") { return 184; }
+    0
+}
+
+// The paired host example follows tokio-postgres's config tests. The
+// implicit local endpoint does not count as an explicitly supplied name.
+fn host_addresses() -> u8 {
+    use rokio_postgres::{Config, config::{Host, LoadBalanceHosts}, types::IpAddr};
+    let cfg = match Config::from_str(b"user=pass_user dbname=postgres host=host1,host2 hostaddr=127.0.0.1,127.0.0.2 port=26257") {
+        Ok(c) => c, _ => return 101,
+    };
+    let (names, n) = cfg.get_hosts();
+    let (ips, m) = cfg.get_hostaddrs();
+    if n != 2 || m != 2 || cfg.host_count() != 2 || cfg.endpoint().port() != 26257 { return 102; }
+    match &names[0] { Host::Tcp(h) => if h.as_bytes().1 != 5 || h.as_bytes().0[4] != 49 { return 103; }, _ => return 104 }
+    match ips[1] { IpAddr::V4(ip) => if ip[3] != 2 { return 105; }, _ => return 106 }
+    match cfg.get_load_balance_hosts() { LoadBalanceHosts::Disable => {}, _ => return 107 }
+    let url = b"postgresql:///db?hostaddr=%3A%3A1,127.0.0.1&port=5433,5434&load_balance_hosts=random";
+    let c = match Config::from_str(url) { Ok(c) => c, _ => return 108 };
+    if c.get_hosts().1 != 0 || c.host_count() != 2 || !c.endpoint().is_ipv6() || c.get_port() != 5433 { return 109; }
+    match c.get_load_balance_hosts() { LoadBalanceHosts::Random => {}, _ => return 110 }
+    let mut manual = Config::new();
+    if let Err(_) = manual.hostaddr(IpAddr::V4([127, 2, 3, 4])) { return 111; }
+    if let Ok(_) = manual.hostaddr(IpAddr::V4([192, 0, 2, 1])) { return 112; }
+    if manual.get_hostaddrs().1 != 1 || manual.endpoint().ip()[3] != 4 { return 113; }
+    if let Ok(_) = Config::from_str(b"host=host1 hostaddr=127.0.0") { return 114; }
+    if let Ok(_) = Config::from_str(b"hostaddr=127.0.0.1 host=localhost,localhost") { return 115; }
+    if let Ok(_) = Config::from_str(b"hostaddr=127.0.0.1,::1 port=1,2,3") { return 116; }
+    if let Ok(_) = Config::from_str(b"hostaddr=::1,") { return 117; }
+    if let Ok(_) = Config::from_str(b"hostaddr=::1,::1,::1,::1,::1,::1,::1,::1,::1") { return 118; }
+    if let Ok(_) = Config::from_str(b"load_balance_hosts=roundrobin") { return 119; }
+    if let Ok(_) = Config::from_str(b"postgres://localhost/db?hostaddr=192.0.2.1") { return 120; }
+    match Config::from_str(b"hostaddr=::1,invalid") { Err(Error::InvalidConfig(13)) => 0, _ => 121 }
+}
+
+fn network() -> u8 {
+    use rokio_postgres::Config;
+    if let Ok(_) = Config::from_str(b"host=db.example") { return 1; }
+    if let Ok(_) = Config::from_str(b"hostaddr=192.0.2.1") { return 2; }
+    let v4 = match Config::from_network_str(b"host=192.0.2.1 port=6543") {
+        Ok(c) => c, _ => return 3,
+    };
+    if v4.endpoint().ip()[0] != 192 || v4.endpoint().port() != 6543 { return 4; }
+    let v6 = match Config::from_network_str(b"postgres://[2001:db8::3]:5433/db") {
+        Ok(c) => c, _ => return 5,
+    };
+    match v6.endpoint().ip_v6() {
+        core::Option::Some(ip) => if ip[15] != 3 || v6.endpoint().port() != 5433 { return 6; },
+        _ => return 7,
+    }
+    if let Ok(_) = Config::from_network_str(b"host=a..b") { return 8; }
+    if let Ok(_) = Config::from_network_str(b"host=999.0.0.1") { return 9; }
+    let secure = match Config::from_network_str(b"host=db sslmode=require") {
+        Ok(c) => c, _ => return 10,
+    };
+    match rokio::block_on(secure.connect()) { Ok(Err(Error::TlsRequired)) => {}, _ => return 10 }
+    let protected = match Config::from_network_str(b"postgres://user:secret@db/db") {
+        Ok(cfg) => cfg, _ => return 11,
+    };
+    match rokio::block_on(protected.connect()) {
+        Ok(Err(Error::Authentication(rokio_postgres::auth::Failure::MissingProvider))) => {},
+        _ => return 11,
+    }
+    let host = match Config::from_network_str(b"host=db.example hostaddr=192.0.2.2") {
+        Ok(c) => c, _ => return 12,
+    };
+    if host.endpoint().ip()[3] != 2 { return 13; }
+    match rokio::block_on(host.resolve_host(1)) {
+        Ok(Err(Error::InvalidConfig(1))) => 0, _ => 14,
+    }
+}
+
+fn prefixes() -> u8 {
+    use rokio_postgres::types::{IpAddr, IpCidr, IpInet};
+    let v4 = IpAddr::V4([0, 0, 0, 1]);
+    match IpInet::new(v4, 33) { Err(Error::InvalidPrefix(33)) => {}, _ => return 110 }
+    match IpCidr::new(v4, 31) { Err(Error::HostBitsSet) => {}, _ => return 111 }
+    if let Err(_) = IpCidr::new(v4, 32) { return 112; }
+    let mut bytes = [0u8; 16];
+    bytes[8] = 128;
+    let v6 = IpAddr::V6(bytes);
+    match IpCidr::new(v6, 129) { Err(Error::InvalidPrefix(129)) => {}, _ => return 113 }
+    match IpCidr::new(v6, 64) { Err(Error::HostBitsSet) => {}, _ => return 114 }
+    if let Err(_) = IpCidr::new(v6, 65) { return 115; }
+    if let Err(_) = IpInet::new(v6, 0) { return 116; }
+    0
+}
+
+fn passwords() -> u8 {
+    use rokio_postgres::Config;
+    let mut cfg = match Config::from_str(b"postgres://user:p%40ss%3Ax@localhost/db") {
+        Ok(v) => v, _ => return 1,
+    };
+    match cfg.get_password() {
+        core::Option::Some((v, 6)) => if v[1] != 64 || v[4] != 58 || v[5] != 120 { return 2; },
+        _ => return 3,
+    }
+    if let Ok(_) = cfg.password(b"") { return 4; }
+    if let Ok(_) = cfg.password(b"a\0b") { return 5; }
+    if let Ok(_) = cfg.password(&[97u8; 257]) { return 6; }
+    match cfg.get_password() { core::Option::Some((_, 6)) => {}, _ => return 7 }
+    if let Err(_) = cfg.password(&[98u8; 256]) { return 8; }
+    if let Err(_) = cfg.password(b"x") { return 9; }
+    match cfg.get_password() { core::Option::Some((v, 1)) => if v[255] != 0 { return 10; }, _ => return 11 }
+    let cfg = match Config::from_str(b"password='one two' user=postgres") {
+        Ok(v) => v, _ => return 12,
+    };
+    match cfg.get_password() { core::Option::Some((v, 7)) => if v[3] != 32 { return 13; }, _ => return 14 }
+    let cfg = match Config::from_str(b"postgres://localhost/db?password=one%2Btwo") {
+        Ok(v) => v, _ => return 15,
+    };
+    match cfg.get_password() { core::Option::Some((v, 7)) => if v[3] != 43 { return 16; }, _ => return 17 }
+    if let Ok(_) = Config::from_str(b"postgres://a:%00@localhost/db") { return 18; }
+    0
+}
+
+fn encrypted_options() -> u8 {
+    use rokio_postgres::{Config, config::{SslMode, SslNegotiation, ChannelBinding}};
+    let mut cfg = Config::new();
+    match cfg.get_ssl_mode() { SslMode::Prefer => {}, _ => return 1 }
+    match cfg.get_ssl_negotiation() { SslNegotiation::Postgres => {}, _ => return 2 }
+    match cfg.get_channel_binding() { ChannelBinding::Prefer => {}, _ => return 3 }
+    cfg.channel_binding(ChannelBinding::Require);
+    match rokio::block_on(cfg.connect()) {
+        Ok(Err(Error::Authentication(rokio_postgres::auth::Failure::ChannelBinding))) => {},
+        _ => return 4,
+    }
+    let cfg = match Config::from_str(b"sslmode=require channel_binding=require sslnegotiation=direct") {
+        Ok(c) => c, _ => return 5,
+    };
+    match cfg.get_ssl_mode() { SslMode::Require => {}, _ => return 6 }
+    match cfg.get_ssl_negotiation() { SslNegotiation::Direct => {}, _ => return 7 }
+    match cfg.get_channel_binding() { ChannelBinding::Require => {}, _ => return 8 }
+    if let Ok(_) = Config::from_str(b"sslmode=ignore") { return 9; }
+    if let Ok(_) = Config::from_str(b"sslnegotiation=unknown") { return 10; }
+    if let Ok(_) = Config::from_str(b"channel_binding=none") { return 11; }
     0
 }

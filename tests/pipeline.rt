@@ -31,6 +31,7 @@ async fn ordered(client: &mut Client) -> u8 {
             _ => return 14,
         }
         if replies.remaining() != 3 { return 15; }
+        match replies.as_db_error() { Some(d) => if d.message().is_empty() { return 114; }, None => return 115 }
         match replies.next().await { Some(Ok(rows)) => if !single(&rows, 42) { return 16; }, _ => return 17 }
         match replies.next().await { Some(Err(Error::Capacity(_))) => {}, _ => return 18 }
         match replies.next().await { Some(Ok(rows)) => if !single(&rows, 43) { return 19; }, _ => return 20 }

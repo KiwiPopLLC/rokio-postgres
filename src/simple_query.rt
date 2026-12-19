@@ -117,3 +117,65 @@ impl SimpleQueryMessages {
         Ok(SimpleQueryMessage::CommandComplete(rows.rows_affected()))
     }
 }
+
+impl SimpleQueryMessages {
+    // In streaming mode, keep only a live RowDescription between frames.
+    // Each owned message has already copied its data before the slot is reused.
+    pub(crate) fn take_pending(&mut self) -> Result<SimpleQueryMessage, Error> {
+        if self.count == 0 { return Err(Error::NotReady); }
+        let index = self.count - 1;
+        let item = match self.get(index) { Ok(v) => v, Err(e) => return Err(e) };
+        if self.active {
+            if index > 0 {
+                self.used = self.starts[index];
+                self.count = index;
+            }
+        } else {
+            self.count = 0;
+            self.used = 0;
+            self.current = 0;
+        }
+        Ok(item)
+    }
+}
+
+/// Owns the outstanding exchange until ReadyForQuery. Dropping an
+/// unfinished stream leaves its client unavailable for subsequent queries.
+#[derive(Drop)]
+pub struct SimpleQueryStream<'a> {
+    client: &'a mut crate::Client,
+    done: bool,
+    failed: bool,
+}
+
+impl<'a> SimpleQueryStream<'a> {
+    pub(crate) fn new(client: &'a mut crate::Client) -> Self {
+        SimpleQueryStream { client, done: false, failed: false }
+    }
+
+    pub async fn next(&mut self) -> Result<core::Option<SimpleQueryMessage>, Error> {
+        if self.failed { return Err(Error::NotReady); }
+        if self.done { return Ok(core::Option::None); }
+        match self.client.read_event().await {
+            Ok(false) => {
+                self.done = true;
+                Ok(core::Option::None)
+            }
+            Ok(true) => match self.client.decoder.take_simple() {
+                Ok(message) => Ok(core::Option::Some(message)),
+                Err(e) => { self.failed = true; Err(e) }
+            }
+            Err(e) => { self.failed = true; Err(e) }
+        }
+    }
+
+    pub async fn finish(mut self) -> Result<(), Error> {
+        loop {
+            match self.next().await {
+                Ok(core::Option::Some(_)) => {},
+                Ok(core::Option::None) => return Ok(()),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}

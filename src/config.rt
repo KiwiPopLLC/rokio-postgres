@@ -1,13 +1,15 @@
-//! Bounded startup options for a trusted, local PostgreSQL instance.
+//! Bounded startup options for a trusted PostgreSQL instance.
 use crate::{Client, Error};
+use rokio::net::{IpAddr, ToSocketAddrs};
 
-#[derive(Drop)]
-pub(crate) struct Name {
+#[derive(Copy, Drop)]
+pub struct Name {
     pub(crate) bytes: [u8; 64],
     pub(crate) len: usize,
 }
 
 impl Name {
+    pub fn as_bytes(&self) -> (&[u8; 64], usize) { (&self.bytes, self.len) }
     fn empty() -> Name { Name { bytes: [0u8; 64], len: 0 } }
 
     fn set<const N: usize>(&mut self, value: &[u8; N]) -> Result<(), Error> {
@@ -20,17 +22,62 @@ impl Name {
         }
         i = 0;
         while i < N { self.bytes[i] = value[i]; i += 1; }
+        while i < self.len { self.bytes[i] = 0; i += 1; }
         self.len = N;
         Ok(())
     }
 }
 
+#[derive(Copy, Drop)]
+pub enum SslMode { Disable, Prefer, Require }
+
+#[derive(Copy, Drop)]
+pub enum SslNegotiation { Postgres, Direct }
+
+#[derive(Copy, Drop)]
+pub enum ChannelBinding { Disable, Prefer, Require }
+
+#[derive(Copy, Drop)]
+pub enum TargetSessionAttrs { Any, ReadWrite, ReadOnly }
+
+#[derive(Copy, Drop)]
+pub enum Host { Tcp(Name), Unix(Name) }
+
+#[derive(Copy, Drop)]
+pub enum LoadBalanceHosts { Disable, Random }
+
+impl Host {
+    fn ipv6(&self) -> bool {
+        if let Host::Tcp(n) = self {
+            if let Ok(IpAddr::V6(_)) = IpAddr::from_slice(&n.bytes, n.len) { return true; }
+        }
+        false
+    }
+}
+
 #[derive(Drop)]
 pub struct Config {
-    port: u16,
+    network: bool,
+    binding: ChannelBinding,
+    ssl: SslMode,
+    negotiation: SslNegotiation,
+    password: [u8; 256],
+    password_len: usize,
+    pub(crate) provider: Option<crate::auth::Provider>,
+    target: TargetSessionAttrs,
+    settings: SocketSettings,
+    hosts: [Host; 8],
+    addresses: [IpAddr; 8],
+    address_count: usize,
+    balance: LoadBalanceHosts,
+    needs_address: Option<usize>,
+    count: usize,
+    ports: [u16; 8],
+    port_count: usize,
     pub(crate) user: Name,
     pub(crate) dbname: Name,
     pub(crate) application_name: Name,
+    pub(crate) options: Name,
 }
 
 impl Config {
@@ -39,11 +86,287 @@ impl Config {
         user.set(b"postgres");
         let mut dbname = Name::empty();
         dbname.set(b"postgres");
-        Config { port: 5432, user, dbname, application_name: Name::empty() }
+        Config { network: false, binding: ChannelBinding::Prefer,
+            ssl: SslMode::Prefer, negotiation: SslNegotiation::Postgres, password: [0u8; 256], password_len: 0, provider: Option::None,
+            target: TargetSessionAttrs::Any, settings: SocketSettings::new(),
+            hosts: [Host::Tcp(Name::empty()); 8], count: 0,
+            addresses: [IpAddr::V4([127, 0, 0, 1]); 8], address_count: 0,
+            needs_address: None, balance: LoadBalanceHosts::Disable,
+            ports: [5432u16; 8], port_count: 1, user, dbname, application_name: Name::empty(), options: Name::empty() }
     }
 
-    pub fn port(&mut self, port: u16) { self.port = port; }
-    pub fn get_port(&self) -> u16 { self.port }
+    /// Explicitly permit plaintext startup on a trusted network.
+    pub fn new_network() -> Config {
+        let mut config = Config::new();
+        config.network = true;
+        config
+    }
+
+    pub fn host<const N: usize>(&mut self, host: &[u8; N]) -> Result<(), Error> {
+        let mut name = Name::empty();
+        if let Err(e) = name.set(host) { return Err(e); }
+        let host = if self.network { self.parsed_host(&name, 0) } else {
+            match local(&name) { Ok(v) => Ok(v), _ => Err(Error::InvalidConfig(0)) }
+        };
+        self.hosts[0] = match host { Ok(v) => v, Err(e) => return Err(e) };
+        self.needs_address = None;
+        self.count = 1;
+        self.port_count = 1;
+        Ok(())
+    }
+
+    pub fn host_path<const N: usize>(&mut self, path: &[u8; N]) -> Result<(), Error> {
+        if N == 0 || path[0] != 47 { return Err(Error::InvalidConfig(0)); }
+        self.host(path)
+    }
+
+    pub fn get_host_path(&self) -> (&[u8; 64], usize) {
+        match &self.hosts[0] {
+            Host::Unix(name) => name.as_bytes(),
+            Host::Tcp(name) => (&name.bytes, 0),
+        }
+    }
+
+    pub fn get_hosts(&self) -> (&[Host; 8], usize) { (&self.hosts, self.count) }
+    pub fn get_hostaddrs(&self) -> (&[IpAddr; 8], usize) { (&self.addresses, self.address_count) }
+
+    /// Append one numeric address. Local configurations reject non-loopback peers before mutation.
+    pub fn hostaddr(&mut self, addr: IpAddr) -> Result<(), Error> {
+        if self.address_count == 8 || (!self.network && !addr.is_loopback()) { return Err(Error::InvalidConfig(0)); }
+        self.addresses[self.address_count] = addr;
+        self.address_count += 1;
+        Ok(())
+    }
+
+    pub fn load_balance_hosts(&mut self, mode: LoadBalanceHosts) { self.balance = mode; }
+    pub fn get_load_balance_hosts(&self) -> LoadBalanceHosts { self.balance }
+
+    // Keep the implicit local endpoint when no list was supplied.
+    pub fn host_count(&self) -> usize {
+        if self.address_count != 0 { self.address_count }
+        else if self.count != 0 { self.count } else { 1 }
+    }
+    pub fn get_ports(&self) -> (&[u16; 8], usize) { (&self.ports, self.port_count) }
+
+    pub(crate) fn address(&self, index: usize) -> crate::transport::Address {
+        let host = self.hosts[index];
+        let port = if self.port_count == 1 { self.ports[0] } else { self.ports[index] };
+        let mut directory = Name::empty();
+        if self.address_count == 0 {
+            if let Host::Unix(name) = host { directory = name; }
+        }
+        let tcp = if self.address_count != 0 {
+            (self.addresses[index], port).to_socket_addrs()
+        } else if let Host::Tcp(name) = host {
+            if name.len == 0 || key(&name.bytes, 0, name.len, b"localhost") {
+                rokio::net::SocketAddr::new([127u8, 0, 0, 1], port)
+            } else {
+                match IpAddr::from_slice(&name.bytes, name.len) {
+                    Ok(ip) => (ip, port).to_socket_addrs(),
+                    // A DNS name has no synchronous IP. connect resolves it first.
+                    Err(_) => rokio::net::SocketAddr::new([0u8; 4], port),
+                }
+            }
+        } else { rokio::net::SocketAddr::new([127u8, 0, 0, 1], port) };
+        crate::transport::Address { raw_id: 0, tcp, directory, settings: self.settings }
+    }
+
+    /// Resolve one configured TCP host. Numeric hostaddr takes priority.
+    pub async fn resolve_host(&self, index: usize) -> Result<rokio::net::SocketAddrs, Error> {
+        if !self.compatible() || index >= self.host_count() { return Err(Error::InvalidConfig(index)); }
+        let addr = self.address(index);
+        if addr.directory.len != 0 { return Err(Error::InvalidConfig(index)); }
+        if self.network && self.address_count == 0 && self.count != 0 {
+            if let Host::Tcp(name) = &self.hosts[index] {
+                return match rokio::net::lookup_host((&name.bytes, name.len, addr.tcp.port())).await {
+                    Ok(v) => Ok(v), Err(e) => Err(Error::Io(e)),
+                };
+            }
+        }
+        match rokio::net::lookup_host(addr.tcp).await { Ok(v) => Ok(v), Err(e) => Err(Error::Io(e)) }
+    }
+
+    /// First TCP endpoint. An unresolved hostname returns an unspecified IP.
+    /// An explicit numeric address takes priority over the host.
+    pub fn endpoint(&self) -> rokio::net::SocketAddr { self.address(0).tcp }
+    pub fn port(&mut self, port: u16) { self.ports[0] = port; self.port_count = 1; }
+    pub fn get_port(&self) -> u16 { self.ports[0] }
+
+    fn compatible(&self) -> bool {
+        (self.count == 0 || self.address_count == 0 || self.count == self.address_count)
+            && (self.port_count == 1 || self.port_count == self.host_count())
+    }
+
+    // Local mode permits arbitrary labels only alongside hostaddr.
+    fn parsed_host(&mut self, name: &Name, offset: usize) -> Result<Host, Error> {
+        if let Ok(host) = local(name) { return Ok(host); }
+        if name.len == 0 { return Err(Error::InvalidConfig(offset)); }
+        if self.network {
+            use rokio::net::Resolve;
+            return match (&name.bytes, name.len, 0u16).addresses() {
+                Ok(_) => Ok(Host::Tcp(*name)), Err(_) => Err(Error::InvalidConfig(offset)),
+            };
+        }
+        let mut i = 0usize;
+        while i < name.len {
+            let b = name.bytes[i];
+            if !(b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122
+                || b == 45 || b == 46 || b == 95) { return Err(Error::InvalidConfig(offset)); }
+            i += 1;
+        }
+        if let None = self.needs_address { self.needs_address = Some(offset); }
+        Ok(Host::Tcp(*name))
+    }
+
+    fn validate_endpoints(self, offset: usize) -> Result<Self, Error> {
+        if self.address_count == 0 {
+            if let Some(at) = self.needs_address { return Err(Error::InvalidConfig(at)); }
+        }
+        if !self.compatible() { return Err(Error::InvalidConfig(offset)); }
+        Ok(self)
+    }
+
+    pub(crate) fn order(&self) -> Result<[usize; 16], Error> {
+        if !self.compatible() { return Err(Error::InvalidConfig(0)); }
+        self.indices(self.host_count())
+    }
+
+    pub(crate) fn indices(&self, mut left: usize) -> Result<[usize; 16], Error> {
+        let mut indices = [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        if left > 16 { return Err(Error::Capacity(16)); }
+        if let LoadBalanceHosts::Disable = self.balance { return Ok(indices); }
+        // Shuffle endpoint indices, keeping each host, IP and port together.
+        // Rejection sampling gives every remaining index equal weight.
+        let mut bytes = [0u8; 16];
+        let mut pos = 0usize;
+        let mut end = 0usize;
+        while left > 1 {
+            if pos == end {
+                // Linux fills at most 16 bytes of live local storage.
+                let n = unsafe { os::getrandom(&raw mut bytes[0], 16, 1) };
+                if n == -4 { continue; }
+                if n < 0 { return Err(Error::Io(n)); }
+                if n == 0 || n > 16 { return Err(Error::Io(-5)); }
+                pos = 0;
+                end = n as usize;
+            }
+            let v = bytes[pos] as usize;
+            pos += 1;
+            if v >= 256 - 256 % left { continue; }
+            let j = v % left;
+            left -= 1;
+            let old = indices[left];
+            indices[left] = indices[j];
+            indices[j] = old;
+        }
+        Ok(indices)
+    }
+
+    fn address_list(&mut self, value: &Name, offset: usize) -> Result<(), Error> {
+        let mut first = 0usize;
+        loop {
+            let mut part = Name::empty();
+            let mut end = first;
+            while end < value.len && value.bytes[end] != 44 {
+                part.bytes[part.len] = value.bytes[end];
+                part.len += 1;
+                end += 1;
+            }
+            let addr = match IpAddr::from_slice(&part.bytes, part.len) {
+                Ok(ip) => ip, Err(_) => return Err(Error::InvalidConfig(offset + first)),
+            };
+            if let Err(_) = self.hostaddr(addr) { return Err(Error::InvalidConfig(offset + first)); }
+            if end == value.len { return Ok(()); }
+            first = end + 1;
+        }
+    }
+
+    fn list(&mut self, value: &Name, offset: usize, ports: bool) -> Result<(), Error> {
+        let mut first = 0usize;
+        let mut index = 0usize;
+        loop {
+            if index >= 8 { return Err(Error::InvalidConfig(offset + first)); }
+            let mut end = first;
+            while end < value.len && value.bytes[end] != 44 { end += 1; }
+            if ports {
+                self.ports[index] = if first == end { 5432 } else {
+                    match port_number(&value.bytes, first, end) {
+                        Ok(n) => n, Err(Error::InvalidConfig(i)) => return Err(Error::InvalidConfig(offset + i)),
+                        Err(e) => return Err(e),
+                    }
+                };
+            } else {
+                let mut part = Name::empty();
+                while first + part.len < end {
+                    part.bytes[part.len] = value.bytes[first + part.len];
+                    part.len += 1;
+                }
+                let host = match self.parsed_host(&part, offset + first) {
+                    Ok(v) => v, Err(e) => return Err(e),
+                };
+                self.hosts[index] = host;
+            }
+            index += 1;
+            if end == value.len { break; }
+            first = end + 1;
+        }
+        if ports { self.port_count = index; } else { self.count = index; }
+        Ok(())
+    }
+
+    /// A password requires an explicit provider. Never offer it as plaintext.
+    pub fn password<const N: usize>(&mut self, value: &[u8; N]) -> Result<(), Error> {
+        self.set_password(value, N)
+    }
+
+    fn set_password<const N: usize>(&mut self, value: &[u8; N], n: usize) -> Result<(), Error> {
+        if n == 0 || n > N || n > 256 { return Err(Error::InvalidConfig(0)); }
+        let mut i = 0usize;
+        while i < n {
+            if value[i] == 0 { return Err(Error::InvalidConfig(i)); }
+            i += 1;
+        }
+        self.password = [0u8; 256];
+        i = 0;
+        while i < n { self.password[i] = value[i]; i += 1; }
+        self.password_len = n;
+        Ok(())
+    }
+
+    pub fn get_password(&self) -> Option<(&[u8; 256], usize)> {
+        if self.password_len == 0 { Option::None } else { Option::Some((&self.password, self.password_len)) }
+    }
+
+    pub fn ssl_mode(&mut self, mode: SslMode) { self.ssl = mode; }
+    pub fn get_ssl_mode(&self) -> SslMode { self.ssl }
+    pub fn ssl_negotiation(&mut self, mode: SslNegotiation) { self.negotiation = mode; }
+    pub fn get_ssl_negotiation(&self) -> SslNegotiation { self.negotiation }
+
+    pub(crate) fn check_plain(&self) -> Result<(), Error> {
+        if let SslMode::Require = self.ssl { return Err(Error::TlsRequired); }
+        if let SslNegotiation::Direct = self.negotiation { return Err(Error::TlsRequired); }
+        self.check_auth(false)
+    }
+
+    pub fn channel_binding(&mut self, policy: ChannelBinding) { self.binding = policy; }
+    pub fn get_channel_binding(&self) -> ChannelBinding { self.binding }
+
+    pub(crate) fn check_auth(&self, bound: bool) -> Result<(), Error> {
+        if let ChannelBinding::Require = self.binding {
+            if !bound || self.password_len == 0 { return Err(Error::Authentication(crate::auth::Failure::ChannelBinding)); }
+        }
+        match &self.provider {
+            Option::Some(_) => if self.password_len == 0 {
+                return Err(Error::Authentication(crate::auth::Failure::MissingPassword));
+            },
+            Option::None => if self.password_len != 0 {
+                return Err(Error::Authentication(crate::auth::Failure::MissingProvider));
+            },
+        }
+        Ok(())
+    }
+
+    pub fn scram_sha256(&mut self, provider: crate::auth::Provider) { self.provider = Option::Some(provider); }
 
     pub fn user<const N: usize>(&mut self, value: &[u8; N]) -> Result<(), Error> {
         self.user.set(value)
@@ -57,5 +380,442 @@ impl Config {
         self.application_name.set(value)
     }
 
+    pub fn options<const N: usize>(&mut self, value: &[u8; N]) -> Result<(), Error> {
+        self.options.set(value)
+    }
+
+    // Only the prefix up to len belongs to the setting. An unset option has length zero.
+    pub fn get_user(&self) -> (&[u8; 64], usize) {
+        (&self.user.bytes, self.user.len)
+    }
+
+    pub fn get_dbname(&self) -> (&[u8; 64], usize) {
+        (&self.dbname.bytes, self.dbname.len)
+    }
+
+    pub fn get_application_name(&self) -> (&[u8; 64], usize) {
+        (&self.application_name.bytes, self.application_name.len)
+    }
+
+    pub fn get_options(&self) -> (&[u8; 64], usize) {
+        (&self.options.bytes, self.options.len)
+    }
+
+    /// Own an already connected trusted PostgreSQL transport. This uses
+    /// startup parameters only. No socket selection, target probe or TLS.
+    pub async fn connect_raw<S: rokio::io::AsyncRead + rokio::io::AsyncWrite + Drop + 'static>(
+        &self, stream: S,
+    ) -> Result<Client, Error> {
+        if let Err(e) = self.check_plain() { return Err(e); }
+        self.start_raw(stream, &[0u8; 64], 0).await
+    }
+
+    /// The caller must obtain the digest from this stream's verified
+    /// certificate. Zero length indicates that binding is unavailable.
+    pub async fn connect_raw_with_binding<S: rokio::io::AsyncRead + rokio::io::AsyncWrite + Drop + 'static>(
+        &self, stream: S, endpoint: &[u8; 64], len: usize,
+    ) -> Result<Client, Error> {
+        if let SslMode::Disable = self.ssl { return Err(Error::InvalidConfig(0)); }
+        self.start_raw(stream, endpoint, len).await
+    }
+
+    async fn start_raw<S: rokio::io::AsyncRead + rokio::io::AsyncWrite + Drop + 'static>(
+        &self, stream: S, endpoint: &[u8; 64], len: usize,
+    ) -> Result<Client, Error> {
+        if len > 64 { return Err(Error::InvalidConfig(0)); }
+        if let Err(e) = self.check_auth(len != 0) { return Err(e); }
+        let (stream, id) = match crate::transport::Stream::custom(stream) {
+            Ok(pair) => pair, Err(e) => return Err(Error::Io(e)),
+        };
+        let mut address = self.address(0);
+        address.raw_id = id;
+        crate::startup(self, address, stream, *endpoint, len).await
+    }
+
     pub async fn connect(&self) -> Result<Client, Error> { crate::connect(self).await }
+}
+
+fn space(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) }
+
+fn key<const N: usize, const K: usize>(s: &[u8; N], start: usize, end: usize, name: &[u8; K]) -> bool {
+    if end > N || start > end || end - start != K { return false; }
+    let mut i = 0usize;
+    while i < K {
+        if s[start + i] != name[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+impl Config {
+    /// Parse local keyword/value connection strings and PostgreSQL URLs. Refuse unknown keys so
+    /// unsupported host, transport and authentication settings cannot be lost.
+    pub fn from_str<const N: usize>(s: &[u8; N]) -> Result<Config, Error> {
+        Config::parse(s, false)
+    }
+
+    /// Like from_str, with DNS and non-loopback endpoints enabled.
+    pub fn from_network_str<const N: usize>(s: &[u8; N]) -> Result<Config, Error> {
+        Config::parse(s, true)
+    }
+
+    fn parse<const N: usize>(s: &[u8; N], network: bool) -> Result<Config, Error> {
+        if key(s, 0, 11, b"postgres://") { return uri(s, 11, network); }
+        if key(s, 0, 13, b"postgresql://") { return uri(s, 13, network); }
+        let mut config = Config::new();
+        config.network = network;
+        let mut has_port = false;
+        let mut has_host = false;
+        let mut i = 0usize;
+        loop {
+            while i < N && space(s[i]) { i += 1; }
+            if i == N { return config.validate_endpoints(i); }
+            let start = i;
+            while i < N && !space(s[i]) && s[i] != 61 { i += 1; }
+            let end = i;
+            while i < N && space(s[i]) { i += 1; }
+            if start == end || i == N || s[i] != 61 { return Err(Error::InvalidConfig(i)); }
+            i += 1;
+            while i < N && space(s[i]) { i += 1; }
+            let quoted = i < N && s[i] == 39;
+            if quoted { i += 1; }
+            let first = i;
+            let port = key(s, start, end, b"port");
+            let mut value = Name::empty();
+            while i < N {
+                if (quoted && s[i] == 39) || (!quoted && space(s[i])) { break; }
+                if s[i] == 92 {
+                    i += 1;
+                    if i == N { return Err(Error::InvalidConfig(i)); }
+                }
+                if s[i] == 0 || value.len == 63 { return Err(Error::InvalidConfig(i)); }
+                value.bytes[value.len] = s[i];
+                value.len += 1;
+                i += 1;
+            }
+            if quoted {
+                if i == N { return Err(Error::InvalidConfig(i)); }
+                i += 1;
+                if i < N && !space(s[i]) { return Err(Error::InvalidConfig(i)); }
+            }
+            if value.len == 0 { return Err(Error::InvalidConfig(first)); }
+            if port {
+                if has_port { return Err(Error::InvalidConfig(start)); }
+                has_port = true;
+                if let Err(e) = config.list(&value, first, true) { return Err(e); }
+            }
+            else if key(s, start, end, b"user") { config.user = value; }
+            else if key(s, start, end, b"password") {
+                if let Err(e) = config.set_password(&value.bytes, value.len) { return Err(e); }
+            }
+            else if key(s, start, end, b"dbname") { config.dbname = value; }
+            else if key(s, start, end, b"application_name") { config.application_name = value; }
+            else if key(s, start, end, b"options") { config.options = value; }
+            else if key(s, start, end, b"hostaddr") {
+                if let Err(e) = config.address_list(&value, first) { return Err(e); }
+            }
+            else if key(s, start, end, b"host") {
+                if has_host { return Err(Error::InvalidConfig(start)); }
+                has_host = true;
+                if let Err(e) = config.list(&value, first, false) { return Err(e); }
+            }
+            else if config.connection_option(s, start, end, &value) {}
+            else { return Err(Error::InvalidConfig(start)); }
+        }
+    }
+}
+
+fn local(host: &Name) -> Result<Host, ()> {
+    if host.len > 0 && host.bytes[0] == 47 { return Ok(Host::Unix(*host)); }
+    let ipv6 = key(&host.bytes, 0, host.len, b"::1");
+    if !ipv6 && !key(&host.bytes, 0, host.len, b"127.0.0.1")
+        && !key(&host.bytes, 0, host.len, b"localhost") { return Err(()); }
+    Ok(Host::Tcp(*host))
+}
+
+fn hex(b: u8) -> u8 {
+    if b >= 48 && b <= 57 { b - 48 }
+    else if b >= 65 && b <= 70 { b - 55 }
+    else if b >= 97 && b <= 102 { b - 87 }
+    else { 16 }
+}
+
+// Decode only after splitting delimiters. '+' remains a literal byte.
+fn component<const N: usize>(s: &[u8; N], start: usize, end: usize) -> Result<Name, Error> {
+    if start >= end || end > N { return Err(Error::InvalidConfig(start)); }
+    let mut out = Name::empty();
+    let mut i = start;
+    while i < end {
+        let at = i;
+        let mut b = s[i];
+        i += 1;
+        if b == 37 {
+            if end - i < 2 { return Err(Error::InvalidConfig(at)); }
+            let high = hex(s[i]);
+            let low = hex(s[i + 1]);
+            if high > 15 || low > 15 { return Err(Error::InvalidConfig(at)); }
+            b = high * 16 + low;
+            i += 2;
+        }
+        if b == 0 || out.len == 63 { return Err(Error::InvalidConfig(at)); }
+        out.bytes[out.len] = b;
+        out.len += 1;
+    }
+    Ok(out)
+}
+
+fn port_number<const N: usize>(s: &[u8; N], start: usize, end: usize) -> Result<u16, Error> {
+    if start >= end || end > N { return Err(Error::InvalidConfig(start)); }
+    let mut n = 0u32;
+    let mut i = start;
+    while i < end {
+        if s[i] < 48 || s[i] > 57 { return Err(Error::InvalidConfig(i)); }
+        n = n * 10 + (s[i] - 48) as u32;
+        if n > 65535 { return Err(Error::InvalidConfig(i)); }
+        i += 1;
+    }
+    Ok(n as u16)
+}
+
+fn uri<const N: usize>(s: &[u8; N], start: usize, network: bool) -> Result<Config, Error> {
+    let mut config = Config::new();
+    config.network = network;
+    let mut i = start;
+    while i < N {
+        if s[i] <= 32 || s[i] == 127 || s[i] == 35 { return Err(Error::InvalidConfig(i)); }
+        i += 1;
+    }
+    i = start;
+    let mut host = start;
+    while i < N && s[i] != 47 && s[i] != 63 {
+        if s[i] == 64 {
+            if host != start { return Err(Error::InvalidConfig(i)); }
+            let mut j = start;
+            while j < i && s[j] != 58 { j += 1; }
+            config.user = match component(s, start, j) { Ok(v) => v, Err(e) => return Err(e) };
+            if j < i {
+                let password = match component(s, j + 1, i) { Ok(v) => v, Err(e) => return Err(e) };
+                if let Err(e) = config.set_password(&password.bytes, password.len) { return Err(e); }
+            }
+            host = i + 1;
+        }
+        i += 1;
+    }
+    let mut has_host = false;
+    let mut has_port = false;
+    let mut index = 0usize;
+    while host < i {
+        if index == 8 { return Err(Error::InvalidConfig(host)); }
+        let mut stop = host;
+        while stop < i && s[stop] != 44 { stop += 1; }
+        let mut end = host;
+        let bracket = s[host] == 91;
+        if bracket {
+            while end < stop && s[end] != 93 { end += 1; }
+            if end == stop { return Err(Error::InvalidConfig(host)); }
+            end += 1;
+            if end < stop && s[end] != 58 { return Err(Error::InvalidConfig(end)); }
+        } else {
+            while end < stop && s[end] != 58 { end += 1; }
+        }
+        if end > host {
+            let left = if bracket { host + 1 } else { host };
+            let right = if bracket { end - 1 } else { end };
+            let name = match component(s, left, right) { Ok(v) => v, Err(e) => return Err(e) };
+            let addr = match config.parsed_host(&name, host) { Ok(v) => v, Err(e) => return Err(e) };
+            if bracket && !addr.ipv6() { return Err(Error::InvalidConfig(host)); }
+            config.hosts[index] = addr;
+            has_host = true;
+        } else if stop != i || index != 0 { return Err(Error::InvalidConfig(host)); }
+        if end < stop {
+            config.ports[index] = match port_number(s, end + 1, stop) { Ok(n) => n, Err(e) => return Err(e) };
+            has_port = true;
+        }
+        index += 1;
+        if has_host { config.count = index; }
+        if stop == i { break; }
+        host = stop + 1;
+        if host == i { return Err(Error::InvalidConfig(host)); }
+    }
+    if has_port { config.port_count = index; }
+    if i < N && s[i] == 47 {
+        i += 1;
+        let db = i;
+        while i < N && s[i] != 63 { i += 1; }
+        if i > db {
+            config.dbname = match component(s, db, i) { Ok(v) => v, Err(e) => return Err(e) };
+        }
+    }
+    while i < N {
+        i += 1;
+        let first = i;
+        while i < N && s[i] != 61 && s[i] != 38 { i += 1; }
+        if i == N || s[i] != 61 { return Err(Error::InvalidConfig(i)); }
+        let name = match component(s, first, i) { Ok(v) => v, Err(e) => return Err(e) };
+        i += 1;
+        let value_start = i;
+        while i < N && s[i] != 38 { i += 1; }
+        if key(&name.bytes, 0, name.len, b"port") {
+            if has_port { return Err(Error::InvalidConfig(first)); }
+            let ports = match component(s, value_start, i) { Ok(v) => v, Err(e) => return Err(e) };
+            if let Err(e) = config.list(&ports, value_start, true) { return Err(e); }
+            has_port = true;
+            continue;
+        }
+        let value = match component(s, value_start, i) { Ok(v) => v, Err(e) => return Err(e) };
+        if key(&name.bytes, 0, name.len, b"hostaddr") {
+            if let Err(e) = config.address_list(&value, value_start) { return Err(e); }
+        } else if key(&name.bytes, 0, name.len, b"host") {
+            if has_host { return Err(Error::InvalidConfig(first)); }
+            if let Err(e) = config.list(&value, value_start, false) { return Err(e); }
+            has_host = true;
+        } else if key(&name.bytes, 0, name.len, b"user") { config.user = value; }
+        else if key(&name.bytes, 0, name.len, b"password") {
+            if let Err(e) = config.set_password(&value.bytes, value.len) { return Err(e); }
+        }
+        else if key(&name.bytes, 0, name.len, b"dbname") { config.dbname = value; }
+        else if key(&name.bytes, 0, name.len, b"application_name") { config.application_name = value; }
+        else if key(&name.bytes, 0, name.len, b"options") { config.options = value; }
+        else if config.connection_option(&name.bytes, 0, name.len, &value) {}
+        else { return Err(Error::InvalidConfig(first)); }
+    }
+    config.validate_endpoints(N)
+}
+
+use rokio::time::Duration;
+use core::Option;
+use core::Option::{Some, None};
+
+// Duration reserves u64::MAX. Store nanos so the connection settings
+// can be copied into out-of-band cancellation tokens.
+const UNSET: u64 = 18446744073709551615;
+
+#[derive(Copy, Drop)]
+pub(crate) struct SocketSettings {
+    connect: u64, user: u64, enabled: bool, idle: u64, interval: u64, retries: u64,
+}
+
+fn nanos(d: Duration) -> u64 {
+    if d.as_nanos() == UNSET { UNSET - 1 } else { d.as_nanos() }
+}
+
+fn duration(n: u64) -> Option<Duration> {
+    if n == UNSET { None } else { Some(Duration::from_nanos(n)) }
+}
+
+impl SocketSettings {
+    fn new() -> Self {
+        SocketSettings { connect: UNSET, user: UNSET, enabled: true,
+            idle: 7200000000000, interval: UNSET, retries: UNSET }
+    }
+
+    pub(crate) fn deadline(&self) -> Option<Duration> { duration(self.connect) }
+
+    pub(crate) fn apply(&self, stream: &rokio::net::TcpStream) -> Result<(), isize> {
+        if let Err(e) = stream.set_nodelay(true) { return Err(e); }
+        if let Some(d) = duration(self.user) {
+            if d.as_millis() > 2147483647 { return Err(-22); }
+            if let Err(e) = stream.set_user_timeout(d.as_millis() as u32) { return Err(e); }
+        }
+        if !self.enabled { return Ok(()); }
+        if let Err(e) = stream.set_keepalive(true) { return Err(e); }
+        let idle = Duration::from_nanos(self.idle).as_secs();
+        if idle > 2147483647 { return Err(-22); }
+        if let Err(e) = stream.set_keepidle(idle as u32) { return Err(e); }
+        if let Some(d) = duration(self.interval) {
+            if d.as_secs() > 2147483647 { return Err(-22); }
+            if let Err(e) = stream.set_keepintvl(d.as_secs() as u32) { return Err(e); }
+        }
+        if self.retries != UNSET { return stream.set_keepcnt(self.retries as u32); }
+        Ok(())
+    }
+}
+
+impl Config {
+    pub fn connect_timeout(&mut self, d: Duration) { self.settings.connect = nanos(d); }
+    pub fn get_connect_timeout(&self) -> Option<Duration> { self.settings.deadline() }
+    pub fn tcp_user_timeout(&mut self, d: Duration) { self.settings.user = nanos(d); }
+    pub fn get_tcp_user_timeout(&self) -> Option<Duration> { duration(self.settings.user) }
+    pub fn keepalives(&mut self, yes: bool) { self.settings.enabled = yes; }
+    pub fn get_keepalives(&self) -> bool { self.settings.enabled }
+    pub fn keepalives_idle(&mut self, d: Duration) { self.settings.idle = nanos(d); }
+    pub fn get_keepalives_idle(&self) -> Duration { Duration::from_nanos(self.settings.idle) }
+    pub fn keepalives_interval(&mut self, d: Duration) { self.settings.interval = nanos(d); }
+    pub fn get_keepalives_interval(&self) -> Option<Duration> { duration(self.settings.interval) }
+    pub fn keepalives_retries(&mut self, n: u32) { self.settings.retries = n as u64; }
+    pub fn get_keepalives_retries(&self) -> Option<u32> {
+        if self.settings.retries == UNSET { None } else { Some(self.settings.retries as u32) }
+    }
+
+    pub fn target_session_attrs(&mut self, target: TargetSessionAttrs) { self.target = target; }
+    pub fn get_target_session_attrs(&self) -> TargetSessionAttrs { self.target }
+
+    fn connection_option<const N: usize>(&mut self, s: &[u8; N], a: usize, b: usize, value: &Name) -> bool {
+        if key(s, a, b, b"load_balance_hosts") {
+            self.balance = if key(&value.bytes, 0, value.len, b"random") { LoadBalanceHosts::Random }
+                else if key(&value.bytes, 0, value.len, b"disable") { LoadBalanceHosts::Disable }
+                else { return false; };
+            return true;
+        }
+        if key(s, a, b, b"sslmode") {
+            self.ssl = if key(&value.bytes, 0, value.len, b"require") { SslMode::Require }
+                else if key(&value.bytes, 0, value.len, b"prefer") { SslMode::Prefer }
+                else if key(&value.bytes, 0, value.len, b"disable") { SslMode::Disable }
+                else { return false; };
+            return true;
+        }
+        if key(s, a, b, b"sslnegotiation") {
+            self.negotiation = if key(&value.bytes, 0, value.len, b"postgres") { SslNegotiation::Postgres }
+                else if key(&value.bytes, 0, value.len, b"direct") { SslNegotiation::Direct }
+                else { return false; };
+            return true;
+        }
+        if key(s, a, b, b"channel_binding") {
+            self.binding = if key(&value.bytes, 0, value.len, b"require") { ChannelBinding::Require }
+                else if key(&value.bytes, 0, value.len, b"prefer") { ChannelBinding::Prefer }
+                else if key(&value.bytes, 0, value.len, b"disable") { ChannelBinding::Disable }
+                else { return false; };
+            return true;
+        }
+        if key(s, a, b, b"target_session_attrs") {
+            self.target = if key(&value.bytes, 0, value.len, b"any") { TargetSessionAttrs::Any }
+                else if key(&value.bytes, 0, value.len, b"read-write") { TargetSessionAttrs::ReadWrite }
+                else if key(&value.bytes, 0, value.len, b"read-only") { TargetSessionAttrs::ReadOnly }
+                else { return false; };
+            return true;
+        }
+        let enabled = key(s, a, b, b"keepalives");
+        let retries = key(s, a, b, b"keepalives_retries");
+        let connect = key(s, a, b, b"connect_timeout");
+        let user = key(s, a, b, b"tcp_user_timeout");
+        let idle = key(s, a, b, b"keepalives_idle");
+        if !enabled && !retries && !connect && !user && !idle && !key(s, a, b, b"keepalives_interval") {
+            return false;
+        }
+        if value.len == 0 { return false; }
+        let negative = value.bytes[0] == b'-';
+        if negative && (enabled || retries) { return false; }
+        let mut i = if negative || value.bytes[0] == b'+' { 1usize } else { 0usize };
+        if i == value.len { return false; }
+        let limit = if enabled { UNSET } else if retries { 4294967295u64 }
+            else if negative { 9223372036854775808u64 } else { 9223372036854775807u64 };
+        let mut n = 0u64;
+        while i < value.len {
+            let byte = value.bytes[i];
+            if byte < 48 || byte > 57 { return false; }
+            let digit = (byte - 48) as u64;
+            if n > (limit - digit) / 10 { return false; }
+            n = n * 10 + digit;
+            i += 1;
+        }
+        if enabled { self.keepalives(n != 0); }
+        else if retries { self.keepalives_retries(n as u32); }
+        else if !negative && n > 0 {
+            if connect { self.connect_timeout(Duration::from_secs(n)); }
+            else if user { self.tcp_user_timeout(Duration::from_millis(n)); }
+            else if idle { self.keepalives_idle(Duration::from_secs(n)); }
+            else { self.keepalives_interval(Duration::from_secs(n)); }
+        }
+        true
+    }
 }

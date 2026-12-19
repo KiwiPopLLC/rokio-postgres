@@ -1,0 +1,5 @@
+core ../rokio/bootstrap/core/lib.rt
+os ../rokio/bootstrap/os/lib.rt core
+rokio ../rokio/src/lib.rt core os
+rokio_postgres src/lib.rt core os rokio
+app tests/driver.rt core os rokio rokio_postgres

@@ -1,13 +1,15 @@
 //! PostgreSQL binary parameter types. Type codes are PostgreSQL OIDs.
+pub use crate::catalog::{Type, Kind, Oid};
+// Raw OIDs for the codecs below.
+pub use crate::catalog::{
+    BIT, BIT_ARRAY, BOOL, BOOL_ARRAY, BOX, BOX_ARRAY, BPCHAR, BPCHAR_ARRAY, BYTEA,
+    BYTEA_ARRAY, CHAR, CHAR_ARRAY, CIDR, CIDR_ARRAY, FLOAT4, FLOAT4_ARRAY, FLOAT8, FLOAT8_ARRAY, INET,
+    INET_ARRAY, INT2, INT2_ARRAY, INT4, INT4_ARRAY, INT8, INT8_ARRAY, JSON, JSONB, MACADDR,
+    MACADDR_ARRAY, NAME, NAME_ARRAY, OID, OID_ARRAY, PATH, PATH_ARRAY, POINT, POINT_ARRAY,
+    TEXT, TEXT_ARRAY, TIMESTAMP, TIMESTAMPTZ, TIMESTAMPTZ_ARRAY, TIMESTAMP_ARRAY, UNKNOWN,
+    UUID, UUID_ARRAY, VARBIT, VARBIT_ARRAY, VARCHAR, VARCHAR_ARRAY,
+};
 use crate::Error;
-
-pub const BOOL: u32 = 16;
-pub const BYTEA: u32 = 17;
-pub const INT8: u32 = 20;
-pub const INT2: u32 = 21;
-pub const INT4: u32 = 23;
-pub const TEXT: u32 = 25;
-pub const VARCHAR: u32 = 1043;
 
 pub trait ToSql {
     fn to_sql(&self, params: &mut Params) -> Result<(), Error>;
@@ -15,6 +17,9 @@ pub trait ToSql {
 
 impl ToSql for bool {
     fn to_sql(&self, p: &mut Params) -> Result<(), Error> { p.boolean(*self) }
+}
+impl ToSql for i8 {
+    fn to_sql(&self, p: &mut Params) -> Result<(), Error> { p.number(CHAR, 1, *self as i64) }
 }
 impl ToSql for i16 {
     fn to_sql(&self, p: &mut Params) -> Result<(), Error> { p.int2(*self) }
@@ -26,10 +31,16 @@ impl ToSql for i64 {
     fn to_sql(&self, p: &mut Params) -> Result<(), Error> { p.int8(*self) }
 }
 
+// A typed array records the offset of its member OID in the Bind payload.
+// Opaque raw inputs never grant permission to rewrite their contents.
+#[derive(Copy, Drop)]
+pub(crate) enum Binding { Exact, Null, Array(usize) }
+
 /// The type vector goes into Parse. The length-prefixed values go into Bind.
 /// Appends fail before modifying either side of the packet.
 #[derive(Drop)]
 pub struct Params {
+    pub(crate) bindings: [Binding; 16],
     pub(crate) types: [u32; 16],
     pub(crate) bytes: [u8; 2048],
     pub(crate) used: usize,
@@ -38,7 +49,7 @@ pub struct Params {
 
 impl Params {
     pub fn new() -> Params {
-        Params { types: [0u32; 16], bytes: [0u8; 2048], used: 0, count: 0 }
+        Params { bindings: [Binding::Exact; 16], types: [0u32; 16], bytes: [0u8; 2048], used: 0, count: 0 }
     }
 
     pub fn len(&self) -> usize { self.count }
@@ -55,6 +66,7 @@ impl Params {
         }
         let i = self.used;
         self.types[self.count] = oid;
+        self.bindings[self.count] = if null { Binding::Null } else { Binding::Exact };
         self.count += 1;
         self.used += 4 + size;
         if null {
@@ -126,19 +138,448 @@ impl Params {
     }
 }
 
+pub(crate) fn text_type(oid: u32) -> bool {
+    oid == TEXT || oid == VARCHAR || oid == BPCHAR || oid == NAME || oid == UNKNOWN
+}
+
+pub(crate) fn text_element(oid: u32) -> u32 {
+    match oid { 1009 => TEXT, 1015 => VARCHAR, 1014 => BPCHAR, 1003 => NAME, _ => 0 }
+}
+
 pub trait FromSql {
+    fn accepts(oid: u32) -> bool { true }
     fn from_sql(row: &crate::Row, column: usize) -> Result<Self, Error>;
 }
 
 impl FromSql for bool {
+    fn accepts(oid: u32) -> bool { oid == BOOL }
     fn from_sql(row: &crate::Row, column: usize) -> Result<bool, Error> { row.boolean(column) }
 }
+impl FromSql for i8 {
+    fn accepts(oid: u32) -> bool { oid == CHAR }
+    fn from_sql(row: &crate::Row, column: usize) -> Result<i8, Error> {
+        match row.number(column, CHAR, 1) { Ok(n) => Ok(n as i8), Err(e) => Err(e) }
+    }
+}
 impl FromSql for i16 {
+    fn accepts(oid: u32) -> bool { oid == INT2 }
     fn from_sql(row: &crate::Row, column: usize) -> Result<i16, Error> { row.int2(column) }
 }
 impl FromSql for i32 {
+    fn accepts(oid: u32) -> bool { oid == INT4 }
     fn from_sql(row: &crate::Row, column: usize) -> Result<i32, Error> { row.int4(column) }
 }
 impl FromSql for i64 {
+    fn accepts(oid: u32) -> bool { oid == INT8 }
     fn from_sql(row: &crate::Row, column: usize) -> Result<i64, Error> { row.int8(column) }
 }
+
+impl ToSql for u32 {
+    fn to_sql(&self, params: &mut Params) -> Result<(), Error> {
+        params.number(OID, 4, *self as i64)
+    }
+}
+
+impl FromSql for u32 {
+    fn accepts(oid: u32) -> bool { oid == OID }
+    fn from_sql(row: &crate::Row, column: usize) -> Result<u32, Error> {
+        match row.number(column, OID, 4) {
+            Ok(bits) => Ok(bits as u32),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl ToSql for f32 {
+    fn to_sql(&self, params: &mut Params) -> Result<(), Error> {
+        params.number(FLOAT4, 4, self.to_bits() as i64)
+    }
+}
+
+impl FromSql for f32 {
+    fn accepts(oid: u32) -> bool { oid == FLOAT4 }
+    fn from_sql(row: &crate::Row, column: usize) -> Result<f32, Error> {
+        match row.number(column, FLOAT4, 4) {
+            Ok(bits) => Ok(f32::from_bits(bits as u32)),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl ToSql for f64 {
+    fn to_sql(&self, params: &mut Params) -> Result<(), Error> {
+        params.number(FLOAT8, 8, self.to_bits() as i64)
+    }
+}
+
+impl FromSql for f64 {
+    fn accepts(oid: u32) -> bool { oid == FLOAT8 }
+    fn from_sql(row: &crate::Row, column: usize) -> Result<f64, Error> {
+        match row.number(column, FLOAT8, 8) {
+            Ok(bits) => Ok(f64::from_bits(bits as u64)),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl<T: FromSql> FromSql for core::Option<T> {
+    fn accepts(oid: u32) -> bool { T::accepts(oid) }
+    fn from_sql(row: &crate::Row, column: usize) -> Result<Self, Error> {
+        match row.is_null(column) {
+            Ok(true) => Ok(core::Option::None),
+            Ok(false) => match T::from_sql(row, column) {
+                Ok(value) => Ok(core::Option::Some(value)),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// OID used when there is no value to encode.
+pub trait SqlType { fn oid() -> u32; }
+impl SqlType for bool { fn oid() -> u32 { BOOL } }
+impl SqlType for i8 { fn oid() -> u32 { CHAR } }
+impl SqlType for i16 { fn oid() -> u32 { INT2 } }
+impl SqlType for i32 { fn oid() -> u32 { INT4 } }
+impl SqlType for i64 { fn oid() -> u32 { INT8 } }
+impl SqlType for u32 { fn oid() -> u32 { OID } }
+impl SqlType for f32 { fn oid() -> u32 { FLOAT4 } }
+impl SqlType for f64 { fn oid() -> u32 { FLOAT8 } }
+
+impl<T: ToSql + SqlType> ToSql for core::Option<T> {
+    fn to_sql(&self, params: &mut Params) -> Result<(), Error> {
+        match self {
+            core::Option::Some(v) => v.to_sql(params),
+            core::Option::None => params.null(T::oid()),
+        }
+    }
+}
+
+impl Params {
+    // Stage a complete one-dimensional array before committing its Bind slot.
+    fn array<T: ToSql, const N: usize>(&mut self, values: &[T; N], oid: u32, element: u32)
+        -> Result<(), Error> {
+        if N > 506 { return Err(Error::Capacity(self.count)); }
+        let mut data = [0u8; 2044];
+        data[3] = 1;
+        data[11] = element as u8;
+        data[10] = (element >> 8) as u8;
+        data[15] = (N % 256) as u8;
+        data[14] = (N / 256) as u8;
+        data[19] = 1;
+        let mut used = 20usize;
+        let mut scalar = Params::new();
+        let mut i = 0usize;
+        while i < N {
+            scalar.clear();
+            if let Err(e) = scalar.push(&values[i]) { return Err(e); }
+            if scalar.used > 2044 - used { return Err(Error::Capacity(self.count)); }
+            if scalar.bytes[0] == 255 { data[7] = 1; }
+            let mut j = 0usize;
+            while j < scalar.used { data[used + j] = scalar.bytes[j]; j += 1; }
+            used += scalar.used;
+            i += 1;
+        }
+        let member = self.used + 4 + 8;
+        if let Err(e) = self.raw(oid, &data, used) { return Err(e); }
+        self.bindings[self.count - 1] = Binding::Array(member);
+        Ok(())
+    }
+}
+
+macro_rules! array_sql {
+    ($ty:ty, $zero:expr, $oid:expr, $element:expr) => {
+        impl<const N: usize> SqlType for [$ty; N] {
+            fn oid() -> u32 { $oid }
+        }
+        impl<const N: usize> ToSql for [$ty; N] {
+            fn to_sql(&self, params: &mut Params) -> Result<(), Error> {
+                params.array(self, $oid, $element)
+            }
+        }
+        impl<const N: usize> SqlType for [core::Option<$ty>; N] {
+            fn oid() -> u32 { $oid }
+        }
+        impl<const N: usize> ToSql for [core::Option<$ty>; N] {
+            fn to_sql(&self, params: &mut Params) -> Result<(), Error> {
+                params.array(self, $oid, $element)
+            }
+        }
+        impl<const N: usize> FromSql for [$ty; N] {
+            fn accepts(oid: u32) -> bool { oid == $oid || compatible_member($oid, oid) != 0 }
+            fn from_sql(row: &crate::Row, column: usize) -> Result<Self, Error> {
+                let mut values = [$zero; N];
+                match row.array(column, $oid, $element, &mut values) {
+                    Ok(()) => Ok(values),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+    };
+}
+
+array_sql!(i32, 0i32, INT4_ARRAY, INT4);
+array_sql!(i8, 0i8, CHAR_ARRAY, CHAR);
+array_sql!(i16, 0i16, INT2_ARRAY, INT2);
+array_sql!(i64, 0i64, INT8_ARRAY, INT8);
+array_sql!(u32, 0u32, OID_ARRAY, OID);
+array_sql!(bool, false, BOOL_ARRAY, BOOL);
+array_sql!(f32, 0.0f32, FLOAT4_ARRAY, FLOAT4);
+array_sql!(f64, 0.0f64, FLOAT8_ARRAY, FLOAT8);
+
+// Byte-backed scalars keep SQL type identity even for empty values.
+// Text uses the connection encoding. PostgreSQL validates input on Bind.
+macro_rules! variable_sql {
+    ($name:ident, $oid:expr, $array:expr, $nullable:ident) => {
+        #[derive(Copy, Drop)]
+        pub struct $name<const B: usize> { bytes: [u8; B], len: usize }
+
+        impl<const B: usize> $name<B> {
+            pub fn new<const M: usize>(data: &[u8; M]) -> Result<Self, Error> {
+                if M > B { return Err(Error::Capacity(B)); }
+                let mut bytes = [0u8; B];
+                let mut i = 0usize;
+                while i < M { bytes[i] = data[i]; i += 1; }
+                Ok($name { bytes, len: M })
+            }
+            pub fn len(&self) -> usize { self.len }
+            pub fn is_empty(&self) -> bool { self.len == 0 }
+            pub fn bytes(&self) -> &[u8; B] { &self.bytes }
+        }
+
+        impl<const B: usize> SqlType for $name<B> {
+            fn oid() -> u32 { $oid }
+        }
+        impl<const B: usize> ToSql for $name<B> {
+            fn to_sql(&self, params: &mut Params) -> Result<(), Error> {
+                params.raw($oid, &self.bytes, self.len)
+            }
+        }
+        impl<const B: usize> FromSql for $name<B> {
+            fn accepts(oid: u32) -> bool { oid == $oid || ($oid == TEXT && text_type(oid)) }
+            fn from_sql(row: &crate::Row, column: usize) -> Result<Self, Error> {
+                let oid = match row.column_type(column) { Ok(v) => v, Err(e) => return Err(e) };
+                if !Self::accepts(oid) {
+                    return Err(Error::WrongType(oid));
+                }
+                let mut bytes = [0u8; B];
+                match row.bytes(column, &mut bytes) {
+                    Ok(len) => Ok($name { bytes, len }), Err(e) => Err(e),
+                }
+            }
+        }
+        impl<const B: usize, const N: usize> SqlType for [$name<B>; N] {
+            fn oid() -> u32 { $array }
+        }
+        impl<const B: usize, const N: usize> ToSql for [$name<B>; N] {
+            fn to_sql(&self, params: &mut Params) -> Result<(), Error> {
+                params.array(self, $array, $oid)
+            }
+        }
+        impl<const B: usize, const N: usize> ToSql for [core::Option<$name<B>>; N] {
+            fn to_sql(&self, params: &mut Params) -> Result<(), Error> {
+                params.array(self, $array, $oid)
+            }
+        }
+        impl<const B: usize, const N: usize> FromSql for [$name<B>; N] {
+            fn accepts(oid: u32) -> bool {
+                oid == $array || ($array == TEXT_ARRAY && text_element(oid) != 0)
+            }
+            fn from_sql(row: &crate::Row, column: usize) -> Result<Self, Error> {
+                let mut values = [$name { bytes: [0u8; B], len: 0 }; N];
+                match row.array(column, $array, $oid, &mut values) {
+                    Ok(()) => Ok(values), Err(e) => Err(e),
+                }
+            }
+        }
+        impl crate::Row {
+            pub fn $nullable<const B: usize, const N: usize>(&self, column: usize,
+                values: &mut [core::Option<$name<B>>; N]) -> Result<(), Error> {
+                self.array(column, $array, $oid, values)
+            }
+        }
+    };
+}
+variable_sql!(Text, TEXT, TEXT_ARRAY, nullable_text_array);
+variable_sql!(Bytea, BYTEA, BYTEA_ARRAY, nullable_bytea_array);
+
+/// Network-order octets. INET prefixes are discarded on read, like std::net::IpAddr.
+pub use rokio::net::IpAddr;
+
+/// A host address with a retained network prefix.
+#[derive(Copy, Drop)]
+pub struct IpInet { addr: IpAddr, prefix: u8 }
+
+impl IpInet {
+    pub fn new(addr: IpAddr, prefix: u8) -> Result<Self, Error> {
+        let width = match addr { IpAddr::V4(_) => 32u8, IpAddr::V6(_) => 128u8 };
+        if prefix > width { return Err(Error::InvalidPrefix(prefix)); }
+        Ok(IpInet { addr, prefix })
+    }
+    pub fn address(&self) -> IpAddr { self.addr }
+    pub fn network_length(&self) -> u8 { self.prefix }
+
+    fn encode(&self, p: &mut Params, oid: u32) -> Result<(), Error> {
+        let mut bytes = [0u8; 20];
+        bytes[1] = self.prefix;
+        // postgres-protocol leaves the is_cidr byte zero for both OIDs.
+        let mut i = 0usize;
+        match &self.addr {
+            IpAddr::V4(addr) => {
+                bytes[0] = 2;
+                while i < 4 { bytes[4 + i] = addr[i]; i += 1; }
+            },
+            IpAddr::V6(addr) => {
+                bytes[0] = 3;
+                while i < 16 { bytes[4 + i] = addr[i]; i += 1; }
+            },
+        }
+        bytes[3] = i as u8;
+        p.raw(oid, &bytes, i + 4)
+    }
+}
+
+/// A network address. Construction rejects nonzero bits after the prefix.
+#[derive(Copy, Drop)]
+pub struct IpCidr { network: IpInet }
+
+fn host_bits<const N: usize>(addr: &[u8; N], prefix: u8) -> bool {
+    let mut bit = prefix as usize;
+    while bit < N * 8 {
+        if (addr[bit / 8] & (128u8 >> (bit % 8))) != 0 { return true; }
+        bit += 1;
+    }
+    false
+}
+
+impl IpCidr {
+    pub fn new(addr: IpAddr, prefix: u8) -> Result<Self, Error> {
+        let network = match IpInet::new(addr, prefix) { Ok(v) => v, Err(e) => return Err(e) };
+        let invalid = match &addr {
+            IpAddr::V4(bytes) => host_bits(bytes, prefix),
+            IpAddr::V6(bytes) => host_bits(bytes, prefix),
+        };
+        if invalid { return Err(Error::HostBitsSet); }
+        Ok(IpCidr { network })
+    }
+    pub fn first_address(&self) -> IpAddr { self.network.address() }
+    pub fn network_length(&self) -> u8 { self.network.network_length() }
+}
+
+impl SqlType for IpAddr { fn oid() -> u32 { INET } }
+impl ToSql for IpAddr {
+    fn to_sql(&self, p: &mut Params) -> Result<(), Error> {
+        let prefix = match self { IpAddr::V4(_) => 32u8, IpAddr::V6(_) => 128u8 };
+        IpInet { addr: *self, prefix }.encode(p, INET)
+    }
+}
+impl SqlType for IpInet { fn oid() -> u32 { INET } }
+impl ToSql for IpInet {
+    fn to_sql(&self, p: &mut Params) -> Result<(), Error> { self.encode(p, INET) }
+}
+impl SqlType for IpCidr { fn oid() -> u32 { CIDR } }
+impl ToSql for IpCidr {
+    fn to_sql(&self, p: &mut Params) -> Result<(), Error> { self.network.encode(p, CIDR) }
+}
+
+#[derive(Copy, Drop)]
+pub struct Uuid { bytes: [u8; 16] }
+
+impl Uuid {
+    pub fn from_bytes(bytes: [u8; 16]) -> Self { Uuid { bytes } }
+    pub fn as_bytes(&self) -> &[u8; 16] { &self.bytes }
+}
+
+impl SqlType for Uuid { fn oid() -> u32 { UUID } }
+impl ToSql for Uuid {
+    fn to_sql(&self, p: &mut Params) -> Result<(), Error> { p.raw(UUID, &self.bytes, 16) }
+}
+
+const PG_EPOCH_NANOS: i128 = 946684800000000000;
+const MIN_NANOS: i128 = PG_EPOCH_NANOS - 9223372036854775808i128 * 1000 - 999;
+const MAX_NANOS: i128 = PG_EPOCH_NANOS + 9223372036854775807i128 * 1000 + 999;
+
+pub(crate) fn timestamp_type(oid: u32) -> bool { oid == TIMESTAMP || oid == TIMESTAMPTZ }
+
+/// UTC time at PostgreSQL precision. Negative Unix times precede 1970.
+#[derive(Copy, Drop)]
+pub struct SystemTime { micros: i64 }
+
+impl SystemTime {
+    pub fn from_unix_nanos(nanos: i128) -> Result<Self, Error> {
+        // Bound the subtraction first. Values within 999 ns of either
+        // extreme truncate to that extreme, just as with Duration.
+        if nanos < MIN_NANOS || nanos > MAX_NANOS {
+            return Err(Error::TimestampOutOfRange);
+        }
+        let micros = (nanos - PG_EPOCH_NANOS) / 1000i128;
+        Ok(SystemTime { micros: micros as i64 })
+    }
+    pub fn unix_nanos(&self) -> i128 { self.micros as i128 * 1000i128 + PG_EPOCH_NANOS }
+}
+
+impl SqlType for SystemTime { fn oid() -> u32 { TIMESTAMPTZ } }
+impl ToSql for SystemTime {
+    fn to_sql(&self, p: &mut Params) -> Result<(), Error> { p.timestamptz(self) }
+}
+impl Params {
+    pub fn timestamp(&mut self, value: &SystemTime) -> Result<(), Error> {
+        self.number(TIMESTAMP, 8, value.micros)
+    }
+    pub fn timestamptz(&mut self, value: &SystemTime) -> Result<(), Error> {
+        self.number(TIMESTAMPTZ, 8, value.micros)
+    }
+}
+impl FromSql for SystemTime {
+    fn accepts(oid: u32) -> bool { timestamp_type(oid) }
+    fn from_sql(row: &crate::Row, column: usize) -> Result<Self, Error> {
+        let oid = match row.column_type(column) { Ok(v) => v, Err(e) => return Err(e) };
+        if !Self::accepts(oid) { return Err(Error::WrongType(oid)); }
+        match row.number(column, oid, 8) {
+            Ok(micros) => Ok(SystemTime { micros }),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+// The supported source and target member codecs share their wire layout.
+// Return zero for an incompatible pair.
+pub(crate) fn compatible_member(source: u32, target: u32) -> u32 {
+    if source == VARBIT_ARRAY && target == BIT_ARRAY { return BIT; }
+    if source == TEXT_ARRAY { return text_element(target); }
+    if source == TIMESTAMP_ARRAY || source == TIMESTAMPTZ_ARRAY {
+        if target == TIMESTAMP_ARRAY { return TIMESTAMP; }
+        if target == TIMESTAMPTZ_ARRAY { return TIMESTAMPTZ; }
+    }
+    0
+}
+
+array_sql!(IpInet, IpInet { addr: IpAddr::V4([0u8; 4]), prefix: 0 }, INET_ARRAY, INET);
+array_sql!(IpCidr, IpCidr { network: IpInet { addr: IpAddr::V4([0u8; 4]), prefix: 0 } }, CIDR_ARRAY, CIDR);
+array_sql!(IpAddr, IpAddr::V4([0u8; 4]), INET_ARRAY, INET);
+array_sql!(Uuid, Uuid::from_bytes([0u8; 16]), UUID_ARRAY, UUID);
+array_sql!(SystemTime, SystemTime { micros: 0 }, TIMESTAMPTZ_ARRAY, TIMESTAMPTZ);
+
+impl Params {
+    pub fn timestamp_array<const N: usize>(&mut self, values: &[SystemTime; N]) -> Result<(), Error> {
+        self.array(values, TIMESTAMP_ARRAY, TIMESTAMP)
+    }
+    pub fn nullable_timestamp_array<const N: usize>(&mut self, values: &[core::Option<SystemTime>; N])
+        -> Result<(), Error> {
+        self.array(values, TIMESTAMP_ARRAY, TIMESTAMP)
+    }
+}
+
+pub use crate::row::extended::{Point, Rect, LineString, MacAddress, BitVec};
+
+pub(crate) fn bit_type(oid: u32) -> bool { oid == BIT || oid == VARBIT }
+
+array_sql!(Point, Point::new(0.0, 0.0), POINT_ARRAY, POINT);
+array_sql!(Rect, Rect::new(Point::new(0.0, 0.0), Point::new(0.0, 0.0)), BOX_ARRAY, BOX);
+array_sql!(LineString, LineString::empty(), PATH_ARRAY, PATH);
+array_sql!(MacAddress, MacAddress::new([0u8; 6]), MACADDR_ARRAY, MACADDR);
+array_sql!(BitVec, BitVec::new(), VARBIT_ARRAY, VARBIT);
+
+mod metadata;
+pub use metadata::{TypeCatalog, CustomType, CustomKind, Field};

@@ -1,12 +1,19 @@
 use rokio_postgres::{Client, Error, Params, types};
 
 async fn reuse(client: &mut Client, other: &mut Client) -> u8 {
+    let check = columns(client).await;
+    if check != 0 { return check; }
     let stmt = match client.prepare(b"SELECT $1::int4 + 1 AS answer").await {
         Ok(s) => s, Err(_) => return 121,
     };
     if stmt.param_count() != 1 || stmt.params()[0] != types::INT4 || stmt.columns() != 1 {
         return 122;
     }
+    match stmt.param_type(0) {
+        core::Option::Some(t) => if t.oid() != types::Type::INT4.oid() { return 122; },
+        _ => return 122,
+    }
+    if let core::Option::Some(_) = stmt.param_type(1) { return 122; }
     let mut name = [0u8; 6];
     match stmt.column_name(0, &mut name) { Ok(6) => {} _ => return 123, }
     if name[0] != b'a' || name[5] != b'r' { return 124; }
@@ -60,4 +67,58 @@ pub fn run(port: u16) -> u8 {
         Ok(0) => {} Ok(n) => return n, _ => return 149,
     }
     match rokio::block_on(typed(&mut first)) { Ok(n) => n, _ => 150 }
+}
+
+fn title(c: rokio_postgres::Column<'_>) -> u32 {
+    let mut name = [0u8; 5];
+    match c.name(&mut name) { Ok(5) => if name[0] != 116 || name[4] != 101 { return 0; }, _ => return 0 }
+    if c.type_() != 1043 || c.type_modifier() != 11 { return 0; }
+    match c.builtin_type() {
+        core::Option::Some(t) => if t.oid() != types::Type::VARCHAR.oid() { return 0; },
+        _ => return 0,
+    }
+    match c.column_id() { core::Option::Some(2) => {}, _ => return 0 }
+    match c.table_oid() { core::Option::Some(oid) => oid, _ => 0 }
+}
+
+async fn columns(client: &mut Client) -> u8 {
+    if let Err(_) = client.batch_execute(b"CREATE TEMP TABLE cols(id int, label varchar(7)); INSERT INTO cols VALUES (1, 'one')").await {
+        return 150;
+    }
+    // A session-local composite has a real OID but no built-in descriptor.
+    let custom = match client.prepare(b"SELECT $1::pg_temp.cols").await {
+        Ok(s) => s, _ => return 176,
+    };
+    if custom.param_count() != 1 || custom.params()[0] == 0 { return 177; }
+    if let core::Option::Some(_) = custom.param_type(0) { return 178; }
+    let composite = match custom.column(0) { Ok(c) => c, _ => return 179 };
+    if composite.type_() != custom.params()[0] { return 180; }
+    if let core::Option::Some(_) = composite.builtin_type() { return 181; }
+    if let Err(_) = client.close_statement(custom).await { return 182; }
+    let stmt = match client.prepare(b"SELECT label AS title, id+1 AS next, ctid FROM cols").await {
+        Ok(s) => s, _ => return 151,
+    };
+    let oid = match stmt.column(0) { Ok(c) => title(c), _ => return 152 };
+    if oid == 0 { return 153; }
+    match stmt.column(3) { Err(Error::Column(3)) => {}, _ => return 154 }
+    let params = Params::new();
+    let rows = match client.query(&stmt, &params).await { Ok(v) => v, _ => return 155 };
+    match rows.column(0) { Ok(c) => if title(c) != oid { return 156; }, _ => return 157 }
+    let row = match rows.get(0) { Ok(v) => v, _ => return 158 };
+    match row.column(0) { Ok(c) => if title(c) != oid { return 159; }, _ => return 160 }
+    let exp = match row.column(1) { Ok(v) => v, _ => return 161 };
+    if let core::Option::Some(_) = exp.table_oid() { return 162; }
+    if let core::Option::Some(_) = exp.column_id() { return 163; }
+    if exp.type_() != 23 || exp.type_modifier() != -1 { return 164; }
+    let system = match row.column(2) { Ok(v) => v, _ => return 165 };
+    match system.column_id() { core::Option::Some(-1) => {}, _ => return 166 }
+    let mut cols = row.columns();
+    if cols.len() != 3 { return 169; }
+    match cols.next_back() { core::Option::Some(c) => if c.type_() != 27 { return 170; }, _ => return 171 }
+    match cols.next() { core::Option::Some(c) => if title(c) != oid { return 172; }, _ => return 173 }
+    match cols.next() { core::Option::Some(c) => if c.type_() != 23 { return 174; }, _ => return 175 }
+    if !cols.is_empty() { return 176; }
+    if let core::Option::Some(_) = cols.next_back() { return 177; }
+    if system.type_() != 27 { return 167; }
+    match client.close_statement(stmt).await { Ok(()) => 0, _ => 168 }
 }

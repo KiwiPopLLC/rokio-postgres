@@ -1,0 +1,396 @@
+//! Share one session between independently polled request futures.
+//! The request FIFO owns encoded packets. Only Connection touches the socket.
+mod stream;
+pub use stream::RowStream;
+use crate::{Statement, Config, CancelToken, Error, Params, Rows, Row, MaybeRow, AsyncMessage};
+use crate::wire::{Decoder, Packet};
+use core::{Wait, Option, mem};
+use core::Option::{Some, None};
+use rokio::sync::{mpsc, oneshot};
+use rokio::sync::mpsc::error::{SendError, RecvError};
+
+#[derive(Drop)]
+enum Reply {
+    Prepare(u32, oneshot::Sender<'static, Result<Statement, Error>>),
+    Rows(Response),
+    Stream(stream::Output),
+}
+
+#[derive(Drop)]
+struct Response {
+    mode: Mode,
+    tx: oneshot::Sender<'static, Result<Rows, Error>>,
+}
+
+#[derive(Drop)]
+struct Request { packet: Packet, reply: Reply }
+
+#[derive(Drop)]
+pub struct Client { requests: mpsc::UnboundedSender<Request>, token: CancelToken }
+
+#[derive(Drop)]
+pub struct Connection {
+    db: crate::Client,
+    requests: mpsc::UnboundedReceiver<Request>,
+    replies: [Option<Reply>; 16],
+    head: usize,
+    count: usize,
+    writing: bool,
+    sent: usize,
+    closing: bool,
+    done: bool,
+}
+
+#[derive(Drop)]
+enum Mode { Query, Execute(bool), Prepared, Batch, Close }
+
+pub trait ToStatement {
+    fn encode(&self, client: &Client, params: &Params) -> Result<Packet, Error>;
+}
+
+impl<const N: usize> ToStatement for [u8; N] {
+    fn encode(&self, client: &Client, params: &Params) -> Result<Packet, Error> {
+        Packet::query(self, params)
+    }
+}
+
+impl ToStatement for Statement {
+    fn encode(&self, client: &Client, params: &Params) -> Result<Packet, Error> {
+        if !client.owns(self) { return Err(Error::WrongConnection); }
+        if let Err(e) = crate::statement::validate_types(params, &self.params, self.count) { return Err(e); }
+        Ok(Packet::prepared(self.id, params, &self.params))
+    }
+}
+
+pub async fn connect(config: &Config) -> Result<(Client, Connection), Error> {
+    match config.connect().await { Ok(db) => db.into_driver(), Err(e) => Err(e) }
+}
+
+impl crate::Client {
+    /// Transfer a synchronized connection, including any buffered input.
+    pub fn into_driver(self) -> Result<(Client, Connection), Error> {
+        if !self.ready || self.depth != 0 { return Err(Error::NotReady); }
+        let (tx, rx) = match mpsc::unbounded_channel::<Request>() {
+            Ok(pair) => pair, Err(e) => return Err(Error::Io(e)),
+        };
+        let client = Client { requests: tx, token: self.cancel_token() };
+        Ok((client, Connection { db: self, requests: rx, replies: [None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None],
+            head: 0, count: 0, writing: false, sent: 0, closing: false, done: false }))
+    }
+}
+
+impl Client {
+    pub fn clone(&self) -> Client {
+        Client { requests: self.requests.clone(), token: self.cancel_token() }
+    }
+    pub fn is_closed(&self) -> bool { self.requests.is_closed() }
+    pub fn cancel_token(&self) -> CancelToken {
+        CancelToken { address: self.token.address, backend: self.token.backend, key: self.token.key }
+    }
+
+    fn owns(&self, stmt: &Statement) -> bool {
+        self.token.backend != 0 && self.token.backend == stmt.backend &&
+            self.token.key == stmt.key && self.token.address.same(&stmt.address)
+    }
+
+    fn enqueue(&self, packet: Packet, reply: Reply) -> Result<(), Error> {
+        match self.requests.send(Request { packet, reply }) {
+            Ok(()) => Ok(()),
+            Err(SendError::Closed(_)) => Err(Error::NotReady),
+            Err(SendError::Io(_, e)) => Err(Error::Io(e)),
+            Err(SendError::Capacity(_)) => Err(Error::Io(-75)),
+        }
+    }
+
+    async fn send(&self, packet: Packet, mode: Mode) -> Result<Rows, Error> {
+        let (tx, rx) = match oneshot::owned_channel::<Result<Rows, Error>>() {
+            Ok(pair) => pair, Err(e) => return Err(Error::Io(e)),
+        };
+        if let Err(e) = self.enqueue(packet, Reply::Rows(Response { mode, tx })) { return Err(e); }
+        match rx.await { Ok(r) => r, Err(_) => Err(Error::NotReady) }
+    }
+
+    pub async fn prepare<const N: usize>(&self, sql: &[u8; N]) -> Result<Statement, Error> {
+        self.prepare_typed(sql, &[0u32; 0]).await
+    }
+
+    pub async fn prepare_typed<const N: usize, const T: usize>(&self, sql: &[u8; N], types: &[u32; T])
+        -> Result<Statement, Error> {
+        if self.token.backend == 0 { return Err(Error::WrongConnection); }
+        let packet = match Packet::prepare(sql, types, 1) { Ok(p) => p, Err(e) => return Err(e) };
+        let (tx, rx) = match oneshot::owned_channel::<Result<Statement, Error>>() {
+            Ok(pair) => pair, Err(e) => return Err(Error::Io(e)),
+        };
+        if let Err(e) = self.enqueue(packet, Reply::Prepare(0, tx)) { return Err(e); }
+        match rx.await { Ok(r) => r, Err(_) => Err(Error::NotReady) }
+    }
+
+    pub async fn close_statement(&self, stmt: Statement) -> Result<(), Error> {
+        if !self.owns(&stmt) { return Err(Error::WrongConnection); }
+        match self.send(Packet::close(stmt.id), Mode::Close).await { Ok(_) => Ok(()), Err(e) => Err(e) }
+    }
+
+    pub async fn query<S: ToStatement>(&self, sql: &S, params: &Params) -> Result<Rows, Error> {
+        let packet = match sql.encode(self, params) { Ok(p) => p, Err(e) => return Err(e) };
+        let mode = if packet.bytes[0] == b'B' { Mode::Prepared } else { Mode::Query };
+        self.send(packet, mode).await
+    }
+
+    pub async fn query_one<S: ToStatement>(&self, sql: &S, params: &Params) -> Result<Row, Error> {
+        match self.query(sql, params).await { Ok(r) => r.one(), Err(e) => Err(e) }
+    }
+
+    pub async fn query_opt<S: ToStatement>(&self, sql: &S, params: &Params) -> Result<MaybeRow, Error> {
+        match self.query(sql, params).await { Ok(r) => r.optional(), Err(e) => Err(e) }
+    }
+
+    pub async fn execute<S: ToStatement>(&self, sql: &S, params: &Params) -> Result<u64, Error> {
+        self.execute_raw(sql, params).await
+    }
+
+    pub async fn execute_raw<S: ToStatement>(&self, sql: &S, params: &Params) -> Result<u64, Error> {
+        let packet = match sql.encode(self, params) { Ok(p) => p, Err(e) => return Err(e) };
+        let mode = Mode::Execute(packet.bytes[0] == b'B');
+        match self.send(packet, mode).await { Ok(r) => Ok(r.rows_affected()), Err(e) => Err(e) }
+    }
+
+    pub async fn query_scalar<S: ToStatement>(&self, sql: &S, params: &Params)
+        -> Result<crate::ScalarRows, Error> {
+        match self.query(sql, params).await {
+            Ok(rows) => crate::ScalarRows::new(rows),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn query_one_scalar<T: crate::types::FromSql, S: ToStatement>(&self, sql: &S, params: &Params)
+        -> Result<T, Error> {
+        match self.query(sql, params).await { Ok(r) => r.one_scalar(), Err(e) => Err(e) }
+    }
+
+    pub async fn query_opt_scalar<T: crate::types::FromSql, S: ToStatement>(&self, sql: &S, params: &Params)
+        -> Result<crate::MaybeScalar<T>, Error> {
+        match self.query(sql, params).await { Ok(r) => r.optional_scalar(), Err(e) => Err(e) }
+    }
+
+    pub async fn query_typed<const N: usize>(&self, sql: &[u8; N], params: &Params)
+        -> Result<Rows, Error> {
+        self.query(sql, params).await
+    }
+
+    pub async fn query_typed_one<const N: usize>(&self, sql: &[u8; N], params: &Params)
+        -> Result<Row, Error> {
+        self.query_one(sql, params).await
+    }
+
+    pub async fn query_typed_opt<const N: usize>(&self, sql: &[u8; N], params: &Params)
+        -> Result<MaybeRow, Error> {
+        self.query_opt(sql, params).await
+    }
+
+    pub async fn execute_typed<const N: usize>(&self, sql: &[u8; N], params: &Params)
+        -> Result<u64, Error> {
+        self.execute(sql, params).await
+    }
+
+    pub async fn check_connection(&self) -> Result<(), Error> {
+        match self.send(Packet::check_connection(), Mode::Batch).await { Ok(_) => Ok(()), Err(e) => Err(e) }
+    }
+
+    pub async fn batch_execute<const N: usize>(&self, sql: &[u8; N]) -> Result<(), Error> {
+        let packet = match Packet::simple(sql) { Ok(p) => p, Err(e) => return Err(e) };
+        match self.send(packet, Mode::Batch).await { Ok(_) => Ok(()), Err(e) => Err(e) }
+    }
+}
+
+impl Connection {
+    // One write or flush per poll, even when the peer never stops reading.
+    fn write(&mut self, cx: &mut Context<'_>) -> Result<(), Error> {
+        if !self.writing {
+            if self.count == 16 { return Ok(()); }
+            let request = match self.requests.poll_recv(cx) {
+                Poll::Pending => return Ok(()),
+                Poll::Ready(Err(RecvError::Disconnected)) => return Ok(()),
+                Poll::Ready(Err(RecvError::Io(e))) => return Err(Error::Io(e)),
+                Poll::Ready(Ok(r)) => r,
+            };
+            self.db.outbox = request.packet;
+            let reply = match request.reply {
+                Reply::Prepare(_, tx) => {
+                    if self.db.last_id == 4294967295 {
+                        let _ = tx.send(Err(Error::WrongConnection));
+                        cx.wake_by_ref();
+                        return Ok(());
+                    }
+                    self.db.last_id += 1;
+                    self.db.outbox.rename_prepared(self.db.last_id);
+                    Reply::Prepare(self.db.last_id, tx)
+                },
+                other => other,
+            };
+            self.replies[(self.head + self.count) % 16] = Some(reply);
+            self.count += 1;
+            self.sent = 0;
+            self.writing = true;
+        }
+        let left = self.db.outbox.used - self.sent;
+        if left == 0 {
+            match self.db.stream.poll_flush(cx) {
+                Poll::Pending => return Ok(()),
+                Poll::Ready(Err(e)) => return Err(Error::Io(e)),
+                Poll::Ready(Ok(())) => self.writing = false,
+            }
+        } else {
+            match self.db.stream.poll_write(cx, &self.db.outbox.bytes, self.sent, left) {
+                Poll::Pending => return Ok(()),
+                Poll::Ready(Err(e)) => return Err(Error::Io(e)),
+                Poll::Ready(Ok(n)) => {
+                    if n == 0 || n > left { return Err(Error::Io(-32)); }
+                    self.sent += n;
+                },
+            }
+        }
+        cx.wake_by_ref();
+        Ok(())
+    }
+
+    fn read(&mut self, cx: &mut Context<'_>) -> Result<(), Error> {
+        // Finish any fragmented asynchronous frame before changing modes.
+        if self.db.ready && !(self.db.decoder.is_waiting() && self.db.decoder.partial_len() != 0) {
+            if self.count == 0 {
+                self.db.decoder = Decoder::waiting();
+            } else {
+                self.db.ready = false;
+                self.db.decoder = match &self.replies[self.head] {
+                    Some(Reply::Stream(out)) => Decoder::driver_stream(out.prepared, out.typed),
+                    Some(Reply::Prepare(_, _)) => Decoder::prepare(),
+                    Some(Reply::Rows(reply)) => match &reply.mode {
+                        Mode::Batch => Decoder::simple(),
+                        Mode::Execute(prepared) => Decoder::execute(*prepared),
+                        Mode::Query => Decoder::query(),
+                        Mode::Prepared => Decoder::prepared(),
+                        Mode::Close => Decoder::close(),
+                    },
+                    None => return Err(Error::Protocol(0)),
+                };
+            }
+        }
+        if let Some(Reply::Stream(out)) = &mut self.replies[self.head] {
+            match out.ready(cx) { Ok(true) => {}, Ok(false) => return Ok(()), Err(e) => return Err(e) }
+        }
+        let result = match self.db.poll_response(cx, self.count > 1) {
+            Poll::Pending => return Ok(()),
+            Poll::Ready(Ok(true)) => {
+                if !self.db.decoder.is_waiting() {
+                    if let Some(Reply::Stream(out)) = &mut self.replies[self.head] {
+                        if let Err(e) = out.forward(&mut self.db.decoder) { return Err(e); }
+                    }
+                }
+                cx.wake_by_ref();
+                return Ok(());
+            },
+            Poll::Ready(Ok(false)) => self.db.decoder.finish_rows(),
+            Poll::Ready(Err(e)) => {
+                if !self.db.ready || self.count == 0 || self.db.decoder.is_waiting() { return Err(e); }
+                Err(e)
+            },
+        };
+        let reply = match mem::replace(&mut self.replies[self.head], None) {
+            Some(r) => r, None => return Err(Error::Protocol(0)),
+        };
+        self.head = (self.head + 1) % 16;
+        self.count -= 1;
+        // Dropping a query discards only its own reply, never the next one.
+        match reply {
+            Reply::Stream(out) => if let Err(e) = out.complete(result) { return Err(e); },
+            Reply::Rows(r) => { let _ = r.tx.send(result); },
+            Reply::Prepare(id, tx) => {
+                let stmt = match result {
+                    Err(e) => Err(e),
+                    Ok(columns) => Ok(Statement { id, backend: self.db.backend, key: self.db.key,
+                        address: self.db.address, columns, params: self.db.decoder.params,
+                        count: self.db.decoder.count }),
+                };
+                let _ = tx.send(stmt);
+            },
+        }
+        cx.wake_by_ref();
+        Ok(())
+    }
+
+    fn drive(&mut self, cx: &mut Context<'_>) -> Result<bool, Error> {
+        let mut write = Wait::Dormant;
+        let mut read = Wait::Dormant;
+        if self.count == 0 && !self.writing && self.requests.is_closed() && self.requests.is_empty() {
+            self.closing = true;
+            self.writing = true;
+            self.sent = 0;
+            self.db.outbox.used = 5;
+            self.db.outbox.bytes[0] = b'X';
+            self.db.outbox.bytes[1] = 0;
+            self.db.outbox.bytes[2] = 0;
+            self.db.outbox.bytes[3] = 0;
+            self.db.outbox.bytes[4] = 4;
+        }
+        if self.closing {
+            if let Err(e) = self.write(cx) { return Err(e); }
+            return Ok(self.writing);
+        }
+        if let Err(e) = self.write(&mut Context(&mut write)) { return Err(e); }
+        if let Err(e) = self.read(&mut Context(&mut read)) { return Err(e); }
+        *cx.0 = rokio::future::merge(&read, &write);
+        Ok(true)
+    }
+
+    pub fn next_message(&mut self) -> NextMessage<'_> { NextMessage { connection: self } }
+
+    pub fn poll_message(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<AsyncMessage, Error>>> {
+        if self.done { return Poll::Ready(None); }
+        self.db.set_notices(true);
+        let result = match self.db.try_message() {
+            Ok(m) => return Poll::Ready(Some(Ok(m))),
+            Err(Error::NoNotification) => self.drive(cx),
+            Err(e) => Err(e),
+        };
+        let terminal = match result {
+            Ok(true) => match self.db.try_message() {
+                Ok(m) => return Poll::Ready(Some(Ok(m))),
+                Err(Error::NoNotification) => return Poll::Pending,
+                Err(e) => Some(Err(e)),
+            },
+            Ok(false) => None,
+            Err(e) => Some(Err(e)),
+        };
+        self.done = true;
+        self.requests.close();
+        while let Ok(_) = self.requests.try_recv() {}
+        while self.count != 0 {
+            self.count -= 1;
+            self.replies[(self.head + self.count) % 16] = None;
+        }
+        Poll::Ready(terminal)
+    }
+}
+
+impl Future for Connection {
+    type Output = Result<(), Error>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.poll_message(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(None) => Poll::Ready(Ok(())),
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Err(e)),
+            Poll::Ready(Some(Ok(_))) => { cx.wake_by_ref(); Poll::Pending },
+        }
+    }
+    fn finish(pin self) {}
+}
+
+#[derive(Drop)]
+pub struct NextMessage<'a> { connection: &'a mut Connection }
+
+impl<'a> Future for NextMessage<'a> {
+    type Output = Option<Result<AsyncMessage, Error>>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.connection.poll_message(cx)
+    }
+    fn finish(pin self) {}
+}

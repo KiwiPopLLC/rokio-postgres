@@ -1,6 +1,8 @@
 //! Exclusive transaction guard. Commit and rollback consume the guard.
 use crate::{CancelToken, Portal, Client, Error, Params, Row, Rows, MaybeRow};
 use crate::{Exchange, Statement, ToStatement};
+use crate::portal::{BindParams, PortalLimit};
+use crate::statement::{PortalSource, validate_types};
 use crate::packet::{Packet, Savepoint};
 
 #[derive(Drop)]
@@ -10,6 +12,12 @@ pub struct Transaction<'a> {
 }
 
 impl<'a> Transaction<'a> {
+    pub fn client(&self) -> &Client { self.client }
+
+    pub fn as_db_error(&self) -> core::Option<&crate::error::DbError> {
+        self.client.as_db_error()
+    }
+
     pub(crate) fn new(client: &'a mut Client, depth: usize) -> Transaction<'a> {
         Transaction { client, depth }
     }
@@ -32,29 +40,63 @@ impl<'a> Transaction<'a> {
         crate::Pipeline::new(self.client, self.depth)
     }
 
-    pub fn cancel_token(&self) -> CancelToken { self.client.cancel_token() }
-
-    /// Bind a named statement once and fetch bounded pages within this transaction.
-    pub async fn bind(&mut self, statement: &Statement, params: &Params) -> Result<Portal, Error> {
-        if let Err(e) = statement.validate(params, self.client) { return Err(e); }
-        if self.client.last_id == 4294967295 { return Err(Error::WrongConnection); }
-        self.client.last_id += 1;
-        let id = self.client.last_id;
-        self.client.outbox = Packet::bind_portal(id, statement.id, params);
-        if let Err(e) = self.client.exchange(Exchange::BindPortal, self.depth).await { return Err(e); }
-        Ok(Portal { id, backend: self.client.backend, key: self.client.key, port: self.client.port })
+    pub async fn cancel_query(&self) -> Result<(), Error> {
+        let token = self.cancel_token();
+        token.cancel_query().await
     }
 
-    pub async fn query_portal(&mut self, portal: &Portal, max_rows: u32) -> Result<Rows, Error> {
-        if !self.client.owns(portal.backend, portal.key, portal.port) { return Err(Error::WrongConnection); }
+    pub async fn cancel_query_raw<S: rokio::io::AsyncRead + rokio::io::AsyncWrite + Drop>(&self, stream: S)
+        -> Result<(), Error> {
+        let token = self.cancel_token();
+        token.cancel_query_raw(stream).await
+    }
+
+    pub fn cancel_token(&self) -> CancelToken { self.client.cancel_token() }
+
+    pub async fn bind_raw<S: ToStatement, P: BindParams>(&mut self, statement: &S, values: &P)
+        -> Result<Portal, Error> {
+        let mut scratch = Params::new();
+        let params = match values.encode(&mut scratch) { Ok(p) => p, Err(e) => return Err(e) };
+        self.bind(statement, params).await
+    }
+
+    /// Bind a named portal. SQL bytes use a temporary unnamed statement
+    /// whose plan can be replaced once the portal has been bound.
+    pub async fn bind<S: ToStatement>(&mut self, statement: &S, params: &Params) -> Result<Portal, Error> {
+        if self.client.last_id == 4294967295 { return Err(Error::WrongConnection); }
+        let id = self.client.last_id + 1;
+        let packet = match statement.portal_source() {
+            Ok(PortalSource::Prepared(stmt)) => {
+                if let Err(e) = stmt.validate(params, self.client) { return Err(e); }
+                Packet::bind_portal(id, stmt.id, params, stmt.params())
+            }
+            Ok(PortalSource::Describe(request)) => {
+                self.client.outbox = request;
+                if let Err(e) = self.client.exchange(Exchange::Prepare, self.depth).await { return Err(e); }
+                let decoder = &self.client.decoder;
+                if let Err(e) = validate_types(params, &decoder.params, decoder.count) { return Err(e); }
+                Packet::bind_unnamed(id, params, &decoder.params)
+            }
+            Err(e) => return Err(e),
+        };
+        self.client.last_id = id;
+        self.client.outbox = packet;
+        if let Err(e) = self.client.exchange(Exchange::BindPortal, self.depth).await { return Err(e); }
+        Ok(Portal { id, backend: self.client.backend, key: self.client.key, address: self.client.address })
+    }
+
+    pub async fn query_portal<L: PortalLimit>(&mut self, portal: &Portal, max_rows: L) -> Result<Rows, Error> {
+        if !self.client.owns(portal.backend, portal.key, portal.address) { return Err(Error::WrongConnection); }
+        let max_rows = max_rows.rows();
         if max_rows > 64 { return Err(Error::Capacity(64)); }
         self.client.outbox = Packet::query_portal(portal.id, max_rows);
         self.client.exchange(Exchange::QueryPortal, self.depth).await
     }
 
-    pub async fn query_portal_raw(&mut self, portal: &Portal, max_rows: u32)
+    pub async fn query_portal_raw<L: PortalLimit>(&mut self, portal: &Portal, max_rows: L)
         -> Result<crate::RowStream<'_>, Error> {
-        if !self.client.owns(portal.backend, portal.key, portal.port) { return Err(Error::WrongConnection); }
+        if !self.client.owns(portal.backend, portal.key, portal.address) { return Err(Error::WrongConnection); }
+        let max_rows = max_rows.rows();
         if max_rows > 2147483647 { return Err(Error::Capacity(2147483647)); }
         self.client.outbox = Packet::query_portal(portal.id, max_rows);
         if let Err(e) = self.client.begin_rows(self.depth, true).await { return Err(e); }
@@ -62,7 +104,7 @@ impl<'a> Transaction<'a> {
     }
 
     pub async fn close_portal(&mut self, portal: Portal) -> Result<(), Error> {
-        if !self.client.owns(portal.backend, portal.key, portal.port) { return Err(Error::WrongConnection); }
+        if !self.client.owns(portal.backend, portal.key, portal.address) { return Err(Error::WrongConnection); }
         self.client.outbox = Packet::close_portal(portal.id);
         match self.client.exchange(Exchange::Close, self.depth).await {
             Ok(_) => Ok(()),
@@ -93,6 +135,11 @@ impl<'a> Transaction<'a> {
         Ok(self.client.decoder.messages.snapshot())
     }
 
+    pub async fn simple_query_raw<const N: usize>(&mut self, sql: &[u8; N])
+        -> Result<crate::SimpleQueryStream<'_>, Error> {
+        self.client.begin_simple(sql, self.depth).await
+    }
+
     /// Retain one row at a time until the stream is exhausted or finished.
     pub async fn query_raw<S: ToStatement>(&mut self, sql: &S, params: &Params)
         -> Result<crate::RowStream<'_>, Error> {
@@ -108,10 +155,7 @@ impl<'a> Transaction<'a> {
     }
 
     pub async fn execute_raw<S: ToStatement>(&mut self, sql: &S, params: &Params) -> Result<u64, Error> {
-        match self.query_raw(sql, params).await {
-            Ok(stream) => stream.finish().await,
-            Err(e) => Err(e),
-        }
+        self.execute(sql, params).await
     }
 
     pub async fn query_scalar<S: ToStatement>(&mut self, sql: &S, params: &Params)
@@ -124,17 +168,12 @@ impl<'a> Transaction<'a> {
 
     pub async fn query_one_scalar<T: crate::types::FromSql, S: ToStatement>(&mut self, sql: &S, params: &Params)
         -> Result<T, Error> {
-        let rows = match self.query_scalar(sql, params).await { Ok(r) => r, Err(e) => return Err(e) };
-        if rows.len() != 1 { return Err(Error::RowCount(rows.len())); }
-        rows.get(0)
+        match self.query(sql, params).await { Ok(r) => r.one_scalar(), Err(e) => Err(e) }
     }
 
     pub async fn query_opt_scalar<T: crate::types::FromSql, S: ToStatement>(&mut self, sql: &S, params: &Params)
         -> Result<crate::MaybeScalar<T>, Error> {
-        let rows = match self.query_scalar(sql, params).await { Ok(r) => r, Err(e) => return Err(e) };
-        if rows.is_empty() { return Ok(crate::MaybeScalar::None); }
-        if rows.len() != 1 { return Err(Error::RowCount(rows.len())); }
-        match rows.get(0) { Ok(value) => Ok(crate::MaybeScalar::Some(value)), Err(e) => Err(e) }
+        match self.query(sql, params).await { Ok(r) => r.optional_scalar(), Err(e) => Err(e) }
     }
 
     pub async fn query<S: ToStatement>(&mut self, sql: &S, params: &Params) -> Result<Rows, Error> {
@@ -152,7 +191,7 @@ impl<'a> Transaction<'a> {
     }
 
     pub async fn execute<S: ToStatement>(&mut self, sql: &S, params: &Params) -> Result<u64, Error> {
-        match self.query(sql, params).await { Ok(rows) => Ok(rows.rows_affected()), Err(e) => Err(e) }
+        self.client.execute_at(sql, params, self.depth).await
     }
 
     pub async fn batch_execute<const N: usize>(&mut self, sql: &[u8; N]) -> Result<(), Error> {
@@ -240,5 +279,14 @@ impl<'a> Transaction<'a> {
     pub async fn execute_typed<const N: usize>(&mut self, sql: &[u8; N], params: &Params)
         -> Result<u64, Error> {
         self.execute(sql, params).await
+    }
+}
+
+impl<'a> Transaction<'a> {
+    pub async fn describe_types(&mut self, stmt: &Statement) -> Result<crate::types::TypeCatalog, Error> {
+        self.client.describe_inner(stmt, self.depth).await
+    }
+    pub async fn resolve_type(&mut self, oid: u32) -> Result<crate::types::TypeCatalog, Error> {
+        self.client.resolve_inner(oid, self.depth).await
     }
 }

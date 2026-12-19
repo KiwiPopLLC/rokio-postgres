@@ -1,0 +1,53 @@
+//! Required PostgreSQL SSLRequest negotiation on an owned TCP socket.
+use rokio::io::AsyncReadExt;
+use rokio::net::TcpStream;
+use rokio_postgres::{Config, Client};
+pub use rokio_openssl::{SslConnector, SslStream};
+
+#[derive(Drop)]
+pub enum Error {
+    Io(isize),
+    Refused,
+    InvalidMode,
+    UnexpectedResponse(u8),
+    Tls(rokio_openssl::Error),
+    Postgres(rokio_postgres::Error),
+}
+
+pub async fn connect_tls<const N: usize>(mut socket: TcpStream, domain: &[u8; N], connector: &SslConnector)
+    -> Result<SslStream, Error> {
+    // Protocol length 8 and request code 80877103. Read exactly one
+    // byte so the TLS engine sees all subsequent bytes on the socket.
+    if let Err(e) = socket.write_all(b"\0\0\0\x08\x04\xd2\x16\x2f", 8).await { return Err(Error::Io(e)); }
+    let mut response = [0u8; 1];
+    if let Err(e) = socket.read_exact(&mut response).await { return Err(Error::Io(e)); }
+    if response[0] == b'N' { return Err(Error::Refused); }
+    if response[0] != b'S' { return Err(Error::UnexpectedResponse(response[0])); }
+    match connector.connect(domain, socket).await {
+        Ok(stream) => Ok(stream), Err(e) => Err(Error::Tls(e)),
+    }
+}
+
+pub async fn connect_raw<const N: usize>(config: &Config, socket: TcpStream, domain: &[u8; N],
+    connector: &SslConnector) -> Result<Client, Error> {
+    use rokio_postgres::config::{SslMode, SslNegotiation};
+    if let SslMode::Disable = config.get_ssl_mode() { return Err(Error::InvalidMode); }
+    let stream = match config.get_ssl_negotiation() {
+        SslNegotiation::Postgres => match connect_tls(socket, domain, connector).await {
+            Ok(v) => v, Err(e) => return Err(e),
+        },
+        SslNegotiation::Direct => {
+            if let SslMode::Prefer = config.get_ssl_mode() { return Err(Error::InvalidMode); }
+            match connector.connect_with_alpn(domain, socket, b"postgresql").await {
+                Ok(v) => v, Err(e) => return Err(Error::Tls(e)),
+            }
+        }
+    };
+    let mut endpoint = [0u8; 64];
+    let len = match stream.tls_server_end_point(&mut endpoint) {
+        Ok(n) => n, Err(e) => return Err(Error::Tls(e)),
+    };
+    match config.connect_raw_with_binding(stream, &endpoint, len).await {
+        Ok(client) => Ok(client), Err(e) => Err(Error::Postgres(e)),
+    }
+}
