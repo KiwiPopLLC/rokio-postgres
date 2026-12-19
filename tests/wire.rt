@@ -83,6 +83,8 @@ pub fn check() -> u8 {
 }
 
 fn bounds() -> u8 {
+    let rc = options();
+    if rc != 0 { return rc; }
     let mut p = rokio_postgres::Params::new();
     if let Err(_) = p.bytea(&[0u8; 2044]) { return 110; }
     match p.int4(1) { Err(Error::Capacity(_)) => {} _ => return 111, }
@@ -114,5 +116,21 @@ fn bounds() -> u8 {
     match d.feed(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05T", 15) {
         Err(Error::Protocol(5)) => {} _ => return 120,
     }
+    0
+}
+
+fn options() -> u8 {
+    let input = b"host=127.0.0.1 port = 5433 user='a\\'b' dbname=my\\ db options='-c jit=off'";
+    let config = match rokio_postgres::Config::from_str(input) { Ok(c) => c, _ => return 241 };
+    if config.get_port() != 5433 || config.get_dbname().1 != 5 { return 242; }
+    if config.get_user().1 != 3 || config.get_user().0[1] != 39 { return 243; }
+    if config.get_options().1 != 10 { return 244; }
+    match rokio_postgres::Config::from_str(b"port=65536") {
+        Err(Error::InvalidConfig(9)) => {}, _ => return 245,
+    }
+    if let Ok(_) = rokio_postgres::Config::from_str(b"host=example.org") { return 246; }
+    if let Ok(_) = rokio_postgres::Config::from_str(b"dbname='bad") { return 247; }
+    if let Ok(_) = rokio_postgres::Config::from_str(b"port=12 port=34") { return 249; }
+    if let Ok(_) = rokio_postgres::Config::from_str(b"sslmode=require") { return 248; }
     0
 }

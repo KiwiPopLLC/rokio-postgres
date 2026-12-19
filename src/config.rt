@@ -82,3 +82,80 @@ impl Config {
 
     pub async fn connect(&self) -> Result<Client, Error> { crate::connect(self).await }
 }
+
+fn space(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) }
+
+fn key<const N: usize, const K: usize>(s: &[u8; N], start: usize, end: usize, name: &[u8; K]) -> bool {
+    if end > N || start > end || end - start != K { return false; }
+    let mut i = 0usize;
+    while i < K {
+        if s[start + i] != name[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+impl Config {
+    /// Parse local keyword/value connection strings. Refuse unknown keys so
+    /// unsupported host, transport and authentication settings cannot be lost.
+    pub fn from_str<const N: usize>(s: &[u8; N]) -> Result<Config, Error> {
+        let mut config = Config::new();
+        let mut has_port = false;
+        let mut has_host = false;
+        let mut i = 0usize;
+        loop {
+            while i < N && space(s[i]) { i += 1; }
+            if i == N { return Ok(config); }
+            let start = i;
+            while i < N && !space(s[i]) && s[i] != 61 { i += 1; }
+            let end = i;
+            while i < N && space(s[i]) { i += 1; }
+            if start == end || i == N || s[i] != 61 { return Err(Error::InvalidConfig(i)); }
+            i += 1;
+            while i < N && space(s[i]) { i += 1; }
+            let quoted = i < N && s[i] == 39;
+            if quoted { i += 1; }
+            let first = i;
+            let port = key(s, start, end, b"port");
+            let mut number = 0u32;
+            let mut value = Name::empty();
+            while i < N {
+                if (quoted && s[i] == 39) || (!quoted && space(s[i])) { break; }
+                if s[i] == 92 {
+                    i += 1;
+                    if i == N { return Err(Error::InvalidConfig(i)); }
+                }
+                if s[i] == 0 || value.len == 63 { return Err(Error::InvalidConfig(i)); }
+                if port {
+                    if s[i] < 48 || s[i] > 57 { return Err(Error::InvalidConfig(i)); }
+                    number = number * 10 + (s[i] - 48) as u32;
+                    if number > 65535 { return Err(Error::InvalidConfig(i)); }
+                }
+                value.bytes[value.len] = s[i];
+                value.len += 1;
+                i += 1;
+            }
+            if quoted {
+                if i == N { return Err(Error::InvalidConfig(i)); }
+                i += 1;
+                if i < N && !space(s[i]) { return Err(Error::InvalidConfig(i)); }
+            }
+            if value.len == 0 { return Err(Error::InvalidConfig(first)); }
+            if port {
+                if has_port { return Err(Error::InvalidConfig(start)); }
+                has_port = true;
+                config.port = number as u16;
+            }
+            else if key(s, start, end, b"user") { config.user = value; }
+            else if key(s, start, end, b"dbname") { config.dbname = value; }
+            else if key(s, start, end, b"application_name") { config.application_name = value; }
+            else if key(s, start, end, b"options") { config.options = value; }
+            else if key(s, start, end, b"host") {
+                if has_host { return Err(Error::InvalidConfig(start)); }
+                has_host = true;
+                if !key(&value.bytes, 0, value.len, b"127.0.0.1") { return Err(Error::InvalidConfig(first)); }
+            }
+            else { return Err(Error::InvalidConfig(start)); }
+        }
+    }
+}

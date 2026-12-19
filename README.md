@@ -212,3 +212,5 @@ local fixtures only.
 `Params::push` accepts `Option<T>` for the built-in binary scalar types. `None` binds a typed SQL NULL using `SqlType::oid`, even when the SQL supplies no cast.
 
 `Row::raw_size_bytes` includes each field's four-byte length and payload. `Error::sql_state` exposes the five-byte database code as `error::SqlState` for comparison with named constants using `equals`. Extension codes round-trip unchanged. `Error::code` remains available.
+
+`Config::from_str` parses local keyword/value pairs with ASCII whitespace, single quotes and backslash escapes. It accepts one optional `host=127.0.0.1`, one port, user, dbname, application_name and options. Values must occupy 1 to 63 bytes. Unknown keys and multiple endpoints return `InvalidConfig` with the byte offset.
