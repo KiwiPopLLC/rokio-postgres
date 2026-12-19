@@ -5,6 +5,7 @@ use rokio_postgres::error::SqlState;
 use rokio_postgres::{Client, Config, Error, MaybeRow, Params, types};
 
 async fn typed(client: &mut Client) -> u8 {
+    let extra = crate::extended::run(client).await; if extra != 0 { return extra; }
     let vectors = typed_arrays(client).await; if vectors != 0 { return vectors; }
     let dates = timestamps(client).await; if dates != 0 { return dates; }
     let ips = addresses(client).await; if ips != 0 { return ips; }

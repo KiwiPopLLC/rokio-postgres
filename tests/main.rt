@@ -4,6 +4,7 @@ use rokio_postgres::{Client, Error};
 mod wire;
 mod pipeline;
 mod advanced;
+mod extended;
 mod prepared;
 mod nested;
 mod text;
@@ -88,6 +89,7 @@ async fn reuse(port: u16) -> u8 {
 }
 
 fn main() -> u8 {
+    let malformed = extended::invalid(); if malformed != 0 { return malformed; }
     let raw_code = raw::check(); if raw_code != 0 { mark(b'R'); return raw_code; }
     let code = binary_copy::check();
     if code != 0 { return code; }

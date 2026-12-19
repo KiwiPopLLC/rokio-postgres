@@ -514,6 +514,30 @@ IPv6 may share a single array. For nullable elements bind an array of
 options and read with `row.nullable_inet_array` or
 `row.nullable_uuid_array`. Textual parsing is outside these adapters.
 
+### Geometry, MAC addresses and bit strings
+
+Use the following values from `types` with `Params::push` and
+`Row::try_get`. They also work with typed nulls and fixed-length arrays.
+
+| PostgreSQL | Rattle constructor | Read nullable array elements with |
+| --- | --- | --- |
+| POINT | `Point::new(x, y)` using f64 coordinates | `nullable_point_array` |
+| BOX | `Rect::new(a, b)` using opposite corners | `nullable_box_array` |
+| PATH | `LineString::new(&points)` | `nullable_path_array` |
+| MACADDR | `MacAddress::new([0, 1, 2, 3, 4, 5])` | `nullable_macaddr_array` |
+| BIT, VARBIT | `BitVec::from_bytes(&bytes, bit_count)` | `nullable_bit_array` |
+
+Rectangles normalize each axis separately. Paths store up to 127 points.
+As in the Rust geo-types adapter, reading a closed path retains the
+vertices and discards the closed flag. Writes always produce open paths.
+
+Bit strings hold at most 16,320 bits, most significant bit first.
+`get(index)` returns an optional bit. `to_bytes(&mut output)` zeroes
+unused low bits in the final byte and returns the byte count. Parameters
+default to VARBIT. Prepare a statement with a BIT target for fixed-width
+values. The shared 2048-byte parameter budget includes length prefixes
+and array headers, so multiple values can reach it before these limits.
+
 ### Timestamps
 
 `types::SystemTime::from_unix_nanos(i128)` takes signed nanoseconds from

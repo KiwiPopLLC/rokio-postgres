@@ -68,7 +68,8 @@ pub(crate) fn validate_types(params: &Params, targets: &[u32; 16], count: usize)
     while i < count {
         let text = params.types[i] == crate::types::TEXT && crate::types::text_type(targets[i]);
         let time = crate::types::timestamp_type(params.types[i]) && crate::types::timestamp_type(targets[i]);
-        if params.types[i] != targets[i] && !text && !time {
+        let bits = crate::types::bit_type(params.types[i]) && crate::types::bit_type(targets[i]);
+        if params.types[i] != targets[i] && !text && !time && !bits {
             if crate::types::compatible_member(params.types[i], targets[i]) == 0 {
                 return Err(Error::WrongType(targets[i]));
             }

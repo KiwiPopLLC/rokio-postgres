@@ -509,3 +509,10 @@ impl types::FromSql for types::Uuid {
         }
     }
 }
+
+pub(crate) mod extended;
+nullable_array!(nullable_point_array, types::Point, types::POINT_ARRAY, types::POINT);
+nullable_array!(nullable_box_array, types::Rect, types::BOX_ARRAY, types::BOX);
+nullable_array!(nullable_path_array, types::LineString, types::PATH_ARRAY, types::PATH);
+nullable_array!(nullable_macaddr_array, types::MacAddress, types::MACADDR_ARRAY, types::MACADDR);
+nullable_array!(nullable_bit_array, types::BitVec, types::VARBIT_ARRAY, types::VARBIT);

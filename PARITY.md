@@ -11,6 +11,12 @@
 | Recover from errors and coordinate transactions | [Pipelines](tests/pipeline.rt), [nested transactions](tests/nested.rt) |
 | Exchange bulk data, JSON and asynchronous messages | [Binary COPY](tests/binary_copy.rt), [JSON](tests/json.rt), [notifications](tests/notify.rt) |
 
+[Extended binary types](tests/extended.rt) cover the upstream
+[geo-types, eui48 and bit-vec cases](https://github.com/rust-postgres/rust-postgres/tree/fba8a4ba40e3bda6cdee5b821c7ebc4e4e5e5d33/tokio-postgres/tests/test/types).
+The adapters use local bounded values. Paths fit 127 vertices and bit
+strings fit 16,320 bits. The tests exercise nullable arrays, prepared
+bindings, malformed wire data and PostgreSQL 17 round trips.
+
 Use a disposable local PostgreSQL cluster for live tests. The JSON adapter
 uses Ravel JSON. The Raxum notification integration also exercises
 LISTEN/NOTIFY over a live connection.

@@ -525,6 +525,7 @@ pub const TIMESTAMPTZ_ARRAY: u32 = 1185;
 // The supported source and target member codecs share their wire layout.
 // Return zero for an incompatible pair.
 pub(crate) fn compatible_member(source: u32, target: u32) -> u32 {
+    if source == VARBIT_ARRAY && target == BIT_ARRAY { return BIT; }
     if source == TEXT_ARRAY { return text_element(target); }
     if source == TIMESTAMP_ARRAY || source == TIMESTAMPTZ_ARRAY {
         if target == TIMESTAMP_ARRAY { return TIMESTAMP; }
@@ -546,3 +547,25 @@ impl Params {
         self.array(values, TIMESTAMP_ARRAY, TIMESTAMP)
     }
 }
+
+pub use crate::row::extended::{Point, Rect, LineString, MacAddress, BitVec};
+pub const POINT: u32 = 600;
+pub const PATH: u32 = 602;
+pub const BOX: u32 = 603;
+pub const MACADDR: u32 = 829;
+pub const POINT_ARRAY: u32 = 1017;
+pub const PATH_ARRAY: u32 = 1019;
+pub const BOX_ARRAY: u32 = 1020;
+pub const MACADDR_ARRAY: u32 = 1040;
+pub const BIT: u32 = 1560;
+pub const BIT_ARRAY: u32 = 1561;
+pub const VARBIT: u32 = 1562;
+pub const VARBIT_ARRAY: u32 = 1563;
+
+pub(crate) fn bit_type(oid: u32) -> bool { oid == BIT || oid == VARBIT }
+
+array_sql!(Point, Point::new(0.0, 0.0), POINT_ARRAY, POINT);
+array_sql!(Rect, Rect::new(Point::new(0.0, 0.0), Point::new(0.0, 0.0)), BOX_ARRAY, BOX);
+array_sql!(LineString, LineString::empty(), PATH_ARRAY, PATH);
+array_sql!(MacAddress, MacAddress::new([0u8; 6]), MACADDR_ARRAY, MACADDR);
+array_sql!(BitVec, BitVec::new(), VARBIT_ARRAY, VARBIT);
