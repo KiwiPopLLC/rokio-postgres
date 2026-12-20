@@ -29,6 +29,8 @@ pub mod transaction;
 pub mod transaction_builder;
 pub use transaction_builder::{TransactionBuilder, IsolationLevel};
 mod packet;
+pub use session::DbError;
+mod session;
 pub use config::{Config, SslMode, ChannelBinding};
 pub use row::{Row, Rows, MaybeRow};
 pub use types::Params;
@@ -62,6 +64,9 @@ pub struct Client {
     lengths: [usize; 16],
     cleanup: Packet,
     inbox: Inbox,
+    parameters: session::Parameters,
+    diagnostic: DbError,
+    notice: DbError,
     read_buf: [u8; 128],
     read_pos: usize,
     read_len: usize,
@@ -126,6 +131,7 @@ pub async fn finish_startup(config: &Config, stream: Transport) -> Result<Client
 async fn startup_response(config: &Config, stream: Transport, allow_local_password: bool) -> Result<Client, Error> {
     let endpoint = stream.endpoint(config.endpoint());
     let mut client = Client {
+        parameters: session::Parameters::new(), diagnostic: DbError::new(), notice: DbError::new(),
         inbox: Inbox::new(), read_buf: [0u8; 128], read_pos: 0, read_len: 0,
         stream, outbox: Packet::new(), decoder: Decoder::startup(),
         ready: false, status: 0, depth: 0, savepoints: [[0u8; 64]; 16],
@@ -455,6 +461,9 @@ impl Client {
                         };
                     }
                     Ok(false) => {
+                        if let Err(e) = self.decoder.capture_session(
+                            &mut self.parameters, &mut self.diagnostic, &mut self.notice,
+                        ) { return Err(e); }
                         if self.decoder.has_notification() {
                             if let Err(e) = self.decoder.enqueue(&mut self.inbox) { return Err(e); }
                             if self.decoder.is_waiting() { return Ok(true); }

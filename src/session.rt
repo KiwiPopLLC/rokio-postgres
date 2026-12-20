@@ -1,0 +1,160 @@
+//! Session metadata is owned by Client, independent of the query decoder.
+//! Never log diagnostics automatically. They may include user input.
+use crate::{Client, Error};
+use core::Option;
+use core::Option::{Some, None};
+
+fn copy<const N: usize>(bytes: &[u8; 4096], start: usize, end: usize, out: &mut [u8; N])
+    -> Result<usize, Error> {
+    if start > end || end > 4096 { return Err(Error::Protocol(start)); }
+    if end - start > N { return Err(Error::Capacity(N)); }
+    let mut i = 0usize;
+    while i < end - start { out[i] = bytes[start+i]; i += 1; }
+    Ok(end - start)
+}
+
+fn terminator(bytes: &[u8; 4096], start: usize, end: usize) -> Result<usize, Error> {
+    if end > 4096 { return Err(Error::Protocol(end)); }
+    let mut i = start;
+    while i < end {
+        if bytes[i] == 0 { return Ok(i); }
+        i += 1;
+    }
+    Err(Error::Protocol(i))
+}
+
+pub(crate) fn parameter_end(bytes: &[u8; 4096], end: usize) -> Result<usize, Error> {
+    let key = match terminator(bytes, 5, end) { Ok(n) => n, Err(e) => return Err(e) };
+    if key <= 5 || key >= end { return Err(Error::Protocol(5)); }
+    let value = match terminator(bytes, key + 1, end) { Ok(n) => n, Err(e) => return Err(e) };
+    if value >= end || end - value != 1 { return Err(Error::Protocol(value)); }
+    Ok(key)
+}
+
+#[total]
+fn fits(used: usize, removed: usize, incoming: usize) -> bool
+    requires { removed ≤ used }
+    requires { used ≤ 4096 }
+    ensures { result ≡ true ↔ used - removed + incoming ≤ 4096 }
+{
+    incoming <= 4096 - (used - removed)
+}
+
+#[derive(Drop)]
+pub(crate) struct Parameters { data: [u8; 4096], used: usize }
+
+impl Parameters {
+    pub(crate) fn new() -> Self { Parameters { data: [0u8; 4096], used: 0 } }
+
+    // Records are name\0value\0, with exactly one occurrence of each name.
+    fn find<const N: usize>(&self, name: &[u8; N], start: usize, len: usize)
+        -> Result<Option<(usize, usize, usize)>, Error> {
+        if self.used > 4096 || start > N || len > N - start { return Err(Error::Protocol(start)); }
+        let mut i = 0usize;
+        while i < self.used {
+            let key = match terminator(&self.data, i, self.used) { Ok(n) => n, Err(e) => return Err(e) };
+            if key < i || key >= self.used { return Err(Error::Protocol(i)); }
+            let end = match terminator(&self.data, key + 1, self.used) { Ok(n) => n, Err(e) => return Err(e) };
+            if end <= key || end >= self.used { return Err(Error::Protocol(key)); }
+            if key - i == len {
+                let mut j = 0usize;
+                while j < len && name[start+j] == self.data[i+j] { j += 1; }
+                if j == len { return Ok(Some((i, key + 1, end))); }
+            }
+            i = end + 1;
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn update(&mut self, bytes: &[u8; 4096], end: usize) -> Result<(), Error> {
+        let key = match parameter_end(bytes, end) { Ok(n) => n, Err(e) => return Err(e) };
+        if key < 5 || key >= end || end > 4096 || self.used > 4096 { return Err(Error::Protocol(key)); }
+        let (dst, src) = match self.find(bytes, 5, key - 5) {
+            Ok(Some((first, _, last))) => {
+                if first > last || last >= self.used { return Err(Error::Protocol(first)); }
+                (first, last + 1)
+            }
+            Ok(None) => (self.used, self.used),
+            Err(e) => return Err(e),
+        };
+        if dst > src || src > self.used { return Err(Error::Protocol(dst)); }
+        if !fits(self.used, src - dst, end - 5) { return Err(Error::Capacity(4096)); }
+        let kept = self.used - (src - dst);
+        let mut i = 0usize;
+        while i < self.used - src {
+            self.data[dst+i] = self.data[src+i];
+            i += 1;
+        }
+        i = 0;
+        while i < end - 5 { self.data[kept+i] = bytes[5+i]; i += 1; }
+        self.used = kept + (end - 5);
+        Ok(())
+    }
+}
+
+/// Most recent server diagnostic of one kind, preserving unknown fields.
+#[derive(Drop)]
+pub struct DbError { frame: [u8; 4096], end: usize, state: [u8; 5] }
+
+impl DbError {
+    pub(crate) fn new() -> Self { DbError { frame: [0u8; 4096], end: 0, state: [0u8; 5] } }
+
+    pub(crate) fn save(&mut self, frame: &[u8; 4096], end: usize, state: [u8; 5]) {
+        self.frame = *frame;
+        self.end = end;
+        self.state = state;
+    }
+
+    pub fn code(&self) -> [u8; 5] { self.state }
+
+    pub fn field<const N: usize>(&self, tag: u8, out: &mut [u8; N]) -> Result<Option<usize>, Error> {
+        if self.end > 4096 { return Err(Error::Protocol(self.end)); }
+        let mut i = 5usize;
+        while i < self.end && self.frame[i] != 0 {
+            let end = match terminator(&self.frame, i+1, self.end) { Ok(n) => n, Err(e) => return Err(e) };
+            if end >= self.end { return Err(Error::Protocol(end)); }
+            if self.frame[i] == tag {
+                return match copy(&self.frame, i+1, end, out) { Ok(n) => Ok(Some(n)), Err(e) => Err(e) };
+            }
+            i = end+1;
+        }
+        Ok(None)
+    }
+}
+
+macro_rules! fields {
+    ($($name:ident $tag:expr;)+) => {
+        impl DbError {
+            $(pub fn $name<const N: usize>(&self, out: &mut [u8; N]) -> Result<Option<usize>, Error> {
+                self.field($tag, out)
+            })+
+        }
+    };
+}
+fields! {
+    severity b'S'; severity_nonlocalized b'V'; message b'M'; detail b'D'; hint b'H';
+    position b'P'; schema b's'; table b't'; column b'c'; datatype b'd'; constraint b'n';
+    routine b'R'; file b'F'; line b'L'; context b'W';
+}
+
+impl Client {
+    pub fn process_id(&self) -> u32 { self.backend }
+
+    pub fn parameter<const N: usize, const M: usize>(&self, name: &[u8; N], out: &mut [u8; M])
+        -> Result<Option<usize>, Error> {
+        match self.parameters.find(name, 0, N) {
+            Ok(Some((_, start, end))) => match copy(&self.parameters.data, start, end, out) {
+                Ok(n) => Ok(Some(n)), Err(e) => Err(e),
+            },
+            Ok(None) => Ok(None), Err(e) => Err(e),
+        }
+    }
+
+    pub fn last_db_error(&self) -> Option<&DbError> {
+        if self.diagnostic.end == 0 { None } else { Some(&self.diagnostic) }
+    }
+
+    pub fn last_notice(&self) -> Option<&DbError> {
+        if self.notice.end == 0 { None } else { Some(&self.notice) }
+    }
+}
