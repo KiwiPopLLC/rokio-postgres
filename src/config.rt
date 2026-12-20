@@ -75,5 +75,9 @@ impl Config {
         self.application_name.set(value)
     }
 
+    pub async fn connect_unix<const N: usize>(&self, path: &[u8; N]) -> Result<Client, Error> {
+        crate::connect_unix(self, path, N).await
+    }
+
     pub async fn connect(&self) -> Result<Client, Error> { crate::connect(self).await }
 }

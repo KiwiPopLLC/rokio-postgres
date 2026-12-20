@@ -5,7 +5,7 @@ use crate::transport::{Security, Transport};
 #[derive(Copy, Drop)]
 pub struct CancelToken {
     pub(crate) security: Security,
-    pub(crate) endpoint: rokio::net::SocketAddr,
+    pub(crate) endpoint: crate::transport::Endpoint,
     pub(crate) backend: u32,
     pub(crate) key: u32,
 }
@@ -15,7 +15,7 @@ impl CancelToken {
     /// the only indication of whether cancellation won the race.
     pub async fn cancel_query(&self) -> Result<(), Error> {
         if self.backend == 0 { return Err(Error::WrongConnection); }
-        let mut stream = match Transport::open(self.endpoint, self.security).await {
+        let mut stream = match Transport::reopen(self.endpoint, self.security).await {
             Ok(s) => s,
             Err(e) => return Err(e),
         };

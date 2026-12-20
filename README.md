@@ -35,6 +35,21 @@ does not authenticate the local server. Use only a trusted, isolated host
 and a separate local password. Secrets are not zeroized. Unhandled
 challenges return `UnsupportedAuth`. The default sends no password.
 
+### Unix sockets
+
+For a trusted local server using peer or trust authentication, use
+`config.connect_unix(b"/run/postgresql/.s.PGSQL.5432").await` with the full
+absolute socket path. `connect_unix(&config, &path, len)` accepts a prefix.
+Linux abstract names start with a zero byte. No TLS is negotiated and a
+configured password is rejected. The socket address stays with the client,
+prepared statements, portals and cancellation tokens. An out-of-band
+cancellation reconnects to the same address.
+
+Use the [crates-unix](crates-unix) manifest and supply an absolute socket
+path on standard input. The test expects the default postgres user and
+database, checks a prepared query and cancels a running query before
+checking the connection again.
+
 ### Native TLS and SCRAM-SHA-256-PLUS
 
 Use the optional `rokio_postgres_native` crate with OpenSSL 3. The ordinary manifest still requires no foreign library.

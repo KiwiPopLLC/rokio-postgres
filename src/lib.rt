@@ -51,7 +51,7 @@ pub struct Client {
     decoder: Decoder,
     ready: bool,
     status: u8,
-    endpoint: rokio::net::SocketAddr,
+    endpoint: crate::transport::Endpoint,
     backend: u32,
     key: u32,
     last_id: u32,
@@ -79,6 +79,29 @@ pub async fn connect(config: &Config) -> Result<Client, Error> {
     startup_response(config, stream, true).await
 }
 
+#[total]
+fn local_target(password_len: usize, first: u8) -> bool
+    ensures { result ≡ true ↔ (password_len ≡ 0) × ((first ≡ 47) ⊎ (first ≡ 0)) }
+{
+    password_len == 0 && (first == b'/' || first == 0)
+}
+
+/// Open a trusted local Unix socket. Require an absolute or abstract path
+/// so a later cancellation cannot follow a change of working directory.
+pub async fn connect_unix<const N: usize>(config: &Config, path: &[u8; N], len: usize) -> Result<Client, Error> {
+    if len == 0 || len > N || !local_target(config.password.len, path[0]) {
+        return Err(Error::InvalidConfig(0));
+    }
+    let addr = match rokio::net::UnixAddr::from_bytes(path, len) {
+        Ok(v) => v, Err(_) => return Err(Error::InvalidConfig(len)),
+    };
+    let mut stream = match Transport::reopen(transport::Endpoint::Unix(addr), Security::Plain).await {
+        Ok(s) => s, Err(e) => return Err(e),
+    };
+    if let Err(e) = stream.startup(config).await { return Err(e); }
+    startup_response(config, stream, false).await
+}
+
 /// Continue after an adapter has sent startup and completed authentication.
 /// The next expected message is AuthenticationOk.
 pub async fn finish_startup(config: &Config, stream: Transport) -> Result<Client, Error> {
@@ -86,11 +109,12 @@ pub async fn finish_startup(config: &Config, stream: Transport) -> Result<Client
 }
 
 async fn startup_response(config: &Config, stream: Transport, allow_local_password: bool) -> Result<Client, Error> {
+    let endpoint = stream.endpoint(config.endpoint());
     let mut client = Client {
         inbox: Inbox::new(), read_buf: [0u8; 128], read_pos: 0, read_len: 0,
         stream, outbox: Packet::new(), decoder: Decoder::startup(),
         ready: false, status: 0, depth: 0, savepoints: [[0u8; 64]; 16],
-        lengths: [0usize; 16], cleanup: Packet::new(), endpoint: config.endpoint(), backend: 0, key: 0, last_id: 0,
+        lengths: [0usize; 16], cleanup: Packet::new(), endpoint, backend: 0, key: 0, last_id: 0,
     };
     let mut response = client.read_event().await;
     if let Err(Error::UnsupportedAuth(3)) = &response {
@@ -123,7 +147,7 @@ impl Client {
         connect(&config).await
     }
 
-    fn owns(&self, backend: u32, key: u32, endpoint: rokio::net::SocketAddr) -> bool {
+    fn owns(&self, backend: u32, key: u32, endpoint: crate::transport::Endpoint) -> bool {
         self.backend != 0 && self.backend == backend && self.key == key
             && self.endpoint.same_endpoint(&endpoint)
     }
