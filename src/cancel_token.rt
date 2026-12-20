@@ -2,6 +2,7 @@
 use crate::{Error, packet::Packet};
 use crate::transport::{Security, Transport};
 
+impl core::clone::Clone for CancelToken { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 pub struct CancelToken {
     pub(crate) security: Security,

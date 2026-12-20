@@ -1,0 +1,5 @@
+core ../rattle/rattle/library/core/src/lib.rt
+os ../rokio/bootstrap/os/standard.rt core
+rokio ../rokio/src/lib.rt core os
+rokio_postgres src/lib.rt core rokio
+app tests/main.rt core os rokio rokio_postgres

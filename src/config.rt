@@ -2,16 +2,20 @@
 use crate::{Client, Error};
 mod parse;
 
+impl core::clone::Clone for SslMode { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 pub enum SslMode { Default, Disable, Require }
 
+impl core::clone::Clone for ChannelBinding { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 pub enum ChannelBinding { Prefer, Require }
 
 
+impl core::clone::Clone for TargetSessionAttrs { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 pub enum TargetSessionAttrs { Any, ReadWrite, ReadOnly }
 
+impl core::clone::Clone for Name { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 pub(crate) struct Name {
     pub(crate) bytes: [u8; 64],

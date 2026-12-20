@@ -1,7 +1,7 @@
 //! Bound extended queries. Keep SQL and values separate all the way to Bind.
 use crate::{Client, Error, Exchange, MaybeRow, Params, Row, Rows, RowStream, ToStatement};
 use crate::types::{FromSql, ToSql};
-use core::Option;
+use core::option::Option;
 
 #[derive(Drop)]
 pub struct Target<'a> {

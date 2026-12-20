@@ -22,6 +22,14 @@ async fn example(port: u16) -> Result<i32, Error> {
 }
 ```
 
+## Standard core on main
+
+For applications combining these libraries, use [crates-standard](crates-standard)
+with the pinned Rattle checkout at `../rattle` and the build command below.
+Use Rokio at `d49c2c64` or later beside this checkout. For the optional
+OpenSSL adapter, substitute `crates-native-standard` for `crates-native`
+in the native build. TLS configuration and server checks are unchanged.
+
 ## Bound queries
 
 ```rattle
