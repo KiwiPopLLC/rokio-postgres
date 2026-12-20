@@ -1,0 +1,68 @@
+use rokio_postgres::{Config, Error, Params, SharedClient};
+
+pub fn check() -> u8 {
+    let c = match Config::parse(b"postgresql://a%40b@[::1]:6543/my%20db?application_name=foo%2Bbar&connect_timeout=42&channel_binding=require") {
+        Ok(v) => v, _ => return 151,
+    };
+    if !c.endpoint().is_ipv6() || c.get_port() != 6543 || c.get_connect_timeout().as_secs() != 42 { return 152; }
+    if !c.requires_tls() || !c.requires_binding() { return 153; }
+    let mut buf = [0u8; 64];
+    match c.get_user(&mut buf) { Ok(3) => if buf[1] != b'@' { return 154; }, _ => return 155 }
+    match c.get_dbname(&mut buf) { Ok(5) => if buf[2] != 32 { return 156; }, _ => return 157 }
+    match c.get_application_name(&mut buf) { Ok(7) => if buf[3] != b'+' { return 158; }, _ => return 159 }
+    match c.get_user(&mut [0u8; 2]) { Err(Error::Capacity(2)) => {}, _ => return 160 }
+    let cfg = match Config::parse(b" user = 'A B' dbname=hello\\ world hostaddr=192.0.2.1 port=1 port=5433 options='-c x=y' ") {
+        Ok(v) => v, _ => return 161,
+    };
+    if cfg.get_port() != 5433 || cfg.get_hostaddr()[0] != 192 { return 162; }
+    match cfg.get_user(&mut buf) { Ok(3) => if buf[1] != 32 { return 163; }, _ => return 164 }
+    match cfg.get_dbname(&mut buf) { Ok(11) => if buf[5] != 32 { return 165; }, _ => return 166 }
+    match cfg.get_options(&mut buf) { Ok(6) => if buf[4] != b'=' { return 167; }, _ => return 168 }
+    match Config::parse(b"postgres://%2Ftmp:5432/postgres") { Ok(v) => if !v.is_unix() { return 169; }, _ => return 170 }
+    match Config::parse(b"postgres://localhost/a%00b") { Err(Error::InvalidConfig(22)) => {}, _ => return 171 }
+    if let Ok(_) = Config::parse(b"postgres://[127.0.0.1]:9") { return 172; }
+    if let Ok(_) = Config::parse(b"postgres://[::1") { return 173; }
+    if let Ok(_) = Config::parse(b"postgres://localhost/a%xy") { return 174; }
+    if let Ok(_) = Config::parse(b"host=127.0.0.1 port=65536") { return 175; }
+    if let Ok(_) = Config::parse(b"sslmode=disable channel_binding=require") { return 176; }
+    if let Ok(_) = Config::parse(b"user='broken") { return 177; }
+    if let Ok(_) = Config::parse(b"connect_timeout=4294967296") { return 178; }
+    if let Ok(_) = Config::parse(b"host=/tmp password=unused") { return 179; }
+    if let Ok(_) = Config::parse(b"postgresql://localhost/db?unsupported=false") { return 180; }
+    if let Ok(_) = Config::parse_prefix(b"user=a", 7) { return 181; }
+    if let Ok(_) = Config::parse(b"postgresql://bad.invalid/db") { return 182; }
+    0
+}
+
+async fn single(handle: SharedClient) -> u8 {
+    let params = Params::new();
+    let row = match handle.query_one(b"SELECT current_setting('application_name')", &params).await {
+        Ok(v) => v, Err(_) => return 183,
+    };
+    let mut text = [0u8; 64];
+    match row.bytes(0, &mut text) { Ok(7) => if text[3] != 32 { return 184; }, _ => return 185 }
+    0
+}
+
+async fn run(port: u16) -> u8 {
+    let required = match Config::parse(b"sslmode=require") { Ok(v) => v, _ => return 186 };
+    match required.connect().await { Err(Error::Tls) => {}, _ => return 187 }
+    let listener = match rokio::net::TcpListener::bind_loopback(0) { Ok(v) => v, _ => return 188 };
+    let mut slow = Config::new();
+    slow.port(match listener.local_port() { Ok(p) => p, _ => return 189 });
+    slow.connect_timeout(rokio::time::Duration::from_millis(20));
+    // The listening socket never replies to the startup message.
+    match slow.connect().await { Err(Error::Io(-110)) => {}, _ => return 190 }
+    let mut c = match Config::parse(b"application_name='one two' connect_timeout=3") {
+        Ok(v) => v, _ => return 191,
+    };
+    c.port(port);
+    let (handle, driver) = match c.connect_shared().await { Ok(v) => v, _ => return 192 };
+    let (result, stats) = rokio::join!(single(handle), driver.run());
+    if let Err(_) = stats { return 193; }
+    result
+}
+
+pub fn live(port: u16) -> u8 {
+    match rokio::block_on(rokio::time::timeout(5000, run(port))) { Ok(Ok(v)) => v, _ => 194 }
+}

@@ -1,0 +1,145 @@
+//! A single task owns the transport. Concurrent callers enqueue complete
+//! extended queries and each owns a separate one-shot response channel.
+use crate::{CancelToken, Client, Error, MaybeRow, Packet, Params, Row, Rows, Statement};
+use core::Option;
+use core::Option::{Some, None};
+use rokio::sync::{mpsc, oneshot};
+
+type Reply = oneshot::Sender<'static, Result<Rows, Error>>;
+
+#[derive(Drop)]
+struct Request { packet: Packet, reply: Reply }
+
+#[derive(Drop)]
+pub struct SharedClient {
+    requests: mpsc::Sender<'static, Request, 16>,
+    token: CancelToken,
+}
+
+#[derive(Drop)]
+pub struct Connection {
+    client: Client,
+    requests: mpsc::Receiver<'static, Request, 16>,
+}
+
+#[derive(Copy, Drop)]
+pub struct ConnectionStats { pub batches: u64, pub queries: u64 }
+
+impl Client {
+    /// Drive connection.run() alongside the handles on the same Rokio
+    /// thread. Drop the last handle to drain the queue and stop the driver.
+    pub fn into_shared(self) -> Result<(SharedClient, Connection), Error> {
+        if !self.ready || self.depth != 0 || self.in_transaction() { return Err(Error::NotReady); }
+        let (tx, rx) = match mpsc::owned_channel::<Request, 16>() {
+            Ok(pair) => pair, Err(e) => return Err(Error::Io(e)),
+        };
+        let handle = SharedClient { requests: tx, token: self.cancel_token() };
+        Ok((handle, Connection { client: self, requests: rx }))
+    }
+}
+
+impl SharedClient {
+    pub fn clone(&self) -> Self { SharedClient { requests: self.requests.clone(), token: self.token } }
+    pub fn is_closed(&self) -> bool { self.requests.is_closed() }
+    pub fn cancel_token(&self) -> CancelToken { self.token }
+
+    async fn submit(&self, packet: Packet) -> Result<Rows, Error> {
+        let permit = match self.requests.reserve().await {
+            Ok(p) => p,
+            Err(mpsc::error::SendError::Closed(_)) => return Err(Error::NotReady),
+            Err(mpsc::error::SendError::Capacity(_)) => return Err(Error::Capacity(32)),
+            Err(mpsc::error::SendError::Io(_, e)) => return Err(Error::Io(e)),
+        };
+        let (reply, receiver) = match oneshot::owned_channel::<Result<Rows, Error>>() {
+            Ok(pair) => pair, Err(e) => return Err(Error::Io(e)),
+        };
+        permit.send(Request { packet, reply });
+        match receiver.await { Ok(result) => result, Err(_) => Err(Error::NotReady) }
+    }
+
+    pub async fn query<const N: usize>(&self, sql: &[u8; N], params: &Params) -> Result<Rows, Error> {
+        let packet = match Packet::query(sql, params) { Ok(p) => p, Err(e) => return Err(e) };
+        self.submit(packet).await
+    }
+
+    pub async fn query_prepared(&self, statement: &Statement, params: &Params) -> Result<Rows, Error> {
+        if self.token.backend == 0 || self.token.backend != statement.backend ||
+            self.token.key != statement.key || !self.token.endpoint.same_endpoint(&statement.endpoint) {
+            return Err(Error::WrongConnection);
+        }
+        if let Err(e) = statement.check_params(params) { return Err(e); }
+        self.submit(Packet::prepared(statement.id, params)).await
+    }
+
+    pub async fn query_one<const N: usize>(&self, sql: &[u8; N], params: &Params) -> Result<Row, Error> {
+        match self.query(sql, params).await { Ok(rows) => rows.one(), Err(e) => Err(e) }
+    }
+
+    pub async fn query_opt<const N: usize>(&self, sql: &[u8; N], params: &Params) -> Result<MaybeRow, Error> {
+        match self.query(sql, params).await { Ok(rows) => rows.optional(), Err(e) => Err(e) }
+    }
+
+    pub async fn execute<const N: usize>(&self, sql: &[u8; N], params: &Params) -> Result<u64, Error> {
+        match self.query(sql, params).await { Ok(rows) => Ok(rows.rows_affected()), Err(e) => Err(e) }
+    }
+}
+
+impl Connection {
+    /// Batch all ready requests that fit. A carried request always leads
+    /// the next batch. Each Sync separates server errors from later results.
+    pub async fn run(mut self) -> Result<ConnectionStats, Error> {
+        let mut stats = ConnectionStats { batches: 0, queries: 0 };
+        let mut pending = None;
+        loop {
+            let first = match core::mem::replace(&mut pending, None) {
+                Some(r) => r,
+                None => match self.requests.recv().await {
+                    Ok(r) => r,
+                    Err(mpsc::error::RecvError::Disconnected) => return Ok(stats),
+                    Err(mpsc::error::RecvError::Io(e)) => return Err(Error::Io(e)),
+                },
+            };
+            let mut replies: [Option<Reply>; 16] = core::mem::empty_slots();
+            let mut batch = self.client.pipeline();
+            if let Err(e) = batch.enqueue(&first.packet) { return Err(e); }
+            replies[0] = Some(first.reply);
+            while batch.len() < 16 {
+                let next = match self.requests.try_recv() {
+                    Ok(r) => r,
+                    Err(mpsc::error::TryRecvError::Io(e)) => return Err(Error::Io(e)),
+                    Err(_) => break,
+                };
+                let index = batch.len();
+                match batch.enqueue(&next.packet) {
+                    Ok(()) => replies[index] = Some(next.reply),
+                    Err(Error::Capacity(_)) => { pending = Some(next); break; }
+                    Err(e) => return Err(e),
+                }
+            }
+            let count = batch.len();
+            let mut results = match batch.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    let mut i = 0usize;
+                    while i < count {
+                        if let Some(tx) = core::mem::replace(&mut replies[i], None) { let _ = tx.send(Err(e)); }
+                        i += 1;
+                    }
+                    return Err(e);
+                }
+            };
+            stats.batches += 1;
+            stats.queries += count as u64;
+            let mut i = 0usize;
+            while i < count {
+                let answer = match results.next().await { Some(v) => v, None => return Err(Error::NotReady) };
+                let terminal = results.terminal_error(&answer);
+                // Cancellation loses just this reply. The driver still
+                // reads through its ReadyForQuery before advancing.
+                if let Some(tx) = core::mem::replace(&mut replies[i], None) { let _ = tx.send(answer); }
+                if let Some(e) = terminal { return Err(e); }
+                i += 1;
+            }
+        }
+    }
+}

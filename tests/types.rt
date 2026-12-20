@@ -1,0 +1,92 @@
+use core::Option;
+use core::Option::{None, Some};
+use rokio_postgres::{Client, Params, Error};
+use rokio_postgres::types::{Array, Bytes, Text, Date, Timestamp, TimestampTz, Uuid};
+
+pub fn check() -> u8 {
+    let mut p = Params::new();
+    let mut data = Array::<i32, 2>::new();
+    if let Err(_) = data.push(1) { return 101; }
+    if let Err(_) = data.push_null() { return 102; }
+    if let Ok(_) = data.push(3) { return 103; }
+    data.set_lower_bound(2147483647);
+    if let Ok(_) = p.push(&data) { return 104; }
+    if !p.is_empty() { return 105; }
+    let mut large = Array::<Bytes<2024>, 1>::new();
+    let item = match Bytes::<2024>::new(&[1u8; 2024], 2024) { Ok(v) => v, _ => return 106 };
+    if let Err(_) = large.push(item) { return 107; }
+    if let Ok(_) = p.push(&large) { return 108; }
+    if !p.is_empty() { return 109; }
+    if let Ok(_) = Text::<4>::new(b"a\0b", 3) { return 110; }
+    if let Ok(_) = Bytes::<2>::new(b"abc", 3) { return 111; }
+    0
+}
+
+async fn arrays(client: &mut Client) -> u8 {
+    let mut p = Params::new();
+    let mut values = Array::<i32, 4>::new();
+    values.set_lower_bound(-2);
+    if let Err(_) = values.push(-42) { return 112; }
+    if let Err(_) = values.push_null() { return 113; }
+    if let Err(_) = values.push(42) { return 114; }
+    if let Err(_) = p.push(&values) { return 115; }
+    if let Err(_) = p.push(&Array::<bool, 0>::new()) { return 116; }
+    let null: Option<Array<i16, 1>> = None;
+    if let Err(_) = p.push(&null) { return 117; }
+    let mut names = Array::<Text<10>, 2>::new();
+    let name = match Text::<10>::new(b"hello", 5) { Ok(v) => v, _ => return 118 };
+    if let Err(_) = names.push(name) { return 119; }
+    if let Err(_) = names.push_null() { return 120; }
+    if let Err(_) = p.push(&names) { return 121; }
+    let row = match client.query_one(b"SELECT $1 AS items, $2, $3, $4, array_lower($1,1), ARRAY[[1,2],[3,4]]", &p).await {
+        Ok(v) => v, _ => return 122,
+    };
+    let decoded: Array<i32, 3> = match row.try_get_by_name(b"items") { Ok(a) => a, _ => return 123 };
+    if decoded.lower_bound() != -2 || decoded.len() != 3 { return 124; }
+    match decoded.get(0) { Ok(Some(v)) => if *v != -42 { return 125; }, _ => return 126 }
+    match decoded.get(1) { Ok(None) => {}, _ => return 127 }
+    match decoded.get(2) { Ok(Some(v)) => if *v != 42 { return 128; }, _ => return 129 }
+    match row.try_get::<Array<i32, 2>>(0) { Err(Error::Capacity(2)) => {}, _ => return 130 }
+    match row.try_get::<Array<i64, 3>>(0) { Err(Error::WrongType(1007)) => {}, _ => return 131 }
+    match row.try_get::<Array<bool, 0>>(1) { Ok(v) => if !v.is_empty() { return 132; }, _ => return 133 }
+    match row.try_get::<Option<Array<i16, 1>>>(2) { Ok(None) => {}, _ => return 134 }
+    let texts: Array<Text<10>, 2> = match row.try_get(3) { Ok(v) => v, _ => return 135 };
+    match texts.get(0) { Ok(Some(v)) => if v.len() != 5 || v.bytes()[4] != b'o' { return 136; }, _ => return 137 }
+    match row.int4(4) { Ok(n) => if n != -2 { return 138; }, _ => return 139 }
+    match row.try_get::<Array<i32, 4>>(5) { Err(Error::Protocol(_)) => {}, _ => return 140 }
+    0
+}
+
+async fn values(client: &mut Client) -> u8 {
+    let mut p = Params::new();
+    let id = Uuid(*b"1234567890abcdef");
+    let bytes = match Bytes::<4>::new(b"\0x\xff", 3) { Ok(v) => v, _ => return 141 };
+    if let Err(_) = p.push(&id) { return 142; }
+    if let Err(_) = p.push(&Date(-1)) { return 143; }
+    if let Err(_) = p.push(&Timestamp(125)) { return 144; }
+    if let Err(_) = p.push(&TimestampTz(-5)) { return 145; }
+    if let Err(_) = p.push(&bytes) { return 146; }
+    let row = match client.query_one(b"SELECT $1, $2, $3, $4, $5, $2 = DATE '1999-12-31', NULL::varchar, 'abc'::varchar", &p).await {
+        Ok(v) => v, _ => return 147,
+    };
+    match row.try_get::<Uuid>(0) { Ok(Uuid(v)) => if v[15] != b'f' { return 148; }, _ => return 149 }
+    match row.try_get::<Date>(1) { Ok(Date(d)) => if d != -1 { return 150; }, _ => return 151 }
+    match row.try_get::<Timestamp>(2) { Ok(Timestamp(125)) => {}, _ => return 152 }
+    match row.try_get::<TimestampTz>(3) { Ok(TimestampTz(n)) => if n != -5 { return 153; }, _ => return 154 }
+    match row.try_get::<Bytes<3>>(4) { Ok(v) => if v.bytes()[2] != 255 { return 155; }, _ => return 156 }
+    match row.boolean(5) { Ok(true) => {}, _ => return 157 }
+    match row.try_get::<Option<Text<3>>>(6) { Ok(None) => {}, _ => return 158 }
+    match row.try_get::<Text<3>>(7) { Ok(v) => if v.len() != 3 { return 159; }, _ => return 160 }
+    0
+}
+
+async fn exercise(port: u16) -> u8 {
+    let mut c = match Client::connect_loopback(port).await { Ok(v) => v, _ => return 161 };
+    let res = arrays(&mut c).await;
+    if res != 0 { return res; }
+    values(&mut c).await
+}
+
+pub fn run(port: u16) -> u8 {
+    match rokio::block_on(rokio::time::timeout(5000, exercise(port))) { Ok(Ok(v)) => v, _ => 162 }
+}

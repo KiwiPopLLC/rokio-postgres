@@ -5,6 +5,13 @@ use crate::wire::Decoder;
 use core::Option;
 use core::Option::{Some, None};
 
+#[total]
+fn fits(used: usize, packet: usize) -> bool
+    ensures { result ≡ true ↔ used + packet ≤ 4096 }
+{
+    used <= 4096 && packet <= 4096 - used
+}
+
 #[derive(Drop)]
 pub struct Pipeline<'a> {
     client: &'a mut Client,
@@ -27,10 +34,15 @@ impl<'a> Pipeline<'a> {
         if !self.client.ready { return Err(Error::NotReady); }
         if self.count == 16 { return Err(Error::Capacity(16)); }
         let packet = match sql.bind(params, self.client) { Ok(p) => p, Err(e) => return Err(e) };
+        self.enqueue(&packet)
+    }
+
+    pub(crate) fn enqueue(&mut self, packet: &crate::wire::Packet) -> Result<(), Error> {
+        if self.count == 16 { return Err(Error::Capacity(16)); }
         let prepared = packet.bytes[0] == b'B';
         if !prepared && packet.bytes[0] != b'P' { return Err(Error::Protocol(0)); }
         let out = &mut self.client.outbox;
-        if packet.used > 4096 - out.used { return Err(Error::Capacity(4096)); }
+        if !fits(out.used, packet.used) { return Err(Error::Capacity(4096)); }
         let mut i = 0usize;
         while i < packet.used {
             out.bytes[out.used + i] = packet.bytes[i];
@@ -66,6 +78,13 @@ pub struct PipelineResponses<'a> {
 }
 
 impl<'a> PipelineResponses<'a> {
+    pub(crate) fn terminal_error(&self, result: &Result<Rows, Error>) -> Option<Error> {
+        if self.index == self.count && !self.client.ready {
+            if let Err(e) = result { return Some(*e); }
+        }
+        None
+    }
+
     pub fn remaining(&self) -> usize
         requires { self.now.index ≤ self.now.count }
         ensures { result ≡ self.now.count - self.now.index }

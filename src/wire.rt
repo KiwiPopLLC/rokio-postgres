@@ -3,7 +3,7 @@ use crate::{Rows, Params};
 pub use crate::packet::Packet;
 
 /// Linux errors retain their negative errno. Query and frame offsets start at zero.
-#[derive(Drop)]
+#[derive(Copy, Drop)]
 pub enum Error {
     Tls,
     Scram,
@@ -108,6 +108,8 @@ pub struct Decoder {
     portal: bool,
     streaming: bool,
     row_pending: bool,
+    text_active: bool,
+    text_pending: u8,
     notification_size: usize,
     copy_pending: bool,
     binary_columns: usize,
@@ -125,7 +127,7 @@ impl Decoder {
         Decoder {
             frame: [0u8; 4096], used: 0, target: 5, phase,
             copy_pending: false, copy_size: 0, binary_columns: 0,
-            backend: 0, key: 0, portal: false, streaming: false, row_pending: false, notification_size: 0, count: 0, params: [0u32; 16],
+            backend: 0, key: 0, portal: false, streaming: false, row_pending: false, text_active: false, text_pending: 0, notification_size: 0, count: 0, params: [0u32; 16],
             messages: crate::SimpleQueryMessages::new(), capture: false,
             rows: Rows::new(), status: 0, startup: false, overflow: 0, failed: false, code: [0u8; 5],
         }
@@ -174,6 +176,7 @@ impl Decoder {
     }
 
     pub(crate) fn push(&mut self, byte: u8) -> Result<bool, Error> {
+        if self.text_ready() { return Err(Error::NotReady); }
         if let Phase::Done = self.phase { return Err(Error::Protocol(0)); }
         if self.used >= self.target { return Err(Error::Protocol(0)); }
         self.frame[self.used] = byte;
@@ -224,7 +227,7 @@ impl Decoder {
                 Phase::Startup => {}
                 Phase::Sync => {}
                 Phase::Simple => {
-                    if self.overflow == 0 && self.messages.active() { return Err(Error::Protocol(0)); }
+                    if self.overflow == 0 && (self.messages.active() || self.text_active) { return Err(Error::Protocol(0)); }
                 }
                 Phase::Failed => {}
                 _ => return Err(Error::Protocol(0)),
@@ -349,7 +352,13 @@ impl Decoder {
                 if tag != b'T' && tag != b'D' && tag != b'C' && tag != b'I' {
                     return Err(Error::Protocol(0));
                 }
-                if self.capture && self.overflow == 0 {
+                if self.streaming && self.overflow == 0 {
+                    match self.text_frame(tag, size) {
+                        Ok(()) => self.text_pending = tag,
+                        Err(Error::Capacity(n)) => self.overflow = n,
+                        Err(e) => return Err(e),
+                    }
+                } else if self.capture && self.overflow == 0 {
                     match self.messages.push(&self.frame, size) {
                         Ok(()) => {}
                         Err(Error::Capacity(n)) => self.overflow = n,
@@ -437,7 +446,7 @@ impl Decoder {
         decoder
     }
 
-    pub(crate) fn event_pending(&self) -> bool { self.row_pending || self.copy_pending }
+    pub(crate) fn event_pending(&self) -> bool { self.row_pending || self.copy_pending || self.text_pending != 0 }
 
     pub(crate) fn take_row(&mut self) -> Result<crate::Row, Error> {
         if !self.row_pending { return Err(Error::NotReady); }
@@ -460,4 +469,65 @@ impl Decoder {
         self.notification_size = 0;
         inbox.push(&self.frame, size)
     }
+}
+
+impl Decoder {
+    /// Streaming simple protocol. Feed through one frame at a time,
+    /// then call take_text before passing more input when text_ready.
+    pub fn text_stream() -> Decoder {
+        let mut decoder = Decoder::simple();
+        decoder.streaming = true;
+        decoder
+    }
+
+    // Keep the description through all rows of one statement. A command
+    // without a description must never inherit a preceding row count.
+    fn text_frame(&mut self, tag: u8, size: usize) -> Result<(), Error>
+        requires { size ≤ 4096 }
+    {
+        if !valid_text(tag, self.text_active, size) { return Err(Error::Protocol(0)); }
+        if tag == b'T' {
+            self.rows = Rows::new();
+            self.text_active = true;
+            return self.rows.describe(&self.frame, size, 0);
+        }
+        if tag == b'D' {
+            self.rows.reset_data();
+            return self.rows.append(&self.frame, size);
+        }
+        self.text_active = false;
+        self.rows = Rows::new();
+        if tag == b'C' { return self.rows.complete(&self.frame, size); }
+        Ok(())
+    }
+
+    pub fn text_ready(&self) -> bool { self.text_pending != 0 }
+
+    pub fn take_text(&mut self) -> Result<crate::SimpleQueryMessage, Error> {
+        let tag = self.text_pending;
+        self.text_pending = 0;
+        match tag {
+            b'T' => Ok(crate::SimpleQueryMessage::RowDescription(self.rows.snapshot())),
+            b'D' => match self.rows.get(0) {
+                Ok(row) => Ok(crate::SimpleQueryMessage::Row(crate::SimpleQueryRow { row })),
+                Err(e) => Err(e),
+            },
+            b'C' | b'I' => Ok(crate::SimpleQueryMessage::CommandComplete(self.rows.rows_affected())),
+            _ => Err(Error::NotReady),
+        }
+    }
+}
+
+// RowDescription (T) opens a result, DataRow (D) belongs to one,
+// CommandComplete (C) also covers non-row statements. EmptyQueryResponse
+// (I) must be a standalone header with no payload.
+#[total]
+fn valid_text(tag: u8, active: bool, size: usize) -> bool
+    ensures {
+        result ≡ true ↔ (tag ≡ 67) ⊎ ((tag ≡ 84) × (active ≡ false)) ⊎
+        ((tag ≡ 68) × (active ≡ true)) ⊎ ((tag ≡ 73) × (active ≡ false) × (size ≡ 5))
+    }
+{
+    tag == b'C' || (tag == b'T' && !active) || (tag == b'D' && active)
+        || (tag == b'I' && !active && size == 5)
 }

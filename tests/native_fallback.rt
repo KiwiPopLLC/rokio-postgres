@@ -9,6 +9,11 @@ async fn check() -> u8 {
     match connect_plus(&config, b"localhost", b"test-ca.pem", b"fixture-only").await {
         Err(Error::Scram) => {}, _ => return 2,
     }
+    config.channel_binding(rokio_postgres::ChannelBinding::Require);
+    match connect(&config, b"localhost", b"test-ca.pem", b"fixture-only").await {
+        Err(Error::Scram) => {}, _ => return 9,
+    }
+    config.channel_binding(rokio_postgres::ChannelBinding::Prefer);
     let mut client = match connect(&config, b"localhost", b"test-ca.pem", b"fixture-only").await {
         Ok(c) => c, Err(Error::Tls) => return 3, Err(Error::Scram) => return 4, _ => return 5,
     };

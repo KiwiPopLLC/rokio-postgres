@@ -1,0 +1,75 @@
+// Read the absolute socket pathname from standard input.
+use rokio_postgres::{Config, Error, Params, CancelToken, connect_unix};
+
+async fn cancel(token: CancelToken) -> bool {
+    rokio::time::sleep(50).await;
+    match token.cancel_query().await { Ok(()) => true, _ => false }
+}
+
+async fn local(path: &[u8; 108], len: usize) -> u8 {
+    let check = by_directory(path, len).await;
+    if check != 0 { return check; }
+    let config = Config::new();
+    match config.connect_unix(b"relative").await { Err(Error::InvalidConfig(_)) => {}, _ => return 2 }
+    let mut client = match connect_unix(&config, path, len).await { Ok(v) => v, _ => return 3 };
+    let statement = match client.prepare(b"SELECT 42::int4").await { Ok(v) => v, _ => return 4 };
+    let params = Params::new();
+    let row = match client.query_one(&statement, &params).await { Ok(v) => v, _ => return 5 };
+    match row.try_get::<i32>(0) { Ok(42) => {}, _ => return 6 }
+    let token = client.cancel_token();
+    let (ok, result) = rokio::join!(cancel(token), client.query(b"SELECT 1 FROM pg_sleep(1)", &params));
+    if !ok { return 7; }
+    match result {
+        Err(Error::Database(code)) => {
+            if code[0] != b'5' || code[1] != b'7' || code[2] != b'0' || code[3] != b'1' || code[4] != b'4' { return 8; }
+        }
+        _ => return 9,
+    }
+    if let Err(_) = client.check_connection().await { return 10; }
+    let mut protected = Config::new();
+    if let Err(_) = protected.password(b"unused") { return 11; }
+    match connect_unix(&protected, path, len).await { Err(Error::InvalidConfig(_)) => 0, _ => 12 }
+}
+
+fn main() -> u8 {
+    let mut path = [0u8; 108];
+    let mut len = 0usize;
+    while len < 108 {
+        let rc = unsafe { os::read(0, &raw mut path[len], 1) };
+        if rc < 0 { return 1; }
+        if rc == 0 || path[len] == 10 { break; }
+        len += 1;
+    }
+    if len == 0 { return 1; }
+    match rokio::block_on(rokio::time::timeout(4000, local(&path, len))) { Ok(Ok(n)) => n, _ => 13 }
+}
+
+// Translate the fixture path to host=<directory> port=<port> and check
+// that startup options and the synthesized socket path agree.
+async fn by_directory(path: &[u8; 108], len: usize) -> u8 {
+    let mut slash = len;
+    while slash > 0 && path[slash - 1] != b'/' { slash -= 1; }
+    if slash == 0 || slash + 9 >= len { return 14; }
+    let mut args = [0u8; 320];
+    let lead = b"options='-c statement_timeout=12s' host='";
+    let mut used = 0usize;
+    while used < 41 { args[used] = lead[used]; used += 1; }
+    let mut i = 0usize;
+    while i < slash {
+        if path[i] == 39 || path[i] == 92 { args[used] = 92; used += 1; }
+        args[used] = path[i];
+        used += 1;
+        i += 1;
+    }
+    let tail = b"' port=";
+    i = 0;
+    while i < 7 { args[used] = tail[i]; used += 1; i += 1; }
+    i = slash + 9;
+    while i < len { args[used] = path[i]; used += 1; i += 1; }
+    let conf = match Config::parse_prefix(&args, used) { Ok(c) => c, _ => return 15 };
+    let mut client = match conf.connect().await { Ok(c) => c, _ => return 16 };
+    let row = match client.query_one(b"SELECT current_setting('statement_timeout') = '12s'", &Params::new()).await {
+        Ok(r) => r, _ => return 17,
+    };
+    match row.try_get::<bool>(0) { Ok(true) => 0, _ => 18 }
+}

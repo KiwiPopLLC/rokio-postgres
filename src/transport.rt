@@ -1,5 +1,6 @@
 //! Transport adapter for separately linked TLS providers.
-use rokio::net::{SocketAddr, TcpStream};
+use rokio::net::{SocketAddr, TcpStream, UnixAddr, UnixStream};
+use rokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::{Config, Error, Packet};
 
 #[derive(Copy, Drop)]
@@ -59,18 +60,49 @@ impl Drop for Session {
     }
 }
 
+#[derive(Copy, Drop)]
+pub(crate) enum Endpoint { Ip(SocketAddr), Unix(UnixAddr) }
+
+impl Endpoint {
+    pub(crate) fn same_endpoint(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Endpoint::Ip(a), Endpoint::Ip(b)) => a.same_endpoint(b),
+            (Endpoint::Unix(a), Endpoint::Unix(b)) => a.same_endpoint(b),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Drop)]
 pub struct Transport(Inner);
 
 #[derive(Drop)]
 enum Inner {
     Plain(TcpStream),
+    Local(UnixStream, UnixAddr),
     Encrypted(Session, TcpStream, Security),
 }
 
 impl Transport {
     pub(crate) fn security(&self) -> Security {
-        match &self.0 { Inner::Plain(_) => Security::Plain, Inner::Encrypted(_, _, s) => *s }
+        match &self.0 { Inner::Plain(_) | Inner::Local(_, _) => Security::Plain, Inner::Encrypted(_, _, s) => *s }
+    }
+
+    pub(crate) fn endpoint(&self, ip: SocketAddr) -> Endpoint {
+        match &self.0 { Inner::Local(_, addr) => Endpoint::Unix(*addr), _ => Endpoint::Ip(ip) }
+    }
+
+    pub(crate) async fn reopen(addr: Endpoint, security: Security) -> Result<Self, Error> {
+        match addr {
+            Endpoint::Ip(ip) => Self::open(ip, security).await,
+            Endpoint::Unix(path) => {
+                if let Security::Tls { .. } = security { return Err(Error::Tls); }
+                match UnixStream::connect_addr(path).await {
+                    Ok(stream) => Ok(Transport(Inner::Local(stream, path))),
+                    Err(code) => Err(Error::Io(code)),
+                }
+            }
+        }
     }
 
     pub async fn open(addr: SocketAddr, security: Security) -> Result<Self, Error> {
@@ -100,7 +132,7 @@ impl Transport {
     /// Obtain the RFC 5929 channel binding for this exact TLS connection.
     pub fn tls_server_end_point(&mut self, out: &mut [u8; 64]) -> Result<usize, Error> {
         match &mut self.0 {
-            Inner::Plain(_) => Err(Error::Tls),
+            Inner::Plain(_) | Inner::Local(_, _) => Err(Error::Tls),
             Inner::Encrypted(session, _, _) => match &session.binding {
                 core::Option::None => Err(Error::Tls),
                 core::Option::Some(get) => {
@@ -124,6 +156,7 @@ impl Transport {
     pub async fn read<const N: usize>(&mut self, buf: &mut [u8; N]) -> Result<usize, isize> {
         match &mut self.0 {
             Inner::Plain(tcp) => tcp.read(buf).await,
+            Inner::Local(stream, _) => stream.read(buf).await,
             Inner::Encrypted(session, tcp, _) => {
                 session.drive(tcp, 1, &raw mut *buf as *mut u8, N).await
             }
@@ -134,6 +167,7 @@ impl Transport {
         if len > N { return Err(-22); }
         match &mut self.0 {
             Inner::Plain(tcp) => tcp.write_all(buf, len).await,
+            Inner::Local(stream, _) => stream.write_all(buf, len).await,
             Inner::Encrypted(session, tcp, _) => {
                 let mut i = 0usize;
                 while i < len {

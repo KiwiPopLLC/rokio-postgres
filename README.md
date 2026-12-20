@@ -1,6 +1,6 @@
 # rokio-postgres
 
-An experimental asynchronous PostgreSQL client for [Rattle](https://github.com/anthropics/rattle) on [Rokio](https://github.com/KiwiPopLLC/rokio). The API follows [tokio-postgres](https://docs.rs/tokio-postgres/latest/tokio_postgres/) where Rattle's bootstrap core permits it. Each client owns an IP socket. Awaiting a request drives that connection directly.
+An experimental asynchronous PostgreSQL client for [Rattle](https://github.com/anthropics/rattle) on [Rokio](https://github.com/KiwiPopLLC/rokio). The API follows [tokio-postgres](https://docs.rs/tokio-postgres/latest/tokio_postgres/) where Rattle's bootstrap core permits it. A client drives an IP socket directly or transfers it to a connection task. Use [Rokio PR 19](https://github.com/KiwiPopLLC/rokio/pull/19) or its merged revision for owned request channels.
 
 ```rattle
 use rokio_postgres::{Client, Error, Params};
@@ -35,11 +35,48 @@ does not authenticate the local server. Use only a trusted, isolated host
 and a separate local password. Secrets are not zeroized. Unhandled
 challenges return `UnsupportedAuth`. The default sends no password.
 
+### Connection strings
+
+Use `Config::parse(b"postgresql://postgres@[::1]:5432/app?connect_timeout=5")`
+or `Config::parse(b"host=/run/postgresql dbname=app application_name='job runner'")`.
+`parse_prefix(&bytes, len)` accepts a buffer prefix. Both URI schemes
+(`postgresql` and `postgres`) decode percent escapes. Keyword values
+support single quotes and backslash escapes. Unsupported settings and
+malformed input return `InvalidConfig` with a byte position.
+
+Choose one numeric host, `localhost` (IPv4 loopback) or a Unix socket
+directory. `hostaddr` takes a numeric IP. The client appends
+`/.s.PGSQL.<port>` for a directory. Other options are `port`, `user`,
+`dbname`, `password`, `application_name`, `options`, `connect_timeout`,
+`sslmode` and `channel_binding`. A positive timeout in seconds covers
+connection through startup, including authentication. Expiration returns
+`Error::Io(-110)`. Zero disables the deadline.
+
+`sslmode=require` and `verify-full` require the native verified connector,
+as does `channel_binding=require`. The native connector refuses
+`sslmode=disable`. Supply its hostname, CA file and SCRAM password
+separately. A parsed password configures the local cleartext path above.
+`channel_binding=prefer` permits plain SCRAM over verified TLS if PLUS
+is unavailable. See [parsing and rejection tests](tests/config.rt).
+
+### Unix sockets
+
+For a trusted local server using peer or trust authentication, use
+`config.connect_unix(b"/run/postgresql/.s.PGSQL.5432").await` with the full
+absolute socket path. `connect_unix(&config, &path, len)` accepts a prefix.
+Linux abstract names start with a zero byte. No TLS is negotiated and a
+configured password is rejected. The socket address stays with the client,
+prepared statements, portals and cancellation tokens. An out-of-band
+cancellation reconnects to the same address.
+
+Use the [crates-unix](crates-unix) manifest and supply an absolute socket
+path on standard input. The test expects the default postgres user and
+database, checks a prepared query and cancels a running query before
+checking the connection again.
+
 ### Native TLS and SCRAM-SHA-256-PLUS
 
-Use the optional `rokio_postgres_native` crate with OpenSSL 3 and
-[Rokio PR 18](https://github.com/KiwiPopLLC/rokio/pull/18) or its merged
-revision. The ordinary manifest still requires no foreign library.
+Use the optional `rokio_postgres_native` crate with OpenSSL 3. The ordinary manifest still requires no foreign library.
 
 ```rattle
 let client = rokio_postgres_native::connect(
@@ -106,7 +143,7 @@ successful query, invalid credentials and rejection of remote password use.
 ## Supported operations
 
 - `Config::new()` defaults to port 5432, user `postgres` and database `postgres`. Set `port`, `user`, `dbname` and `application_name`, then await `config.connect()` or `connect(&config)`. Startup names accept 1 to 63 nonzero bytes.
-- `Params` supports `push` via `types::ToSql`, plus `int2`, `int4`, `int8`, `boolean`, `text`, `bytea`, typed `null(oid)` and `raw(oid, bytes, len)`. SQL stays separate from parameter bytes. Native integer and bool values use network-order binary encodings.
+- `Params` supports `push` via `types::ToSql`, plus `int2`, `int4`, `int8`, `boolean`, `text`, `bytea`, typed `null(oid)` and `raw(oid, bytes, len)`. SQL stays separate from parameter bytes. Native integers, booleans, `f32` (FLOAT4), `f64` (FLOAT8), `u32` (OID) and `i8` (internal CHAR) use network-order binary encodings. `core::Option<T>` uses `SqlType` to preserve type checks for NULL on both write and read.
 - `query_int4` and `wire::encode` keep the original one-parameter API with a 448-byte SQL limit.
 - `query` returns owned `Rows`. Call `len` and `get(index)` to read each `Row`. Use `query_one` for exactly one result or `query_opt` for zero or one (`MaybeRow`). Cardinality mismatches return `Error::RowCount`.
 - `query_scalar` requires exactly one column. Use `get::<i32>(index)` or another `FromSql` type on the result. `query_one_scalar` returns a single typed value. `query_opt_scalar` returns `MaybeScalar`, where absence means the query returned no rows. A NULL field still returns `Error::Null`.
@@ -115,6 +152,40 @@ successful query, invalid credentials and rejection of remote password use.
 - `Row` supports `column_index` by exact name, `column_type`, `is_null`, `try_get` via `types::FromSql`, explicit signed integer and bool accessors, and `bytes` into a caller-owned buffer. Indices start at zero. Type mismatches, SQL NULL and missing columns are distinct errors.
 - `execute` returns the affected row count from CommandComplete. `batch_execute` runs trusted SQL through the simple-query protocol, discarding results. Never interpolate untrusted values into a batch.
 - `simple_query` retains ordered `RowDescription`, `Row` and `CommandComplete` messages across multiple trusted statements. Use `messages.get(index)`, then `SimpleQueryRow::try_get(column, &mut buffer)` for the exact text bytes.
+
+### Typed fields and arrays
+
+`Params::push`, `Row::try_get` and `Row::try_get_by_name` accept
+`types::Uuid([u8; 16])`, `Date(i32)` in days since 2000-01-01 and
+`Timestamp(i64)` or `TimestampTz(i64)` in microseconds since that epoch
+(UTC for timestamptz). These preserve PostgreSQL's raw infinity values.
+`Text<N>` accepts TEXT and VARCHAR on read and uses TEXT on write.
+`Bytes<N>` carries arbitrary BYTEA data. Each owns its first `len()` bytes.
+
+Use `Array<T, N>` for at most N elements in one dimension.
+`push_null()` adds a NULL slot. `Option<Array<T, N>>` permits a NULL
+array. `get(i)` uses zero-based indices even when `lower_bound()` differs
+from 1. Empty arrays use the zero-dimensional encoding. The entire
+parameter list still fits in 2048 bytes, including length headers.
+An oversized array fails before modifying the list. See the
+[typed round trips](tests/types.rt).
+
+### Sharing a connection
+
+On a synchronized client outside a transaction, call `into_shared()` to
+obtain a `SharedClient` and a `Connection`. Poll `connection.run()` alongside
+the handles on the same Rokio driver. The [integration test](tests/connection.rt)
+uses `join`. Handles can be cloned and support `query`, `query_one`,
+`query_opt`, `execute`, `query_prepared` and `cancel_token`.
+
+The driver batches ready requests up to 16 exchanges or 4,096 encoded
+bytes, without waiting for the batch to fill. It drains the batch before
+taking another. Each response uses the buffered row limits. Canceling a
+caller discards its reply and leaves accepted SQL running. Dropping the
+last handle lets the driver drain and return `ConnectionStats`. A terminal
+transport error shuts down the driver. Pending callers whose reply
+channels close return `NotReady`. Session state is shared. Keep transactions
+and interactive streaming on an exclusive client.
 
 ### Pipelining
 
@@ -173,6 +244,7 @@ A pipeline does not make a group of statements atomic.
 
 ### Streaming and cancellation
 
+- `simple_query_raw` on a client or transaction streams the same ordered text messages. Await `next()` for `Result<core::Option<SimpleQueryMessage>, Error>`. Each message owns its data. Read to `Ok(None)` or call `finish().await` to discard unread messages and report any later server error. Dropping an unfinished stream leaves the client unavailable. Use trusted SQL only.
 - `query_raw` accepts SQL bytes or a prepared statement and returns a `RowStream`. Await `next()` until `MaybeRow::None`, then inspect `rows_affected()`. Use `finish()` to discard the remaining rows and get the count. Check errors when consuming the stream because PostgreSQL can reject the query after the initial write. Dropping an unfinished stream prevents client reuse. `query_typed_raw` accepts SQL bytes and `Params`. `execute_raw` drains the stream and returns the count.
 - For server-side pagination, use `tx.bind(&statement, &params)` and `tx.query_portal(&portal, max_rows)`. PostgreSQL retains the cursor between calls. Use page sizes from 1 to 64, with a smaller size for wide rows. Zero asks PostgreSQL for all remaining rows. Stop on a short page, then call `tx.close_portal(portal)` or end the transaction. To stream an entire page without collecting it, use `query_portal_raw`.
 - `copy_in` and `copy_out` use one trusted COPY statement and stream raw payloads. For input, await `sink.send(&bytes, len)` for each chunk, then await `sink.finish()` for the row count. `sink.abort()` sends CopyFail and returns PostgreSQL's database error after synchronization. For output, await `stream.next(&mut buffer)` until `CopyChunk::Done(count)`. `CopyChunk::Data(len)` gives the number of bytes written. A short buffer returns `Capacity` and preserves the pending chunk for retry. Dropping either stream before synchronization prevents client reuse.
@@ -236,7 +308,8 @@ The [encoder](src/packet.rt) sends Parse, Bind, Describe, Execute and Sync for a
 | SQL | 1,536 bytes without embedded NULs |
 | Parameters | 16 values sharing 2,048 bytes including four length bytes per value |
 | Savepoints | 15 nested levels. Active names must be distinct and use 1 to 63 ASCII letters, digits or underscores |
-| Simple query result | 64 messages sharing 4,096 bytes, including all frame headers |
+| Streamed simple query | 16 columns and 4,096 bytes for names and field data per row. No total message limit |
+| Collected simple query | 64 messages sharing 4,096 bytes, including all frame headers |
 | COPY | 4,091 payload bytes per frame. The stream can span any number of frames |
 | Notification backlog | 4,096 bytes including frame headers. Overflow makes the connection unavailable |
 | Row stream | 16 columns and 4,096 bytes for names, field lengths and values per row |
@@ -245,9 +318,17 @@ The [encoder](src/packet.rt) sends Parse, Bind, Describe, Execute and Sync for a
 
 These buffers also apply to `execute` when a statement returns rows. A row-count or result-byte overflow drains to ReadyForQuery and returns `Error::Capacity`. A frame or column overflow, cancellation during I/O, EOF, malformed reply or transport failure makes the client unavailable. Drop it and reconnect. Large chains of awaits can exhaust the stack. The tests drive separate operation groups on the same client with `block_on`.
 
-Missing features include automatic pipelining of independent futures, text-protocol streaming and a separate connection driver. No tracing or error-reporting library is required.
+Missing features include automatic pipelining of independent futures and a separate connection driver. No tracing or error-reporting library is required.
 
 ## Tests
+
+[Text streaming tests](tests/text.rt) read 500 rows, switch descriptions
+between statements, drain errors and exercise transaction and drop behavior.
+For transport-free tests, use `wire::Decoder::text_stream()`, feed up to
+one frame at a time, and call `take_text()` whenever `text_ready()` is true
+before feeding additional bytes. The focused theorem and typing checks
+for `wire-valid_text` cover the permitted text tags and description state.
+They leave frame parsing, I/O and connection recovery to separate checks.
 
 The [pipeline tests](tests/pipeline.rt) exercise ordered results, prepared
 parameters, error recovery, transaction rollback, capacity, cancellation

@@ -20,7 +20,23 @@ fn broken<const N: usize>(bytes: &[u8; N]) -> bool {
     match feed(&mut d, bytes) { Err(_) => true, _ => false }
 }
 
+// Decode through the same public COPY and FromSql APIs used by a client.
+fn decode_array<const N: usize>(tail: &[u8; N]) -> Result<(), Error> {
+    let mut d = match Decoder::new(&[1007u32]) { Ok(d) => d, Err(e) => return Err(e) };
+    if let Err(e) = feed(&mut d, b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0\0\x01\0\0\0\x1c") { return Err(e); }
+    if let Err(e) = feed(&mut d, b"\0\0\0\x01\0\0\0\0\0\0\0\x17\0\0\0\x01\0\0\0\x01") { return Err(e); }
+    if let Err(e) = feed(&mut d, tail) { return Err(e); }
+    let row = match d.take_row() { Ok(r) => r, Err(e) => return Err(e) };
+    match row.try_get::<rokio_postgres::types::Array<i32, 1>>(0) {
+        Ok(_) => Ok(()), Err(e) => Err(e),
+    }
+}
+
 pub fn check() -> u8 {
+    if let Err(_) = decode_array(b"\0\0\0\x04\0\0\0\x01") { return 27; }
+    match decode_array(b"\0\0\0\x05\0\0\0\x01") { Err(Error::Protocol(20)) => {}, _ => return 28 }
+    match decode_array(b"\xff\xff\xff\xff\0\0\0\x01") { Err(Error::Protocol(20)) => {}, _ => return 29 }
+    match decode_array(b"\xff\xff\xff\xfe\0\0\0\x01") { Err(Error::Protocol(20)) => {}, _ => return 30 }
     let mut d = match Decoder::new(&[INT4]) { Ok(d) => d, _ => return 11 };
     // Low flag bits and header extensions are skippable.
     let header = b"PGCOPY\n\xff\r\n\0\0\0\0\x01\0\0\0\x02xy";
