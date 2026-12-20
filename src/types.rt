@@ -6,6 +6,10 @@ pub const BYTEA: u32 = 17;
 pub const INT8: u32 = 20;
 pub const INT2: u32 = 21;
 pub const INT4: u32 = 23;
+pub const FLOAT4: u32 = 700;
+pub const FLOAT8: u32 = 701;
+pub const OID: u32 = 26;
+pub const CHAR: u32 = 18;
 pub const TEXT: u32 = 25;
 pub const VARCHAR: u32 = 1043;
 
@@ -79,13 +83,19 @@ impl Params {
     }
 
     fn number(&mut self, oid: u32, size: usize, value: i64) -> Result<(), Error> {
+        // Complement the magnitude of value + 1 so the minimum i64 fits.
+        let bits = if value < 0 { 18446744073709551615u64 - (-(value + 1)) as u64 }
+            else { value as u64 };
+        self.bits(oid, size, bits)
+    }
+
+    fn bits(&mut self, oid: u32, size: usize, mut bits: u64) -> Result<(), Error>
+        requires { size ≤ 8 }
+    {
         let at = match self.reserve(oid, size, false) {
             Ok(pos) => pos,
             Err(e) => return Err(e),
         };
-        // Complement the magnitude of value + 1 so the minimum i64 fits.
-        let mut bits = if value < 0 { 18446744073709551615u64 - (-(value + 1)) as u64 }
-            else { value as u64 };
         let mut left = size;
         while left > 0 {
             left -= 1;
@@ -102,6 +112,14 @@ impl Params {
     pub fn int2(&mut self, value: i16) -> Result<(), Error> { self.number(INT2, 2, value as i64) }
     pub fn int4(&mut self, value: i32) -> Result<(), Error> { self.number(INT4, 4, value as i64) }
     pub fn int8(&mut self, value: i64) -> Result<(), Error> { self.number(INT8, 8, value) }
+
+    pub fn float4(&mut self, value: f32) -> Result<(), Error> {
+        self.bits(FLOAT4, 4, value.to_bits() as u64)
+    }
+
+    pub fn float8(&mut self, value: f64) -> Result<(), Error> {
+        self.bits(FLOAT8, 8, value.to_bits())
+    }
 
     pub fn raw<const N: usize>(&mut self, oid: u32, bytes: &[u8; N], len: usize) -> Result<(), Error> {
         if len > N { return Err(Error::Capacity(N)); }
@@ -141,4 +159,68 @@ impl FromSql for i32 {
 }
 impl FromSql for i64 {
     fn from_sql(row: &crate::Row, column: usize) -> Result<i64, Error> { row.int8(column) }
+}
+
+/// Static type information for a NULL value, which carries no payload.
+pub trait SqlType { fn oid() -> u32; }
+macro_rules! sql_type {
+    ($t:ty, $oid:expr) => { impl SqlType for $t { fn oid() -> u32 { $oid } } };
+}
+sql_type!(bool, BOOL);
+sql_type!(i8, CHAR);
+sql_type!(i16, INT2);
+sql_type!(i32, INT4);
+sql_type!(i64, INT8);
+sql_type!(u32, OID);
+sql_type!(f32, FLOAT4);
+sql_type!(f64, FLOAT8);
+
+impl<T: SqlType + ToSql> ToSql for core::Option<T> {
+    fn to_sql(&self, p: &mut Params) -> Result<(), Error> {
+        match self { core::Option::Some(v) => v.to_sql(p), core::Option::None => p.null(T::oid()) }
+    }
+}
+
+impl<T: SqlType + FromSql> FromSql for core::Option<T> {
+    fn from_sql(row: &crate::Row, column: usize) -> Result<Self, Error> {
+        let oid = match row.column_type(column) { Ok(v) => v, Err(e) => return Err(e) };
+        if oid != T::oid() { return Err(Error::WrongType(oid)); }
+        match row.is_null(column) {
+            Ok(true) => Ok(core::Option::None),
+            Ok(false) => match T::from_sql(row, column) {
+                Ok(v) => Ok(core::Option::Some(v)), Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl ToSql for i8 {
+    fn to_sql(&self, p: &mut Params) -> Result<(), Error> { p.number(CHAR, 1, *self as i64) }
+}
+impl ToSql for u32 {
+    fn to_sql(&self, p: &mut Params) -> Result<(), Error> { p.bits(OID, 4, *self as u64) }
+}
+impl ToSql for f32 {
+    fn to_sql(&self, p: &mut Params) -> Result<(), Error> { p.float4(*self) }
+}
+impl ToSql for f64 {
+    fn to_sql(&self, p: &mut Params) -> Result<(), Error> { p.float8(*self) }
+}
+
+impl FromSql for f32 {
+    fn from_sql(row: &crate::Row, column: usize) -> Result<f32, Error> { row.float4(column) }
+}
+impl FromSql for f64 {
+    fn from_sql(row: &crate::Row, column: usize) -> Result<f64, Error> { row.float8(column) }
+}
+impl FromSql for i8 {
+    fn from_sql(row: &crate::Row, column: usize) -> Result<i8, Error> {
+        match row.number(column, CHAR, 1) { Ok(n) => Ok(n as i8), Err(e) => Err(e) }
+    }
+}
+impl FromSql for u32 {
+    fn from_sql(row: &crate::Row, column: usize) -> Result<u32, Error> {
+        match row.bits(column, OID, 4) { Ok(n) => Ok(n as u32), Err(e) => Err(e) }
+    }
 }

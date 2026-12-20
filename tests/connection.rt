@@ -1,0 +1,81 @@
+use rokio_postgres::{Client, Error, Params, Rows, SharedClient, Statement};
+use rokio::future::join;
+use rokio::time::timeout;
+
+fn value(rows: &Rows, n: i32) -> bool {
+    let row = match rows.get(0) { Ok(v) => v, _ => return false };
+    match row.int4(0) { Ok(v) => v == n, _ => false }
+}
+
+async fn use_handles(client: SharedClient, stmt: Statement) -> u8 {
+    let second = client.clone();
+    let p = Params::new();
+    let mut params = Params::new();
+    if let Err(_) = params.int4(20) { return 1; }
+    let ((a, b), c) = join(join(client.query(b"SELECT 11", &p), second.query(b"SELECT 1/0", &p)),
+        client.query_prepared(&stmt, &params)).await;
+    match a { Ok(v) => if !value(&v, 11) { return 2; }, _ => return 3 }
+    match b { Err(Error::Database(_)) => {}, _ => return 4 }
+    match c { Ok(v) => if !value(&v, 21) { return 5; }, _ => return 6 }
+    // Drop a pending caller after its packet was accepted. The following
+    // reply must go to the second handle even though the first receiver left.
+    let (slow, next) = join(timeout(3, client.query(b"SELECT 12 FROM pg_sleep(0.04)", &p)),
+        second.query_one(b"SELECT 44", &p)).await;
+    if let Ok(_) = slow { return 7; }
+    match next { Ok(v) => match v.int4(0) { Ok(44) => {}, _ => return 8 }, _ => return 9 }
+    let mut big = Params::new();
+    if let Err(_) = big.bytea(&[5u8; 2044]) { return 10; }
+    let sql = b"SELECT octet_length($1::bytea)";
+    let (x, y) = join(client.query(sql, &big), second.query(sql, &big)).await;
+    match (x, y) {
+        (Ok(a), Ok(b)) => if !value(&a, 2044) || !value(&b, 2044) { return 11; },
+        _ => return 12,
+    }
+    0
+}
+
+async fn check(port: u16) -> u8 {
+    let mut client = match Client::connect_loopback(port).await { Ok(v) => v, _ => return 13 };
+    let code = scalar_types(&mut client).await;
+    if code != 0 { return code; }
+    let stmt = match client.prepare(b"SELECT $1::int4 + 1").await { Ok(v) => v, _ => return 14 };
+    let (handle, driver) = match client.into_shared() { Ok(v) => v, _ => return 15 };
+    let (result, end) = join(use_handles(handle, stmt), driver.run()).await;
+    if result != 0 { return result; }
+    // 3 requests, then 2 requests, then two full packets in separate batches.
+    match end {
+        Ok(stats) => if stats.batches != 4 || stats.queries != 7 { return 16; },
+        Err(_) => return 17,
+    }
+    0
+}
+
+pub fn run(port: u16) -> u8 {
+    match rokio::block_on(timeout(5000, check(port))) { Ok(Ok(v)) => v, _ => 18 }
+}
+
+async fn scalar_types(client: &mut Client) -> u8 {
+    use core::Option;
+    let mut p = Params::new();
+    let negative_zero = f32::from_bits(2147483648);
+    let value = f64::from_bits(13830554455654793216);
+    let absent: Option<i32> = Option::None;
+    if let Err(_) = p.push(&negative_zero) { return 19; }
+    if let Err(_) = p.push(&value) { return 20; }
+    if let Err(_) = p.push(&absent) { return 21; }
+    if let Err(_) = p.push(&Option::Some(42i16)) { return 22; }
+    if let Err(_) = p.push(&4294967295u32) { return 23; }
+    if let Err(_) = p.push(&-45i8) { return 24; }
+    let row = match client.query_one(b"SELECT $1,$2,$3,$4,$5,$6,'Infinity'::float8", &p).await {
+        Ok(r) => r, _ => return 25,
+    };
+    match row.try_get::<f32>(0) { Ok(v) => if v.to_bits() != negative_zero.to_bits() { return 26; }, _ => return 27 }
+    match row.try_get::<f64>(1) { Ok(v) => if v.to_bits() != value.to_bits() { return 28; }, _ => return 29 }
+    match row.try_get::<Option<i32>>(2) { Ok(Option::None) => {}, _ => return 30 }
+    match row.try_get::<Option<f32>>(2) { Err(Error::WrongType(23)) => {}, _ => return 31 }
+    match row.try_get::<Option<i16>>(3) { Ok(Option::Some(42)) => {}, _ => return 32 }
+    match row.try_get::<u32>(4) { Ok(4294967295) => {}, _ => return 33 }
+    match row.try_get::<i8>(5) { Ok(-45) => {}, _ => return 34 }
+    match row.float8(6) { Ok(v) => if v.to_bits() != 9218868437227405312 { return 35; }, _ => return 36 }
+    0
+}

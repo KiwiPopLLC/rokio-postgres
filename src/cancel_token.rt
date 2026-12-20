@@ -2,7 +2,7 @@
 use crate::{Error, packet::Packet};
 use crate::transport::{Security, Transport};
 
-#[derive(Drop)]
+#[derive(Copy, Drop)]
 pub struct CancelToken {
     pub(crate) security: Security,
     pub(crate) endpoint: rokio::net::SocketAddr,

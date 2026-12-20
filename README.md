@@ -1,6 +1,6 @@
 # rokio-postgres
 
-An experimental asynchronous PostgreSQL client for [Rattle](https://github.com/anthropics/rattle) on [Rokio](https://github.com/KiwiPopLLC/rokio). The API follows [tokio-postgres](https://docs.rs/tokio-postgres/latest/tokio_postgres/) where Rattle's bootstrap core permits it. Each client owns an IP socket. Awaiting a request drives that connection directly.
+An experimental asynchronous PostgreSQL client for [Rattle](https://github.com/anthropics/rattle) on [Rokio](https://github.com/KiwiPopLLC/rokio). The API follows [tokio-postgres](https://docs.rs/tokio-postgres/latest/tokio_postgres/) where Rattle's bootstrap core permits it. A client drives an IP socket directly or transfers it to a connection task. Use [Rokio PR 19](https://github.com/KiwiPopLLC/rokio/pull/19) or its merged revision for owned request channels.
 
 ```rattle
 use rokio_postgres::{Client, Error, Params};
@@ -37,9 +37,7 @@ challenges return `UnsupportedAuth`. The default sends no password.
 
 ### Native TLS and SCRAM-SHA-256-PLUS
 
-Use the optional `rokio_postgres_native` crate with OpenSSL 3 and
-[Rokio PR 18](https://github.com/KiwiPopLLC/rokio/pull/18) or its merged
-revision. The ordinary manifest still requires no foreign library.
+Use the optional `rokio_postgres_native` crate with OpenSSL 3. The ordinary manifest still requires no foreign library.
 
 ```rattle
 let client = rokio_postgres_native::connect(
@@ -106,7 +104,7 @@ successful query, invalid credentials and rejection of remote password use.
 ## Supported operations
 
 - `Config::new()` defaults to port 5432, user `postgres` and database `postgres`. Set `port`, `user`, `dbname` and `application_name`, then await `config.connect()` or `connect(&config)`. Startup names accept 1 to 63 nonzero bytes.
-- `Params` supports `push` via `types::ToSql`, plus `int2`, `int4`, `int8`, `boolean`, `text`, `bytea`, typed `null(oid)` and `raw(oid, bytes, len)`. SQL stays separate from parameter bytes. Native integer and bool values use network-order binary encodings.
+- `Params` supports `push` via `types::ToSql`, plus `int2`, `int4`, `int8`, `boolean`, `text`, `bytea`, typed `null(oid)` and `raw(oid, bytes, len)`. SQL stays separate from parameter bytes. Native integers, booleans, `f32` (FLOAT4), `f64` (FLOAT8), `u32` (OID) and `i8` (internal CHAR) use network-order binary encodings. `core::Option<T>` uses `SqlType` to preserve type checks for NULL on both write and read.
 - `query_int4` and `wire::encode` keep the original one-parameter API with a 448-byte SQL limit.
 - `query` returns owned `Rows`. Call `len` and `get(index)` to read each `Row`. Use `query_one` for exactly one result or `query_opt` for zero or one (`MaybeRow`). Cardinality mismatches return `Error::RowCount`.
 - `query_scalar` requires exactly one column. Use `get::<i32>(index)` or another `FromSql` type on the result. `query_one_scalar` returns a single typed value. `query_opt_scalar` returns `MaybeScalar`, where absence means the query returned no rows. A NULL field still returns `Error::Null`.
@@ -115,6 +113,23 @@ successful query, invalid credentials and rejection of remote password use.
 - `Row` supports `column_index` by exact name, `column_type`, `is_null`, `try_get` via `types::FromSql`, explicit signed integer and bool accessors, and `bytes` into a caller-owned buffer. Indices start at zero. Type mismatches, SQL NULL and missing columns are distinct errors.
 - `execute` returns the affected row count from CommandComplete. `batch_execute` runs trusted SQL through the simple-query protocol, discarding results. Never interpolate untrusted values into a batch.
 - `simple_query` retains ordered `RowDescription`, `Row` and `CommandComplete` messages across multiple trusted statements. Use `messages.get(index)`, then `SimpleQueryRow::try_get(column, &mut buffer)` for the exact text bytes.
+
+### Sharing a connection
+
+On a synchronized client outside a transaction, call `into_shared()` to
+obtain a `SharedClient` and a `Connection`. Poll `connection.run()` alongside
+the handles on the same Rokio driver. The [integration test](tests/connection.rt)
+uses `join`. Handles can be cloned and support `query`, `query_one`,
+`query_opt`, `execute`, `query_prepared` and `cancel_token`.
+
+The driver batches ready requests up to 16 exchanges or 4,096 encoded
+bytes, without waiting for the batch to fill. It drains the batch before
+taking another. Each response uses the buffered row limits. Canceling a
+caller discards its reply and leaves accepted SQL running. Dropping the
+last handle lets the driver drain and return `ConnectionStats`. A terminal
+transport error shuts down the driver. Pending callers whose reply
+channels close return `NotReady`. Session state is shared. Keep transactions
+and interactive streaming on an exclusive client.
 
 ### Pipelining
 

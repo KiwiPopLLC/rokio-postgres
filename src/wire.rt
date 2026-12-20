@@ -3,7 +3,7 @@ use crate::{Rows, Params};
 pub use crate::packet::Packet;
 
 /// Linux errors retain their negative errno. Query and frame offsets start at zero.
-#[derive(Drop)]
+#[derive(Copy, Drop)]
 pub enum Error {
     Tls,
     Scram,

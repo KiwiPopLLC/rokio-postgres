@@ -40,6 +40,10 @@ impl Statement {
 impl Statement {
     pub(crate) fn validate(&self, params: &Params, client: &crate::Client) -> Result<(), Error> {
         if !client.owns(self.backend, self.key, self.endpoint) { return Err(Error::WrongConnection); }
+        self.check_params(params)
+    }
+
+    pub(crate) fn check_params(&self, params: &Params) -> Result<(), Error> {
         if self.count != params.len() { return Err(Error::ParameterCount(self.count)); }
         let mut i = 0usize;
         while i < self.count {
