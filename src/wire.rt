@@ -16,6 +16,7 @@ pub enum Error {
     Database([u8; 5]),
     UnsupportedAuth(u32),
     NotReady,
+    PoolClosed,
     NoNotification,
     Capacity(usize),
     Column(usize),

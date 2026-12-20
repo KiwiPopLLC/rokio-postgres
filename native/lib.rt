@@ -156,3 +156,19 @@ async fn authenticate<const H: usize, const C: usize, const P: usize>(
     if let Err(e) = scram::login(&mut stream, password, require_plus).await { return Err(e); }
     rokio_postgres::finish_startup(config, stream).await
 }
+
+/// Borrow credentials and verification inputs for the pool lifetime.
+/// Every new socket uses verified TLS and the configured binding policy.
+#[derive(Drop)]
+pub struct TlsConnector<'a, const H: usize, const C: usize, const P: usize> {
+    pub config: Config,
+    pub hostname: &'a [u8; H],
+    pub ca_file: &'a [u8; C],
+    pub password: &'a [u8; P],
+}
+
+impl<'a, const H: usize, const C: usize, const P: usize> rokio_postgres::Connector for TlsConnector<'a, H, C, P> {
+    fn open(&self) -> impl Future<Output = Result<Client, Error>> + Drop {
+        connect(&self.config, self.hostname, self.ca_file, self.password)
+    }
+}

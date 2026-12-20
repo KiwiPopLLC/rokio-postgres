@@ -58,6 +58,52 @@ any network traffic. The usual 16-parameter and 2,048-byte limits apply.
   covers the single-parameter count check. Execution still depends on
   the client, stream and server.
 
+## Bounded connection pools
+
+Share one `PgPool<N>` by reference among tasks on one Rokio driver.
+The pool owns its configuration and opens sockets on demand. Choose
+a small positive capacity. Each slot reserves inline storage for a full
+client, including its protocol buffers. Check the stack budget of the
+calling task. Up to 32 pending acquisitions can wait in FIFO order.
+
+```rattle
+use rokio_postgres::{Config, Error, PgPool, query};
+
+async fn read(pool: &PgPool<2>, id: i32) -> Result<i32, Error> {
+    let q = query(b"SELECT $1::int4").bind(&id);
+    pool.fetch_scalar(&q).await
+}
+```
+
+Use `PgPool::<2>::connect_lazy(config)` for local connections. This uses
+`Config::connect` and rejects required TLS or channel binding. For verified
+TLS, link the optional native adapter and use
+`Pool::<_, 2>::with_connector(TlsConnector { config, hostname, ca_file, password })`.
+The connector borrows the three byte arrays for the pool lifetime. Set
+`config.channel_binding(ChannelBinding::Require)` to require SCRAM-PLUS.
+See the [native pool test](tests/native.rt). A custom `Connector` must
+open fresh sessions with one consistent identity and security policy.
+
+- `fetch_one`, `fetch_optional`, `fetch_all`, `fetch_scalar` and `execute`
+  borrow a query and return the session after use. A failed reset closes
+  the session and preserves the original query result. An idle health
+  check may cause a reconnect before sending SQL. Queries are never replayed.
+- For streaming or transactions, await `pool.acquire()`. The lease implements
+  `Executor` and has a `transaction()` method. Finish the stream or transaction,
+  then await `lease.release()` to return the connection. Release checks for
+  an idle session and runs `DISCARD ALL`. Prepared statements, temporary
+  tables, settings and LISTEN registrations do not survive checkout.
+- Dropping a lease or cancelling an in-flight operation closes its socket
+  and returns the permit. Use `rokio::time::timeout` to bound waits.
+  Closing a socket cannot undo an already committed statement.
+- `available()` counts free permits. `close()` closes idle sockets and wakes
+  waiters with `Error::PoolClosed`. Existing borrowers can finish.
+
+[Pool tests](tests/pool.rt) exercise reuse, session isolation, cancellation,
+parallel acquisition and shutdown. The focused AnTT check `pool-reusable`
+covers the ready flag, idle status and transaction depth decision. It
+does not prove scheduling, cleanup, transport or server behavior.
+
 ## Endpoints and authentication
 
 `Config::hostaddr([127, 0, 0, 1])` selects the default address explicitly.
