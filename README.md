@@ -1,6 +1,6 @@
 # rokio-postgres
 
-> **Developer preview · v0.1.0-preview.1** · [Install the libraries](https://github.com/KiwiPopLLC/raxum/tree/v0.1.0-preview.1/docs) · [Verification](CHANGELOG.md) · [Contribute](CONTRIBUTING.md) · [Security](SECURITY.md)
+> **Developer preview · v0.1.0-preview.1** · [Install the libraries](https://github.com/KiwiPopLLC/raxum/tree/main/docs) · [Verification](CHANGELOG.md) · [Contribute](CONTRIBUTING.md) · [Security](SECURITY.md) · [Apache-2.0](LICENSE)
 
 An experimental asynchronous PostgreSQL client for [Rattle](https://github.com/anthropics/rattle) on [Rokio](https://github.com/KiwiPopLLC/rokio). The API follows [tokio-postgres](https://docs.rs/tokio-postgres/latest/tokio_postgres/) where Rattle's bootstrap core permits it. A client drives an IP socket directly or transfers it to a connection task. Use [Rokio PR 19](https://github.com/KiwiPopLLC/rokio/pull/19) or its merged revision for owned request channels.
 
@@ -464,3 +464,7 @@ contracts. The focused checks use Rattle `3237c1496` and
 cover PLUS preference, strict rejection and the RFC 5929 digest mapping.
 The full theorem remains open. The checks do not establish the OpenSSL
 FFI contracts, TLS handshake or SCRAM transcript correctness.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
