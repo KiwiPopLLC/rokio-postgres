@@ -1,5 +1,7 @@
 # rokio-postgres
 
+> **Developer preview · v0.1.0-preview.1** · [Install the libraries](https://github.com/KiwiPopLLC/raxum/tree/v0.1.0-preview.1/docs) · [Verification](CHANGELOG.md) · [Contribute](CONTRIBUTING.md) · [Security](SECURITY.md)
+
 An experimental asynchronous PostgreSQL client for [Rattle](https://github.com/anthropics/rattle) on [Rokio](https://github.com/KiwiPopLLC/rokio). The API follows [tokio-postgres](https://docs.rs/tokio-postgres/latest/tokio_postgres/) where Rattle's bootstrap core permits it. A client drives an IP socket directly or transfers it to a connection task. Use [Rokio PR 19](https://github.com/KiwiPopLLC/rokio/pull/19) or its merged revision for owned request channels.
 
 ```rattle
