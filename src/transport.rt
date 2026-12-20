@@ -3,6 +3,7 @@ use rokio::net::{SocketAddr, TcpStream, UnixAddr, UnixStream};
 use rokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::{Config, Error, Packet};
 
+impl core::clone::Clone for Security { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 pub enum Security {
     Plain,
@@ -16,7 +17,7 @@ pub struct Session {
     state: *mut u8,
     step: unsafe fn(*mut u8, u8, *mut u8, usize) -> isize,
     free: unsafe fn(*mut u8),
-    binding: core::Option<unsafe fn(*mut u8, &mut [u8; 64]) -> Result<usize, Error>>,
+    binding: core::option::Option<unsafe fn(*mut u8, &mut [u8; 64]) -> Result<usize, Error>>,
 }
 
 impl Session {
@@ -26,7 +27,7 @@ impl Session {
     /// free must release state exactly once without closing the borrowed fd.
     pub unsafe fn new(state: *mut u8, step: unsafe fn(*mut u8, u8, *mut u8, usize) -> isize,
         free: unsafe fn(*mut u8)) -> Session {
-        Session { state, step, free, binding: core::Option::None }
+        Session { state, step, free, binding: core::option::Option::None }
     }
 
     /// Safety: the callback must accept this session's state after handshake,
@@ -35,7 +36,7 @@ impl Session {
     pub unsafe fn with_server_end_point(mut self,
         binding: unsafe fn(*mut u8, &mut [u8; 64]) -> Result<usize, Error>,
     ) -> Self {
-        self.binding = core::Option::Some(binding);
+        self.binding = core::option::Option::Some(binding);
         self
     }
 
@@ -60,6 +61,7 @@ impl Drop for Session {
     }
 }
 
+impl core::clone::Clone for Endpoint { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 pub(crate) enum Endpoint { Ip(SocketAddr), Unix(UnixAddr) }
 
@@ -134,8 +136,8 @@ impl Transport {
         match &mut self.0 {
             Inner::Plain(_) | Inner::Local(_, _) => Err(Error::Tls),
             Inner::Encrypted(session, _, _) => match &session.binding {
-                core::Option::None => Err(Error::Tls),
-                core::Option::Some(get) => {
+                core::option::Option::None => Err(Error::Tls),
+                core::option::Option::Some(get) => {
                     // Only a completed handshake constructs Encrypted.
                     let n = match unsafe { (*get)(session.state, out) } {
                         Ok(n) => n, Err(e) => return Err(e),

@@ -3,8 +3,8 @@
 use super::{Params, ToSql, FromSql, SqlType, Date, Timestamp, TimestampTz, Uuid};
 use crate::{Error, Row};
 use crate::wire::integer;
-use core::Option;
-use core::Option::{Some, None};
+use core::option::Option;
+use core::option::Option::{Some, None};
 
 pub trait ArrayElement: SqlType { fn array_oid() -> u32; }
 macro_rules! array_type {
@@ -33,7 +33,7 @@ pub struct Array<T, const N: usize> {
 }
 
 impl<T: Drop, const N: usize> Array<T, N> {
-    pub fn new() -> Self { Array { items: core::mem::empty_slots(), len: 0, lower: 1 } }
+    pub fn new() -> Self { Array { items: rokio::support::empty_slots(), len: 0, lower: 1 } }
     pub fn len(&self) -> usize { self.len }
     pub fn is_empty(&self) -> bool { self.len == 0 }
     pub fn lower_bound(&self) -> i32 { self.lower }

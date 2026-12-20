@@ -2,8 +2,8 @@
 //! Each query ends in Sync and has exactly one ordered response.
 use crate::{Client, Error, Params, Rows, ToStatement};
 use crate::wire::Decoder;
-use core::Option;
-use core::Option::{Some, None};
+use core::option::Option;
+use core::option::Option::{Some, None};
 
 #[total]
 fn fits(used: usize, packet: usize) -> bool

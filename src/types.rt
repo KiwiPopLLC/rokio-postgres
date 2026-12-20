@@ -178,20 +178,20 @@ sql_type!(u32, OID);
 sql_type!(f32, FLOAT4);
 sql_type!(f64, FLOAT8);
 
-impl<T: SqlType + ToSql> ToSql for core::Option<T> {
+impl<T: SqlType + ToSql> ToSql for core::option::Option<T> {
     fn to_sql(&self, p: &mut Params) -> Result<(), Error> {
-        match self { core::Option::Some(v) => v.to_sql(p), core::Option::None => p.null(T::oid()) }
+        match self { core::option::Option::Some(v) => v.to_sql(p), core::option::Option::None => p.null(T::oid()) }
     }
 }
 
-impl<T: SqlType + FromSql> FromSql for core::Option<T> {
+impl<T: SqlType + FromSql> FromSql for core::option::Option<T> {
     fn from_sql(row: &crate::Row, column: usize) -> Result<Self, Error> {
         let oid = match row.column_type(column) { Ok(v) => v, Err(e) => return Err(e) };
         if !T::accepts(oid) { return Err(Error::WrongType(oid)); }
         match row.is_null(column) {
-            Ok(true) => Ok(core::Option::None),
+            Ok(true) => Ok(core::option::Option::None),
             Ok(false) => match T::from_sql(row, column) {
-                Ok(v) => Ok(core::Option::Some(v)), Err(e) => Err(e),
+                Ok(v) => Ok(core::option::Option::Some(v)), Err(e) => Err(e),
             },
             Err(e) => Err(e),
         }
@@ -236,6 +236,7 @@ pub const DATE: u32 = 1082;
 pub const TIMESTAMP: u32 = 1114;
 pub const TIMESTAMPTZ: u32 = 1184;
 
+impl core::clone::Clone for Uuid { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 pub struct Uuid(pub [u8; 16]);
 sql_type!(Uuid, UUID);
@@ -260,6 +261,7 @@ impl FromSql for Uuid {
 // epoch, interpreted as UTC only for TIMESTAMPTZ.
 macro_rules! temporal {
     ($name:ident, $ty:ty, $oid:expr, $width:expr) => {
+        impl core::clone::Clone for $name { fn clone(&self) -> Self { *self } }
         #[derive(Copy, Drop)]
         pub struct $name(pub $ty);
         sql_type!($name, $oid);

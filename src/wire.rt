@@ -2,6 +2,7 @@
 use crate::{Rows, Params};
 pub use crate::packet::Packet;
 
+impl core::clone::Clone for Error { fn clone(&self) -> Self { *self } }
 /// Linux errors retain their negative errno. Query and frame offsets start at zero.
 #[derive(Copy, Drop)]
 pub enum Error {

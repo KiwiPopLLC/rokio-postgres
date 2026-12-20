@@ -1,5 +1,5 @@
-use core::Option;
-use core::Option::{None, Some};
+use core::option::Option;
+use core::option::Option::{None, Some};
 use rokio_postgres::{Client, Params, Error};
 use rokio_postgres::types::{Array, Bytes, Text, Date, Timestamp, TimestampTz, Uuid};
 

@@ -1,8 +1,8 @@
 //! Session metadata is owned by Client, independent of the query decoder.
 //! Never log diagnostics automatically. They may include user input.
 use crate::{Client, Error};
-use core::Option;
-use core::Option::{Some, None};
+use core::option::Option;
+use core::option::Option::{Some, None};
 
 fn copy<const N: usize>(bytes: &[u8; 4096], start: usize, end: usize, out: &mut [u8; N])
     -> Result<usize, Error> {

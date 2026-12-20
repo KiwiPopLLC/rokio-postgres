@@ -132,13 +132,13 @@ impl<'a> SimpleQueryStream<'a> {
         SimpleQueryStream { client, done: false, failed: false }
     }
 
-    pub async fn next(&mut self) -> Result<core::Option<SimpleQueryMessage>, Error> {
+    pub async fn next(&mut self) -> Result<core::option::Option<SimpleQueryMessage>, Error> {
         if self.failed { return Err(Error::NotReady); }
-        if self.done { return Ok(core::Option::None); }
+        if self.done { return Ok(core::option::Option::None); }
         match self.client.read_event().await {
-            Ok(false) => { self.done = true; Ok(core::Option::None) }
+            Ok(false) => { self.done = true; Ok(core::option::Option::None) }
             Ok(true) => match self.client.decoder.take_text() {
-                Ok(message) => Ok(core::Option::Some(message)),
+                Ok(message) => Ok(core::option::Option::Some(message)),
                 Err(e) => { self.failed = true; Err(e) }
             }
             Err(e) => { self.failed = true; Err(e) }
@@ -149,8 +149,8 @@ impl<'a> SimpleQueryStream<'a> {
     pub async fn finish(mut self) -> Result<(), Error> {
         loop {
             match self.next().await {
-                Ok(core::Option::Some(_)) => {}
-                Ok(core::Option::None) => return Ok(()),
+                Ok(core::option::Option::Some(_)) => {}
+                Ok(core::option::Option::None) => return Ok(()),
                 Err(e) => return Err(e),
             }
         }

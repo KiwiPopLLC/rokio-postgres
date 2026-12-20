@@ -1,8 +1,8 @@
 //! A single task owns the transport. Concurrent callers enqueue complete
 //! extended queries and each owns a separate one-shot response channel.
 use crate::{CancelToken, Client, Error, MaybeRow, Packet, Params, Row, Rows, Statement};
-use core::Option;
-use core::Option::{Some, None};
+use core::option::Option;
+use core::option::Option::{Some, None};
 use rokio::sync::{mpsc, oneshot};
 
 type Reply = oneshot::Sender<'static, Result<Rows, Error>>;
@@ -22,6 +22,7 @@ pub struct Connection {
     requests: mpsc::Receiver<'static, Request, 16>,
 }
 
+impl core::clone::Clone for ConnectionStats { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 pub struct ConnectionStats { pub batches: u64, pub queries: u64 }
 
@@ -99,7 +100,7 @@ impl Connection {
                     Err(mpsc::error::RecvError::Io(e)) => return Err(Error::Io(e)),
                 },
             };
-            let mut replies: [Option<Reply>; 16] = core::mem::empty_slots();
+            let mut replies: [Option<Reply>; 16] = rokio::support::empty_slots();
             let mut batch = self.client.pipeline();
             if let Err(e) = batch.enqueue(&first.packet) { return Err(e); }
             replies[0] = Some(first.reply);

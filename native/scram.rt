@@ -85,7 +85,7 @@ fn mac<const N: usize>(key: &[u8; 32], data: &[u8; N], len: usize) -> Result<[u8
     // Fixed SHA-256 output and caller-owned key and message, all live through HMAC.
     let result = unsafe { HMAC(EVP_sha256(), &raw const key[0], 32, &raw const *data as *const u8,
         len, &raw mut out[0], &raw mut size) };
-    if core::mem::addr(result) == 0 || size != 32 { return Err(Error::Scram); }
+    if unsafe { core::operations::addr(result) } == 0 || size != 32 { return Err(Error::Scram); }
     Ok(out)
 }
 
@@ -202,7 +202,7 @@ pub(crate) async fn login<const P: usize>(s: &mut Transport, password: &[u8; P],
     let server = checked!(mac(&salted, b"Server Key", 10));
     let mut stored = [0u8; 32];
     // Input and output are distinct SHA-256-sized arrays.
-    if core::mem::addr(unsafe { SHA256(&raw const client[0], 32, &raw mut stored[0]) }) == 0 {
+    if unsafe { core::operations::addr(SHA256(&raw const client[0], 32, &raw mut stored[0])) } == 0 {
         return Err(Error::Scram);
     }
     let mut proof = checked!(mac(&stored, &auth.data, auth.len));
