@@ -9,7 +9,10 @@ pub enum SslMode { Default, Disable, Require }
 pub enum ChannelBinding { Prefer, Require }
 
 
-#[derive(Drop)]
+#[derive(Copy, Drop)]
+pub enum TargetSessionAttrs { Any, ReadWrite, ReadOnly }
+
+#[derive(Copy, Drop)]
 pub(crate) struct Name {
     pub(crate) bytes: [u8; 64],
     pub(crate) len: usize,
@@ -48,6 +51,9 @@ impl Name {
 #[derive(Drop)]
 pub struct Config {
     endpoint: rokio::net::SocketAddr,
+    alternates: [rokio::net::SocketAddr; 7],
+    extra: usize,
+    attrs: TargetSessionAttrs,
     pub(crate) password: Name,
     pub(crate) user: Name,
     pub(crate) dbname: Name,
@@ -68,15 +74,22 @@ impl Config {
         dbname.set(b"postgres");
         Config {
             endpoint: rokio::net::SocketAddr::new([127, 0, 0, 1], 5432),
+            alternates: [rokio::net::SocketAddr::new([127, 0, 0, 1], 5432); 7],
+            extra: 0, attrs: TargetSessionAttrs::Any,
             password: Name::empty(), user, dbname, application_name: Name::empty(), options: Name::empty(),
             unix: [0u8; 108], unix_len: 0, timeout: rokio::time::Duration::from_secs(0),
             ssl: SslMode::Default, binding: ChannelBinding::Prefer,
         }
     }
 
-    pub fn hostaddr(&mut self, ip: [u8; 4]) { self.unix_len = 0; self.endpoint = rokio::net::SocketAddr::new(ip, self.get_port()); }
+    pub fn hostaddr(&mut self, ip: [u8; 4]) {
+        self.unix_len = 0;
+        self.extra = 0;
+        self.endpoint = rokio::net::SocketAddr::new(ip, self.get_port());
+    }
     pub fn hostaddr_v6(&mut self, ip: [u8; 16], scope: u32) {
         self.unix_len = 0;
+        self.extra = 0;
         self.endpoint = rokio::net::SocketAddr::new_v6(ip, self.get_port(), scope);
     }
     pub fn get_hostaddr(&self) -> [u8; 4] { self.endpoint.ip() }
@@ -89,7 +102,40 @@ impl Config {
         self.password.set(bytes)
     }
 
-    pub fn port(&mut self, port: u16) { self.endpoint = self.endpoint.with_port(port); }
+    pub fn port(&mut self, port: u16) {
+        self.endpoint = self.endpoint.with_port(port);
+        let mut i = 0usize;
+        while i < self.extra && i < 7 {
+            self.alternates[i] = self.alternates[i].with_port(port);
+            i += 1;
+        }
+    }
+
+    pub fn target_session_attrs(&mut self, attrs: TargetSessionAttrs) { self.attrs = attrs; }
+    pub fn get_target_session_attrs(&self) -> TargetSessionAttrs { self.attrs }
+
+    pub fn add_endpoint(&mut self, addr: rokio::net::SocketAddr) -> Result<(), Error> {
+        if self.is_unix() || addr.port() == 0 { return Err(Error::InvalidConfig(0)); }
+        if self.extra >= 7 { return Err(Error::Capacity(8)); }
+        self.alternates[self.extra] = addr;
+        self.extra += 1;
+        Ok(())
+    }
+
+    pub fn host_count(&self) -> usize { self.extra + 1 }
+
+    /// Isolate one candidate for a connector. Statements and cancellation
+    /// tokens created during this attempt retain the selected endpoint.
+    pub fn for_host(&self, index: usize) -> Result<Self, Error> {
+        if index > self.extra || index > 7 { return Err(Error::InvalidConfig(index)); }
+        let endpoint = if index == 0 { self.endpoint } else { self.alternates[index-1] };
+        Ok(Config {
+            endpoint, alternates: [endpoint; 7], extra: 0, attrs: self.attrs,
+            user: self.user, dbname: self.dbname, password: self.password, options: self.options,
+            application_name: self.application_name, unix: self.unix, unix_len: self.unix_len,
+            timeout: self.timeout, ssl: self.ssl, binding: self.binding,
+        })
+    }
     pub fn get_port(&self) -> u16 { self.endpoint.port() }
 
     pub fn user<const N: usize>(&mut self, value: &[u8; N]) -> Result<(), Error> {

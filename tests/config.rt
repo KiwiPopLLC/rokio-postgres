@@ -1,6 +1,8 @@
 use rokio_postgres::{Config, Error, Params, SharedClient};
 
 pub fn check() -> u8 {
+    let multi = hosts();
+    if multi != 0 { return multi; }
     let c = match Config::parse(b"postgresql://a%40b@[::1]:6543/my%20db?application_name=foo%2Bbar&connect_timeout=42&channel_binding=require") {
         Ok(v) => v, _ => return 151,
     };
@@ -53,6 +55,14 @@ async fn run(port: u16) -> u8 {
     slow.connect_timeout(rokio::time::Duration::from_millis(20));
     // The listening socket never replies to the startup message.
     match slow.connect().await { Err(Error::Io(-110)) => {}, _ => return 190 }
+    slow.connect_timeout(rokio::time::Duration::from_millis(300));
+    slow.target_session_attrs(rokio_postgres::TargetSessionAttrs::ReadWrite);
+    if let Err(_) = slow.add_endpoint(rokio::net::SocketAddr::new([127, 0, 0, 1], port)) { return 220; }
+    let mut live = match slow.connect().await { Ok(v) => v, _ => return 221 };
+    if let Err(_) = live.check_connection().await { return 222; }
+    let mut read = match Config::parse(b"target_session_attrs=read-only") { Ok(c) => c, _ => return 223 };
+    read.port(port);
+    match read.connect().await { Err(Error::SessionMismatch) => {}, _ => return 224 }
     let mut c = match Config::parse(b"application_name='one two' connect_timeout=3") {
         Ok(v) => v, _ => return 191,
     };
@@ -65,4 +75,28 @@ async fn run(port: u16) -> u8 {
 
 pub fn live(port: u16) -> u8 {
     match rokio::block_on(rokio::time::timeout(5000, run(port))) { Ok(Ok(v)) => v, _ => 194 }
+}
+
+fn hosts() -> u8 {
+    let c = match Config::parse(b"postgres://user@localhost:5433,[::1]:5444,127.0.0.2/app?target_session_attrs=read-write") {
+        Ok(v) => v, _ => return 201,
+    };
+    if c.host_count() != 3 || c.get_port() != 5433 { return 202; }
+    let two = match c.for_host(1) { Ok(v) => v, _ => return 203 };
+    if !two.endpoint().is_ipv6() || two.get_port() != 5444 || two.host_count() != 1 { return 204; }
+    match c.for_host(2) { Ok(v) => if v.get_port() != 5432 { return 205; }, _ => return 206 }
+    if let Ok(_) = c.for_host(3) { return 207; }
+    let mut k = match Config::parse(b"port=5432,6543 hostaddr=::1,127.0.0.1") { Ok(v) => v, _ => return 208 };
+    match k.for_host(1) { Ok(v) => if v.get_port() != 6543 { return 209; }, _ => return 210 }
+    k.hostaddr([127, 0, 0, 1]);
+    if k.host_count() != 1 { return 211; }
+    if let Ok(_) = Config::parse(b"host=localhost,localhost,localhost port=1,2") { return 212; }
+    if let Ok(_) = Config::parse(b"hostaddr=::1,") { return 213; }
+    if let Ok(_) = Config::parse(b"postgres://localhost,,[::1]/app") { return 214; }
+    if let Ok(_) = Config::parse(b"postgres://%2Ftmp,localhost") { return 215; }
+    if let Ok(_) = Config::parse(b"target_session_attrs=invalid") { return 216; }
+    if Error::Tls.retry_host() || Error::Scram.retry_host() || Error::Database(*b"28P01").retry_host() { return 217; }
+    if let Ok(_) = Config::parse(b"host=::1,::1,::1,::1,::1,::1,::1,::1,::1") { return 218; }
+    if let Ok(_) = Config::parse(b"host=localhost port=") { return 219; }
+    0
 }

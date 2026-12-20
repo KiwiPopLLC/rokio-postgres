@@ -44,8 +44,8 @@ or `Config::parse(b"host=/run/postgresql dbname=app application_name='job runner
 support single quotes and backslash escapes. Unsupported settings and
 malformed input return `InvalidConfig` with a byte position.
 
-Choose one numeric host, `localhost` (IPv4 loopback) or a Unix socket
-directory. `hostaddr` takes a numeric IP. The client appends
+Choose numeric hosts, `localhost` (IPv4 loopback) or one Unix socket
+directory. `hostaddr` takes numeric IPs. The client appends
 `/.s.PGSQL.<port>` for a directory. Other options are `port`, `user`,
 `dbname`, `password`, `application_name`, `options`, `connect_timeout`,
 `sslmode` and `channel_binding`. A positive timeout in seconds covers
@@ -58,6 +58,31 @@ as does `channel_binding=require`. The native connector refuses
 separately. A parsed password configures the local cleartext path above.
 `channel_binding=prefer` permits plain SCRAM over verified TLS if PLUS
 is unavailable. See [parsing and rejection tests](tests/config.rt).
+
+### Ordered failover
+
+Use `postgresql://localhost:5433,[::1]:5434/app?target_session_attrs=read-write`
+or `host=localhost,::1 port=5433,5434 dbname=app target_session_attrs=read-write`.
+One port applies to all addresses. A port list must have one entry per
+host. Each decoded keyword value is limited to 108 bytes. URI host entries
+are decoded separately. Choose up to eight IP endpoints. Unix sockets
+cannot be mixed with IPs.
+
+For a programmatic configuration, set the first address with `hostaddr`
+or `hostaddr_v6` and append addresses with `add_endpoint`. Setting a new
+first address clears the list. `port` sets every configured port.
+`host_count()` and `for_host(index)` inspect candidates in order.
+
+Every candidate gets its own connection deadline. The default `any`
+accepts the first successful startup. `read-only` and `read-write`
+check the server's `transaction_read_only` setting after authentication.
+This tests session mode, not the privileges of a particular user.
+The client advances on a session mismatch, I/O failure or EOF. Other
+errors, including certificate and server authentication failures, stop
+the attempt. If all candidates fail, the last error is returned.
+The native connector uses the same verified hostname, CA and SCRAM policy
+for every address. Statements and cancellation tokens remain bound to the
+chosen backend. An established session never reconnects automatically.
 
 ### Unix sockets
 

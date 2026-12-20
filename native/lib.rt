@@ -114,14 +114,31 @@ fn copy<const N: usize, const M: usize>(input: &[u8; N], out: &mut [u8; M]) -> R
 pub async fn connect<const H: usize, const C: usize, const P: usize>(
     config: &Config, hostname: &[u8; H], ca_file: &[u8; C], password: &[u8; P],
 ) -> Result<Client, Error> {
-    config.with_connect_timeout(authenticate(config, hostname, ca_file, password, config.requires_binding())).await
+    candidates(config, hostname, ca_file, password, config.requires_binding()).await
 }
 
 /// Require SCRAM-SHA-256-PLUS and verified TLS. Reject an unbound offer.
 pub async fn connect_plus<const H: usize, const C: usize, const P: usize>(
     config: &Config, hostname: &[u8; H], ca_file: &[u8; C], password: &[u8; P],
 ) -> Result<Client, Error> {
-    config.with_connect_timeout(authenticate(config, hostname, ca_file, password, true)).await
+    candidates(config, hostname, ca_file, password, true).await
+}
+
+async fn candidates<const H: usize, const C: usize, const P: usize>(
+    config: &Config, hostname: &[u8; H], ca_file: &[u8; C], password: &[u8; P], require_plus: bool,
+) -> Result<Client, Error> {
+    let mut i = 0usize;
+    loop {
+        let candidate = match config.for_host(i) { Ok(c) => c, Err(e) => return Err(e) };
+        let attempt = candidate.with_connect_timeout(
+            authenticate(&candidate, hostname, ca_file, password, require_plus)
+        ).await;
+        i += 1;
+        match attempt {
+            Err(e) => if i >= config.host_count() || !e.retry_host() { return Err(e); },
+            Ok(c) => return Ok(c),
+        }
+    }
 }
 
 async fn authenticate<const H: usize, const C: usize, const P: usize>(
