@@ -1,0 +1,87 @@
+//! Optional Ravel adapters for PostgreSQL binary-format JSON and JSONB.
+use ravel::{Serialize, Deserialize};
+use rokio_postgres::{Error, Params, Row};
+use rokio_postgres::types::{FromSql, SqlType, ToSql};
+
+pub const JSON: u32 = 114;
+pub const JSONB: u32 = 3802;
+
+/// Bind JSONB. Accept either JSON or JSONB on read.
+#[derive(Drop)]
+pub struct Json<T>(pub T);
+
+/// Bind and read the unversioned JSON type.
+#[derive(Drop)]
+pub struct JsonText<T>(pub T);
+
+impl<T> SqlType for Json<T> {
+    fn oid() -> u32 { JSONB }
+    fn accepts(oid: u32) -> bool { oid == JSON || oid == JSONB }
+}
+
+impl<T> SqlType for JsonText<T> {
+    fn oid() -> u32 { JSON }
+}
+
+fn convert(e: ravel_json::Error) -> Error {
+    match e.kind {
+        ravel_json::Kind::Capacity => Error::Capacity(e.offset),
+        ravel_json::Kind::Io(code) => Error::Io(code),
+        ravel_json::Kind::Schema(_) => Error::JsonData(e.offset),
+        _ => Error::JsonSyntax(e.offset),
+    }
+}
+
+#[total]
+fn room(len: usize) -> bool
+    ensures { result ≡ true ↔ len < 2044 }
+{
+    len < 2044
+}
+
+fn encode<T: Serialize + Drop>(value: &T, p: &mut Params, oid: u32) -> Result<(), Error> {
+    // The four-byte length prefix is charged separately by Params::raw.
+    let mut bytes = [0u8; 2044];
+    let n = match ravel_json::to_writer(value, &mut bytes) { Ok(n) => n, Err(e) => return Err(convert(e)) };
+    if oid == JSON { return p.raw(JSON, &bytes, n); }
+    if !room(n) { return Err(Error::Capacity(n)); }
+    let mut i = n;
+    while i > 0 { bytes[i] = bytes[i - 1]; i -= 1; }
+    bytes[0] = 1;
+    p.raw(JSONB, &bytes, n + 1)
+}
+
+impl<T: Serialize + Drop> ToSql for Json<T> {
+    fn to_sql(&self, p: &mut Params) -> Result<(), Error> { encode(&self.0, p, JSONB) }
+}
+
+impl<T: Serialize + Drop> ToSql for JsonText<T> {
+    fn to_sql(&self, p: &mut Params) -> Result<(), Error> { encode(&self.0, p, JSON) }
+}
+
+fn decode<T: Deserialize + Drop>(row: &Row, column: usize, allow_binary: bool) -> Result<T, Error> {
+    let oid = match row.column_type(column) { Ok(t) => t, Err(e) => return Err(e) };
+    if oid != JSON && !(allow_binary && oid == JSONB) { return Err(Error::WrongType(oid)); }
+    let mut bytes = [0u8; 4096];
+    let mut n = match row.bytes(column, &mut bytes) { Ok(n) => n, Err(e) => return Err(e) };
+    if oid == JSONB {
+        if n == 0 { return Err(Error::Protocol(column)); }
+        if bytes[0] != 1 { return Err(Error::JsonVersion(bytes[0])); }
+        n -= 1;
+        let mut i = 0usize;
+        while i < n { bytes[i] = bytes[i + 1]; i += 1; }
+    }
+    match ravel_json::from_slice_dynamic(&bytes, n) { Ok(t) => Ok(t), Err(e) => Err(convert(e)) }
+}
+
+impl<T: Deserialize + Drop> FromSql for Json<T> {
+    fn from_sql(row: &Row, column: usize) -> Result<Self, Error> {
+        match decode(row, column, true) { Ok(t) => Ok(Json(t)), Err(e) => Err(e) }
+    }
+}
+
+impl<T: Deserialize + Drop> FromSql for JsonText<T> {
+    fn from_sql(row: &Row, column: usize) -> Result<Self, Error> {
+        match decode(row, column, false) { Ok(t) => Ok(JsonText(t)), Err(e) => Err(e) }
+    }
+}
