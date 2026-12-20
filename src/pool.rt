@@ -1,0 +1,191 @@
+//! A bounded pool for tasks sharing one Rokio driver. No lock spans an
+//! await. A permit follows the socket from connect through session reset.
+use crate::{Client, Config, DbError, Error, Executor, Inbox, MaybeRow, Query, Row, Rows, ToStatement, Transaction};
+use crate::query::Target;
+use crate::types::FromSql;
+use core::option::Option;
+use rokio::sync::{AcquireError, Mutex, Semaphore, SemaphorePermit, TryAcquireError};
+
+#[total]
+fn reusable(ready: bool, status: u8, depth: usize) -> bool
+    ensures { result ≡ true ↔ (ready ≡ true) × (status ≡ 73) × (depth ≡ 0) }
+{
+    ready && status == b'I' && depth == 0
+}
+
+/// All calls must produce new sessions with the same identity and policy.
+pub trait Connector {
+    fn open(&self) -> impl Future<Output = Result<Client, Error>> + Drop;
+}
+
+impl Connector for Config {
+    fn open(&self) -> impl Future<Output = Result<Client, Error>> + Drop { self.connect() }
+}
+
+pub type PgPool<const N: usize> = Pool<Config, N>;
+
+#[derive(Drop)]
+pub struct Pool<C, const N: usize> {
+    connector: C,
+    permits: Semaphore,
+    idle: Mutex<[Option<Client>; N]>,
+}
+
+#[derive(Drop)]
+pub struct PoolConnection<'a, C, const N: usize> {
+    pool: &'a Pool<C, N>,
+    permit: SemaphorePermit<'a>,
+    client: Client,
+}
+
+impl<'a, C: Connector + Drop, const N: usize> Executor for PoolConnection<'a, C, N> {
+    fn target(&mut self) -> Target<'_> { self.client.target() }
+}
+
+impl<'a, C: Connector + Drop, const N: usize> PoolConnection<'a, C, N> {
+    pub fn process_id(&self) -> u32 { self.client.process_id() }
+
+    pub async fn transaction(&mut self) -> Result<Transaction<'_>, Error> {
+        self.client.transaction().await
+    }
+
+    /// Consume the lease. Abandoning it at any point closes the socket.
+    /// Only a completed DISCARD ALL permits reuse by another caller.
+    pub async fn release(mut self) -> Result<(), Error> {
+        if self.pool.is_closed() { return Ok(()); }
+        if !reusable(self.client.ready, self.client.status, self.client.depth) {
+            return Err(Error::NotReady);
+        }
+        if let Err(e) = self.client.batch_execute(b"DISCARD ALL").await { return Err(e); }
+        if self.pool.is_closed() { return Ok(()); }
+        if !reusable(self.client.ready, self.client.status, self.client.depth) {
+            return Err(Error::NotReady);
+        }
+        self.client.inbox = Inbox::new();
+        self.client.notice = DbError::new();
+        self.client.diagnostic = DbError::new();
+        let mut slots = match self.pool.idle.try_lock() {
+            Ok(s) => s, Err(e) => return Err(lock_error(e)),
+        };
+        let mut i = 0usize;
+        while i < N {
+            if let Option::None = slots[i] {
+                slots[i] = Option::Some(self.client);
+                return Ok(());
+            }
+            i += 1;
+        }
+        Err(Error::Capacity(N))
+    }
+}
+
+fn lock_error(e: TryAcquireError) -> Error {
+    match e {
+        TryAcquireError::Io(code) => Error::Io(code),
+        TryAcquireError::Closed => Error::PoolClosed,
+        TryAcquireError::NoPermits => Error::NotReady,
+    }
+}
+
+impl<const N: usize> Pool<Config, N> {
+    /// Allocate bounded storage now and open connections on demand.
+    pub fn connect_lazy(config: Config) -> Result<Self, Error> {
+        if config.requires_tls() { return Err(Error::Tls); }
+        Self::with_connector(config)
+    }
+}
+
+impl<C: Connector + Drop, const N: usize> Pool<C, N> {
+    pub fn with_connector(connector: C) -> Result<Self, Error> {
+        if N == 0 { return Err(Error::InvalidConfig(0)); }
+        let permits = match Semaphore::new(N) { Ok(s) => s, Err(e) => return Err(Error::Io(e)) };
+        let slots: [Option<Client>; N] = rokio::support::empty_slots();
+        let idle = match Mutex::new(slots) { Ok(s) => s, Err(e) => return Err(Error::Io(e)) };
+        Ok(Pool { connector, permits, idle })
+    }
+
+    pub fn is_closed(&self) -> bool { self.permits.is_closed() }
+    pub fn available(&self) -> usize { self.permits.available_permits() }
+
+    /// Wake queued callers and close idle sockets. Current borrowers can finish.
+    pub fn close(&self) -> Result<(), Error> {
+        self.permits.close();
+        let mut slots = match self.idle.try_lock() {
+            Ok(s) => s, Err(e) => return Err(lock_error(e)),
+        };
+        let mut i = 0usize;
+        while i < N { slots[i] = Option::None; i += 1; }
+        Ok(())
+    }
+
+    fn take_idle(&self) -> Result<Option<Client>, Error> {
+        let mut slots = match self.idle.try_lock() {
+            Ok(s) => s, Err(e) => return Err(lock_error(e)),
+        };
+        let mut i = 0usize;
+        while i < N {
+            if let Option::Some(_) = &slots[i] {
+                return Ok(core::mem::replace(&mut slots[i], Option::None));
+            }
+            i += 1;
+        }
+        Ok(Option::None)
+    }
+
+    pub async fn acquire(&self) -> Result<PoolConnection<'_, C, N>, Error> {
+        let permit = match self.permits.acquire().await {
+            Ok(p) => p,
+            Err(AcquireError::Closed) => return Err(Error::PoolClosed),
+            Err(AcquireError::Capacity) => return Err(Error::Capacity(32)),
+            Err(AcquireError::Io(code)) => return Err(Error::Io(code)),
+        };
+        match self.take_idle() {
+            Err(e) => return Err(e),
+            Ok(Option::None) => {},
+            Ok(Option::Some(mut client)) => {
+                let check = client.check_connection().await;
+                if self.is_closed() { return Err(Error::PoolClosed); }
+                if let Ok(()) = check { return Ok(PoolConnection { pool: self, permit, client }); }
+            }
+        }
+        // A dead idle connection may be replaced before the user's SQL is sent.
+        // Never retry a user query, even when its reply is lost.
+        let client = match self.connector.open().await { Ok(c) => c, Err(e) => return Err(e) };
+        if self.is_closed() { return Err(Error::PoolClosed); }
+        Ok(PoolConnection { pool: self, permit, client })
+    }
+
+    // Preserve the original query result. A failed reset discards the
+    // connection and cannot turn a committed write into a retryable error.
+    pub async fn execute<S: ToStatement>(&self, q: &Query<'_, S>) -> Result<u64, Error> {
+        let mut c = match self.acquire().await { Ok(c) => c, Err(e) => return Err(e) };
+        let result = q.execute(&mut c).await;
+        let _ = c.release().await;
+        result
+    }
+
+    pub async fn fetch_one<S: ToStatement>(&self, q: &Query<'_, S>) -> Result<Row, Error> {
+        let mut c = match self.acquire().await { Ok(c) => c, Err(e) => return Err(e) };
+        let result = q.fetch_one(&mut c).await;
+        let _ = c.release().await;
+        result
+    }
+
+    pub async fn fetch_optional<S: ToStatement>(&self, q: &Query<'_, S>) -> Result<MaybeRow, Error> {
+        let mut c = match self.acquire().await { Ok(c) => c, Err(e) => return Err(e) };
+        let result = q.fetch_optional(&mut c).await;
+        let _ = c.release().await;
+        result
+    }
+
+    pub async fn fetch_all<S: ToStatement>(&self, q: &Query<'_, S>) -> Result<Rows, Error> {
+        let mut c = match self.acquire().await { Ok(c) => c, Err(e) => return Err(e) };
+        let result = q.fetch_all(&mut c).await;
+        let _ = c.release().await;
+        result
+    }
+
+    pub async fn fetch_scalar<T: FromSql, S: ToStatement>(&self, q: &Query<'_, S>) -> Result<T, Error> {
+        match self.fetch_one(q).await { Ok(row) => row.try_get(0), Err(e) => Err(e) }
+    }
+}

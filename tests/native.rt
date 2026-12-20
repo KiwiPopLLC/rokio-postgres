@@ -50,7 +50,29 @@ async fn check() -> u8 {
 }
 
 fn main() -> u8 {
+    match rokio::block_on(rokio::time::timeout(10000, pooled())) {
+        Ok(Ok(0)) => {}, Ok(Ok(n)) => return n, _ => return 27,
+    }
     match rokio::block_on(rokio::time::timeout(10000, check())) {
         Ok(Ok(n)) => n, _ => 8,
     }
+}
+
+async fn pooled() -> u8 {
+    let mut config = Config::new();
+    config.port(54921);
+    config.channel_binding(rokio_postgres::ChannelBinding::Require);
+    let connector = rokio_postgres_native::TlsConnector {
+        config, hostname: b"localhost", ca_file: b"test-ca.pem", password: b"fixture-only",
+    };
+    let pool = match rokio_postgres::Pool::<_, 1>::with_connector(connector) {
+        Ok(p) => p, Err(_) => return 21,
+    };
+    let first = match pool.acquire().await { Ok(c) => c, _ => return 22 };
+    let pid = first.process_id();
+    if let Err(_) = first.release().await { return 23; }
+    let q = rokio_postgres::query(b"SELECT pid FROM pg_stat_ssl WHERE pid=pg_backend_pid() AND ssl");
+    let result: Result<i32, Error> = pool.fetch_scalar(&q).await;
+    match result { Ok(n) => if n as u32 != pid { return 24; }, _ => return 25 }
+    match pool.close() { Ok(()) => 0, _ => 26 }
 }

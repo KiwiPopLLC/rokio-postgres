@@ -1,4 +1,6 @@
 //! Single exchanges and ordered pipelines on exclusively borrowed streams.
+pub mod pool;
+pub use pool::{Connector, PgPool, Pool, PoolConnection};
 pub mod query;
 pub use query::{query, Query, Executor};
 pub mod connection;

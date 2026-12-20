@@ -1,0 +1,108 @@
+use rokio_postgres::{Config, Error, MaybeRow, PgPool, SslMode, query};
+use rokio::future::join;
+use rokio::time::{sleep, timeout};
+
+pub fn local() -> u8 {
+    match PgPool::<0>::connect_lazy(Config::new()) { Err(Error::InvalidConfig(0)) => {}, _ => return 231 }
+    let mut config = Config::new();
+    config.ssl_mode(SslMode::Require);
+    match PgPool::<1>::connect_lazy(config) { Err(Error::Tls) => {}, _ => return 232 }
+    let pool = match PgPool::<1>::connect_lazy(Config::new()) { Ok(p) => p, _ => return 233 };
+    if pool.available() != 1 || pool.is_closed() { return 234; }
+    if let Err(_) = pool.close() { return 235; }
+    match rokio::block_on(pool.acquire()) { Ok(Err(Error::PoolClosed)) => 0, _ => 236 }
+}
+
+async fn reuse(pool: &PgPool<1>) -> u8 {
+    let mut first = match pool.acquire().await { Ok(c) => c, _ => return 1 };
+    let pid = first.process_id();
+    if pool.available() != 0 { return 2; }
+    if let Ok(_) = timeout(5, pool.acquire()).await { return 3; }
+    if let Err(_) = query(b"CREATE TEMP TABLE lease_only(n int)").execute(&mut first).await { return 4; }
+    if let Err(_) = first.release().await { return 5; }
+    if pool.available() != 1 { return 6; }
+    let mut second = match pool.acquire().await { Ok(c) => c, _ => return 7 };
+    if second.process_id() != pid { return 8; }
+    match query(b"SELECT to_regclass('pg_temp.lease_only') IS NULL").fetch_one(&mut second).await {
+        Ok(row) => match row.try_get::<bool>(0) { Ok(true) => {}, _ => return 9 },
+        _ => return 10,
+    }
+    let tx = match second.transaction().await { Ok(tx) => tx, _ => return 11 };
+    if let Err(_) = tx.rollback().await { return 12; }
+    if let Err(_) = second.release().await { return 13; }
+    0
+}
+
+async fn queries(pool: &PgPool<1>) -> u8 {
+    let result: Result<i32, Error> = pool.fetch_scalar(&query(b"SELECT $1::int4").bind(&42i32)).await;
+    match result { Ok(42) => {}, _ => return 14 }
+    match pool.fetch_optional(&query(b"SELECT 1 WHERE false")).await {
+        Ok(MaybeRow::None) => {}, _ => return 15,
+    }
+    match pool.fetch_all(&query(b"SELECT generate_series(1,3)")).await {
+        Ok(rows) => if rows.len() != 3 { return 16; }, _ => return 17,
+    }
+    match pool.execute(&query(b"SELECT 1/0")).await { Err(Error::Database(_)) => {}, _ => return 18 }
+    if let Ok(_) = timeout(10, pool.execute(&query(b"SELECT pg_sleep(0.15)"))).await { return 19; }
+    if pool.available() != 1 { return 20; }
+    match pool.fetch_one(&query(b"SELECT 7")).await {
+        Ok(row) => match row.int4(0) { Ok(7) => {}, _ => return 21 }, _ => return 22,
+    }
+    0
+}
+
+async fn dirty(pool: &PgPool<1>) -> u8 {
+    let mut c = match pool.acquire().await { Ok(c) => c, _ => return 23 };
+    {
+        let tx = match c.transaction().await { Ok(tx) => tx, _ => return 24 };
+    }
+    match c.release().await { Err(Error::NotReady) => {}, _ => return 25 }
+    if pool.available() != 1 { return 26; }
+    {
+        let abandoned = match pool.acquire().await { Ok(c) => c, _ => return 27 };
+    }
+    if pool.available() != 1 { return 28; }
+    0
+}
+
+async fn shutdown(pool: &PgPool<1>) -> Result<(), Error> {
+    sleep(5).await;
+    pool.close()
+}
+
+async fn closing(pool: &PgPool<1>) -> u8 {
+    let mut c = match pool.acquire().await { Ok(c) => c, _ => return 29 };
+    match join(pool.acquire(), shutdown(pool)).await {
+        (Err(Error::PoolClosed), Ok(())) => {}, _ => return 30,
+    }
+    if let Err(_) = query(b"SELECT 1").execute(&mut c).await { return 31; }
+    if let Err(_) = c.release().await { return 32; }
+    match pool.acquire().await { Err(Error::PoolClosed) => 0, _ => 33 }
+}
+
+async fn parallel(pool: &PgPool<2>) -> u8 {
+    let (first, second) = join(pool.acquire(), pool.acquire()).await;
+    match (first, second) {
+        (Ok(a), Ok(b)) => {
+            if a.process_id() == b.process_id() || pool.available() != 0 { return 34; }
+            match join(a.release(), b.release()).await { (Ok(()), Ok(())) => {}, _ => return 35 }
+        },
+        _ => return 36,
+    }
+    if pool.available() != 2 { return 37; }
+    match pool.close() { Ok(()) => 0, _ => 38 }
+}
+
+pub fn run(port: u16) -> u8 {
+    let mut config = Config::new();
+    config.port(port);
+    let pool = match PgPool::<1>::connect_lazy(config) { Ok(p) => p, _ => return 39 };
+    match rokio::block_on(reuse(&pool)) { Ok(0) => {}, Ok(n) => return n, _ => return 40 }
+    match rokio::block_on(queries(&pool)) { Ok(0) => {}, Ok(n) => return n, _ => return 41 }
+    match rokio::block_on(dirty(&pool)) { Ok(0) => {}, Ok(n) => return n, _ => return 42 }
+    match rokio::block_on(closing(&pool)) { Ok(0) => {}, Ok(n) => return n, _ => return 43 }
+    let mut config = Config::new();
+    config.port(port);
+    let pair = match PgPool::<2>::connect_lazy(config) { Ok(p) => p, _ => return 44 };
+    match rokio::block_on(parallel(&pair)) { Ok(n) => n, _ => 45 }
+}
