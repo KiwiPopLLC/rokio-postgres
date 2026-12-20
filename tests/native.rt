@@ -8,8 +8,9 @@ async fn cancel(token: rokio_postgres::CancelToken) -> Result<(), Error> {
 }
 
 async fn check() -> u8 {
-    let mut config = Config::new();
-    config.port(54921);
+    let mut config = match Config::parse(b"postgresql://localhost:54921/postgres?sslmode=verify-full&connect_timeout=5") {
+        Ok(v) => v, _ => return 15,
+    };
     match connect(&config, b"mismatch.invalid", b"test-ca.pem", b"fixture-only").await {
         Err(Error::Tls) => {}, _ => return 1,
     }

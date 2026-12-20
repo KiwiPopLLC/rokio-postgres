@@ -1,0 +1,161 @@
+//! One-dimensional PostgreSQL arrays with a typed element OID and nullable
+//! slots. The binary length headers match those used by Params and Row.
+use super::{Params, ToSql, FromSql, SqlType, Date, Timestamp, TimestampTz, Uuid};
+use crate::{Error, Row};
+use crate::wire::integer;
+use core::Option;
+use core::Option::{Some, None};
+
+pub trait ArrayElement: SqlType { fn array_oid() -> u32; }
+macro_rules! array_type {
+    ($ty:ty, $oid:expr) => {
+        impl ArrayElement for $ty { fn array_oid() -> u32 { $oid } }
+    };
+}
+array_type!(bool, 1000);
+array_type!(i8, 1002);
+array_type!(i16, 1005);
+array_type!(i32, 1007);
+array_type!(i64, 1016);
+array_type!(u32, 1028);
+array_type!(f32, 1021);
+array_type!(f64, 1022);
+array_type!(Uuid, 2951);
+array_type!(Date, 1182);
+array_type!(Timestamp, 1115);
+array_type!(TimestampTz, 1185);
+
+#[derive(Drop)]
+pub struct Array<T, const N: usize> {
+    items: [Option<T>; N],
+    len: usize,
+    lower: i32,
+}
+
+impl<T: Drop, const N: usize> Array<T, N> {
+    pub fn new() -> Self { Array { items: core::mem::empty_slots(), len: 0, lower: 1 } }
+    pub fn len(&self) -> usize { self.len }
+    pub fn is_empty(&self) -> bool { self.len == 0 }
+    pub fn lower_bound(&self) -> i32 { self.lower }
+    pub fn set_lower_bound(&mut self, first: i32) { self.lower = first; }
+
+    pub fn push(&mut self, value: T) -> Result<(), Error> { self.append(Some(value)) }
+    pub fn push_null(&mut self) -> Result<(), Error> { self.append(None) }
+    fn append(&mut self, value: Option<T>) -> Result<(), Error> {
+        if self.len >= N { return Err(Error::Capacity(N)); }
+        self.items[self.len] = value;
+        self.len += 1;
+        Ok(())
+    }
+
+    /// Rust-style zero-based index, independent of the SQL lower bound.
+    pub fn get(&self, i: usize) -> Result<Option<&T>, Error> {
+        if i >= self.len || i >= N { return Err(Error::Column(i)); }
+        match &self.items[i] { Some(v) => Ok(Some(v)), None => Ok(None) }
+    }
+}
+
+impl<T: ArrayElement, const N: usize> SqlType for Array<T, N> {
+    fn oid() -> u32 { T::array_oid() }
+}
+
+fn put(out: &mut [u8; 2044], at: usize, n: u32)
+    requires { at ≤ 2040 }
+{
+    out[at] = (n >> 24) as u8;
+    out[at + 1] = ((n >> 16) & 255) as u8;
+    out[at + 2] = ((n >> 8) & 255) as u8;
+    out[at + 3] = (n & 255) as u8;
+}
+
+#[total]
+fn element_fits(used: usize, len: usize) -> bool
+    ensures { result ≡ true ↔ used + len ≤ 2044 }
+{
+    used <= 2044 && len <= 2044 - used
+}
+
+impl<T: ArrayElement + ToSql + Drop, const N: usize> ToSql for Array<T, N> {
+    fn to_sql(&self, params: &mut Params) -> Result<(), Error> {
+        // Stage the entire array before touching the caller's parameter list.
+        let mut data = [0u8; 2044];
+        put(&mut data, 8, T::oid());
+        if self.len == 0 { return params.raw(T::array_oid(), &data, 12); }
+        if self.len > 506 { return Err(Error::Capacity(self.len)); }
+        let lower = if self.lower < 0 { 4294967295u32 - (-(self.lower + 1)) as u32 }
+            else { self.lower as u32 };
+        if self.lower as i64 + self.len as i64 - 1 > 2147483647 { return Err(Error::Capacity(self.len)); }
+        put(&mut data, 0, 1);
+        put(&mut data, 12, self.len as u32);
+        put(&mut data, 16, lower);
+        let mut at = 20usize;
+        let mut i = 0usize;
+        let mut entry = Params::new();
+        while i < self.len {
+            entry.clear();
+            match &self.items[i] {
+                Some(v) => {
+                    if let Err(e) = v.to_sql(&mut entry) { return Err(e); }
+                    if entry.len() != 1 { return Err(Error::ParameterCount(entry.len())); }
+                    if entry.types[0] != T::oid() { return Err(Error::WrongType(entry.types[0])); }
+                }
+                None => if let Err(e) = entry.null(T::oid()) { return Err(e); },
+            }
+            if entry.bytes[0] == 255 { put(&mut data, 4, 1); }
+            if !element_fits(at, entry.used) { return Err(Error::Capacity(i)); }
+            let mut j = 0usize;
+            while j < entry.used { data[at + j] = entry.bytes[j]; j += 1; }
+            at += entry.used;
+            i += 1;
+        }
+        params.raw(T::array_oid(), &data, at)
+    }
+}
+
+impl<T: ArrayElement + FromSql + Drop, const N: usize> FromSql for Array<T, N> {
+    fn from_sql(row: &Row, column: usize) -> Result<Self, Error> {
+        let oid = match row.column_type(column) { Ok(n) => n, Err(e) => return Err(e) };
+        if oid != T::array_oid() { return Err(Error::WrongType(oid)); }
+        let mut data = [0u8; 4096];
+        let end = match row.bytes(column, &mut data) { Ok(n) => n, Err(e) => return Err(e) };
+        if end < 12 { return Err(Error::Protocol(end)); }
+        let dims = integer(&data, 0);
+        let nulls = integer(&data, 4);
+        let elem = integer(&data, 8);
+        if elem != T::oid() { return Err(Error::WrongType(elem)); }
+        if nulls > 1 { return Err(Error::Protocol(4)); }
+        let mut array = Self::new();
+        if dims == 0 {
+            if end != 12 { return Err(Error::Protocol(12)); }
+            return Ok(array);
+        }
+        if dims != 1 || end < 20 { return Err(Error::Protocol(0)); }
+        let count = integer(&data, 12) as usize;
+        let lower = integer(&data, 16);
+        array.lower = if lower > 2147483647 { -1 - (4294967295u32 - lower) as i32 } else { lower as i32 };
+        if count > N { return Err(Error::Capacity(N)); }
+        if count > (end - 20) / 4 || array.lower as i64 + count as i64 - 1 > 2147483647 {
+            return Err(Error::Protocol(12));
+        }
+        let mut at = 20usize;
+        let mut item = Row::element(&data, elem);
+        while array.len < count {
+            if at > end || end - at < 4 { return Err(Error::Protocol(at)); }
+            let size = integer(&data, at);
+            if size == 4294967295 {
+                if nulls == 0 { return Err(Error::Protocol(at)); }
+                if let Err(e) = array.push_null() { return Err(e); }
+                at += 4;
+            } else {
+                let len = size as usize;
+                if len > end - at - 4 { return Err(Error::Protocol(at)); }
+                item.select_element(at);
+                let v = match T::from_sql(&item, 0) { Ok(v) => v, Err(e) => return Err(e) };
+                if let Err(e) = array.push(v) { return Err(e); }
+                at += 4 + len;
+            }
+        }
+        if at != end { return Err(Error::Protocol(at)); }
+        Ok(array)
+    }
+}

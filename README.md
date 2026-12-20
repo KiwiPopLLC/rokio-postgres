@@ -35,6 +35,30 @@ does not authenticate the local server. Use only a trusted, isolated host
 and a separate local password. Secrets are not zeroized. Unhandled
 challenges return `UnsupportedAuth`. The default sends no password.
 
+### Connection strings
+
+Use `Config::parse(b"postgresql://postgres@[::1]:5432/app?connect_timeout=5")`
+or `Config::parse(b"host=/run/postgresql dbname=app application_name='job runner'")`.
+`parse_prefix(&bytes, len)` accepts a buffer prefix. Both URI schemes
+(`postgresql` and `postgres`) decode percent escapes. Keyword values
+support single quotes and backslash escapes. Unsupported settings and
+malformed input return `InvalidConfig` with a byte position.
+
+Choose one numeric host, `localhost` (IPv4 loopback) or a Unix socket
+directory. `hostaddr` takes a numeric IP. The client appends
+`/.s.PGSQL.<port>` for a directory. Other options are `port`, `user`,
+`dbname`, `password`, `application_name`, `options`, `connect_timeout`,
+`sslmode` and `channel_binding`. A positive timeout in seconds covers
+connection through startup, including authentication. Expiration returns
+`Error::Io(-110)`. Zero disables the deadline.
+
+`sslmode=require` and `verify-full` require the native verified connector,
+as does `channel_binding=require`. The native connector refuses
+`sslmode=disable`. Supply its hostname, CA file and SCRAM password
+separately. A parsed password configures the local cleartext path above.
+`channel_binding=prefer` permits plain SCRAM over verified TLS if PLUS
+is unavailable. See [parsing and rejection tests](tests/config.rt).
+
 ### Unix sockets
 
 For a trusted local server using peer or trust authentication, use
@@ -128,6 +152,23 @@ successful query, invalid credentials and rejection of remote password use.
 - `Row` supports `column_index` by exact name, `column_type`, `is_null`, `try_get` via `types::FromSql`, explicit signed integer and bool accessors, and `bytes` into a caller-owned buffer. Indices start at zero. Type mismatches, SQL NULL and missing columns are distinct errors.
 - `execute` returns the affected row count from CommandComplete. `batch_execute` runs trusted SQL through the simple-query protocol, discarding results. Never interpolate untrusted values into a batch.
 - `simple_query` retains ordered `RowDescription`, `Row` and `CommandComplete` messages across multiple trusted statements. Use `messages.get(index)`, then `SimpleQueryRow::try_get(column, &mut buffer)` for the exact text bytes.
+
+### Typed fields and arrays
+
+`Params::push`, `Row::try_get` and `Row::try_get_by_name` accept
+`types::Uuid([u8; 16])`, `Date(i32)` in days since 2000-01-01 and
+`Timestamp(i64)` or `TimestampTz(i64)` in microseconds since that epoch
+(UTC for timestamptz). These preserve PostgreSQL's raw infinity values.
+`Text<N>` accepts TEXT and VARCHAR on read and uses TEXT on write.
+`Bytes<N>` carries arbitrary BYTEA data. Each owns its first `len()` bytes.
+
+Use `Array<T, N>` for at most N elements in one dimension.
+`push_null()` adds a NULL slot. `Option<Array<T, N>>` permits a NULL
+array. `get(i)` uses zero-based indices even when `lower_bound()` differs
+from 1. Empty arrays use the zero-dimensional encoding. The entire
+parameter list still fits in 2048 bytes, including length headers.
+An oversized array fails before modifying the list. See the
+[typed round trips](tests/types.rt).
 
 ### Sharing a connection
 

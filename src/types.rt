@@ -162,7 +162,10 @@ impl FromSql for i64 {
 }
 
 /// Static type information for a NULL value, which carries no payload.
-pub trait SqlType { fn oid() -> u32; }
+pub trait SqlType {
+    fn oid() -> u32;
+    fn accepts(oid: u32) -> bool { oid == Self::oid() }
+}
 macro_rules! sql_type {
     ($t:ty, $oid:expr) => { impl SqlType for $t { fn oid() -> u32 { $oid } } };
 }
@@ -184,7 +187,7 @@ impl<T: SqlType + ToSql> ToSql for core::Option<T> {
 impl<T: SqlType + FromSql> FromSql for core::Option<T> {
     fn from_sql(row: &crate::Row, column: usize) -> Result<Self, Error> {
         let oid = match row.column_type(column) { Ok(v) => v, Err(e) => return Err(e) };
-        if oid != T::oid() { return Err(Error::WrongType(oid)); }
+        if !T::accepts(oid) { return Err(Error::WrongType(oid)); }
         match row.is_null(column) {
             Ok(true) => Ok(core::Option::None),
             Ok(false) => match T::from_sql(row, column) {
@@ -224,3 +227,101 @@ impl FromSql for u32 {
         match row.bits(column, OID, 4) { Ok(n) => Ok(n as u32), Err(e) => Err(e) }
     }
 }
+
+mod array;
+pub use array::{Array, ArrayElement};
+
+pub const UUID: u32 = 2950;
+pub const DATE: u32 = 1082;
+pub const TIMESTAMP: u32 = 1114;
+pub const TIMESTAMPTZ: u32 = 1184;
+
+#[derive(Copy, Drop)]
+pub struct Uuid(pub [u8; 16]);
+sql_type!(Uuid, UUID);
+
+impl ToSql for Uuid {
+    fn to_sql(&self, p: &mut Params) -> Result<(), Error> { p.raw(UUID, &self.0, 16) }
+}
+impl FromSql for Uuid {
+    fn from_sql(row: &crate::Row, column: usize) -> Result<Self, Error> {
+        match row.column_type(column) {
+            Ok(2950) => {}, Ok(t) => return Err(Error::WrongType(t)), Err(e) => return Err(e),
+        }
+        let mut bytes = [0u8; 16];
+        match row.bytes(column, &mut bytes) {
+            Ok(16) => Ok(Uuid(bytes)), Ok(_) => Err(Error::Protocol(column)), Err(e) => Err(e),
+        }
+    }
+}
+
+// Preserve the signed PostgreSQL epoch counts including infinity sentinels.
+// DATE is days since 2000-01-01. Timestamps are microseconds since that
+// epoch, interpreted as UTC only for TIMESTAMPTZ.
+macro_rules! temporal {
+    ($name:ident, $ty:ty, $oid:expr, $width:expr) => {
+        #[derive(Copy, Drop)]
+        pub struct $name(pub $ty);
+        sql_type!($name, $oid);
+        impl ToSql for $name {
+            fn to_sql(&self, p: &mut Params) -> Result<(), Error> {
+                p.number($oid, $width, self.0 as i64)
+            }
+        }
+        impl FromSql for $name {
+            fn from_sql(row: &crate::Row, column: usize) -> Result<Self, Error> {
+                match row.number(column, $oid, $width) {
+                    Ok(v) => Ok($name(v as $ty)), Err(e) => Err(e),
+                }
+            }
+        }
+    };
+}
+temporal!(Date, i32, DATE, 4);
+temporal!(Timestamp, i64, TIMESTAMP, 8);
+temporal!(TimestampTz, i64, TIMESTAMPTZ, 8);
+
+macro_rules! bounded {
+    ($name:ident, $oid:expr, $array:expr, $alias:expr) => {
+        #[derive(Drop)]
+        pub struct $name<const N: usize> { bytes: [u8; N], len: usize }
+        impl<const N: usize> $name<N> {
+            pub fn new<const M: usize>(bytes: &[u8; M], len: usize) -> Result<Self, Error> {
+                if len > N || len > M { return Err(Error::Capacity(len)); }
+                let mut out = $name { bytes: [0u8; N], len };
+                let mut i = 0usize;
+                while i < len {
+                    if $oid == TEXT && bytes[i] == 0 { return Err(Error::InvalidQuery(i)); }
+                    out.bytes[i] = bytes[i];
+                    i += 1;
+                }
+                Ok(out)
+            }
+            pub fn len(&self) -> usize { self.len }
+            pub fn is_empty(&self) -> bool { self.len == 0 }
+            pub fn bytes(&self) -> &[u8; N] { &self.bytes }
+        }
+        impl<const N: usize> SqlType for $name<N> {
+            fn oid() -> u32 { $oid }
+            fn accepts(oid: u32) -> bool { oid == $oid || oid == $alias }
+        }
+        impl<const N: usize> ArrayElement for $name<N> {
+            fn array_oid() -> u32 { $array }
+        }
+        impl<const N: usize> ToSql for $name<N> {
+            fn to_sql(&self, p: &mut Params) -> Result<(), Error> { p.raw($oid, &self.bytes, self.len) }
+        }
+        impl<const N: usize> FromSql for $name<N> {
+            fn from_sql(row: &crate::Row, column: usize) -> Result<Self, Error> {
+                let oid = match row.column_type(column) { Ok(t) => t, Err(e) => return Err(e) };
+                if !Self::accepts(oid) { return Err(Error::WrongType(oid)); }
+                let mut bytes = [0u8; N];
+                match row.bytes(column, &mut bytes) {
+                    Ok(len) => Ok($name { bytes, len }), Err(e) => Err(e),
+                }
+            }
+        }
+    };
+}
+bounded!(Text, TEXT, 1009, VARCHAR);
+bounded!(Bytes, BYTEA, 1001, BYTEA);

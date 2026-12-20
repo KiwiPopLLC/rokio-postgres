@@ -1,5 +1,13 @@
 //! Bounded startup options for PostgreSQL protocol 3.0.
 use crate::{Client, Error};
+mod parse;
+
+#[derive(Copy, Drop)]
+pub enum SslMode { Default, Disable, Require }
+
+#[derive(Copy, Drop)]
+pub enum ChannelBinding { Prefer, Require }
+
 
 #[derive(Drop)]
 pub(crate) struct Name {
@@ -10,17 +18,29 @@ pub(crate) struct Name {
 impl Name {
     fn empty() -> Name { Name { bytes: [0u8; 64], len: 0 } }
 
-    fn set<const N: usize>(&mut self, value: &[u8; N]) -> Result<(), Error> {
-        if N == 0 { return Err(Error::InvalidConfig(0)); }
-        if N > 63 { return Err(Error::InvalidConfig(63)); }
+    fn copy_to<const N: usize>(&self, out: &mut [u8; N]) -> Result<usize, Error> {
+        if self.len > N { return Err(Error::Capacity(N)); }
         let mut i = 0usize;
-        while i < N {
+        while i < self.len { out[i] = self.bytes[i]; i += 1; }
+        Ok(self.len)
+    }
+
+    fn set<const N: usize>(&mut self, value: &[u8; N]) -> Result<(), Error> {
+        self.assign(value, N)
+    }
+
+    fn assign<const N: usize>(&mut self, value: &[u8; N], n: usize) -> Result<(), Error> {
+        if n > N { return Err(Error::InvalidConfig(N)); }
+        if n == 0 { return Err(Error::InvalidConfig(0)); }
+        if n > 63 { return Err(Error::InvalidConfig(63)); }
+        let mut i = 0usize;
+        while i < n {
             if value[i] == 0 { return Err(Error::InvalidConfig(i)); }
             i += 1;
         }
         i = 0;
-        while i < N { self.bytes[i] = value[i]; i += 1; }
-        self.len = N;
+        while i < n { self.bytes[i] = value[i]; i += 1; }
+        self.len = n;
         Ok(())
     }
 }
@@ -32,6 +52,12 @@ pub struct Config {
     pub(crate) user: Name,
     pub(crate) dbname: Name,
     pub(crate) application_name: Name,
+    pub(crate) options: Name,
+    unix: [u8; 108],
+    unix_len: usize,
+    timeout: rokio::time::Duration,
+    ssl: SslMode,
+    binding: ChannelBinding,
 }
 
 impl Config {
@@ -42,12 +68,15 @@ impl Config {
         dbname.set(b"postgres");
         Config {
             endpoint: rokio::net::SocketAddr::new([127, 0, 0, 1], 5432),
-            password: Name::empty(), user, dbname, application_name: Name::empty(),
+            password: Name::empty(), user, dbname, application_name: Name::empty(), options: Name::empty(),
+            unix: [0u8; 108], unix_len: 0, timeout: rokio::time::Duration::from_secs(0),
+            ssl: SslMode::Default, binding: ChannelBinding::Prefer,
         }
     }
 
-    pub fn hostaddr(&mut self, ip: [u8; 4]) { self.endpoint = rokio::net::SocketAddr::new(ip, self.get_port()); }
+    pub fn hostaddr(&mut self, ip: [u8; 4]) { self.unix_len = 0; self.endpoint = rokio::net::SocketAddr::new(ip, self.get_port()); }
     pub fn hostaddr_v6(&mut self, ip: [u8; 16], scope: u32) {
+        self.unix_len = 0;
         self.endpoint = rokio::net::SocketAddr::new_v6(ip, self.get_port(), scope);
     }
     pub fn get_hostaddr(&self) -> [u8; 4] { self.endpoint.ip() }
@@ -73,6 +102,73 @@ impl Config {
 
     pub fn application_name<const N: usize>(&mut self, value: &[u8; N]) -> Result<(), Error> {
         self.application_name.set(value)
+    }
+
+    pub fn options<const N: usize>(&mut self, value: &[u8; N]) -> Result<(), Error> {
+        self.options.set(value)
+    }
+
+    pub fn get_user<const N: usize>(&self, out: &mut [u8; N]) -> Result<usize, Error> { self.user.copy_to(out) }
+    pub fn get_dbname<const N: usize>(&self, out: &mut [u8; N]) -> Result<usize, Error> { self.dbname.copy_to(out) }
+    pub fn get_application_name<const N: usize>(&self, out: &mut [u8; N]) -> Result<usize, Error> {
+        self.application_name.copy_to(out)
+    }
+    pub fn get_options<const N: usize>(&self, out: &mut [u8; N]) -> Result<usize, Error> { self.options.copy_to(out) }
+
+    pub fn ssl_mode(&mut self, mode: SslMode) { self.ssl = mode; }
+    pub fn get_ssl_mode(&self) -> SslMode { self.ssl }
+    pub fn channel_binding(&mut self, mode: ChannelBinding) { self.binding = mode; }
+    pub fn get_channel_binding(&self) -> ChannelBinding { self.binding }
+    pub fn requires_binding(&self) -> bool {
+        match self.binding { ChannelBinding::Require => true, _ => false }
+    }
+    pub fn requires_tls(&self) -> bool {
+        match self.ssl { SslMode::Require => true, _ => self.requires_binding() }
+    }
+    pub fn allows_native_tls(&self) -> bool {
+        if self.is_unix() { return false; }
+        match self.ssl { SslMode::Disable => false, _ => true }
+    }
+
+    pub fn connect_timeout(&mut self, duration: rokio::time::Duration) { self.timeout = duration; }
+    pub fn get_connect_timeout(&self) -> rokio::time::Duration { self.timeout }
+    pub fn is_unix(&self) -> bool { self.unix_len != 0 }
+
+    /// Apply one deadline to the full connection and authentication exchange.
+    pub async fn with_connect_timeout<F: Future<Output = Result<Client, Error>> + Drop>(
+        &self, connecting: F,
+    ) -> Result<Client, Error> {
+        if self.timeout.is_zero() { return connecting.await; }
+        match rokio::time::timeout(self.timeout, connecting).await {
+            Ok(result) => result, Err(_) => Err(Error::Io(-110)),
+        }
+    }
+
+    pub async fn connect_shared(&self) -> Result<(crate::SharedClient, crate::Connection), Error> {
+        match self.connect().await { Ok(c) => c.into_shared(), Err(e) => Err(e) }
+    }
+
+    pub(crate) fn socket_path(&self, path: &mut [u8; 108]) -> Result<usize, Error> {
+        let mut n = self.unix_len;
+        if n == 0 || n > 107 { return Err(Error::InvalidConfig(n)); }
+        let mut i = 0usize;
+        while i < n { path[i] = self.unix[i]; i += 1; }
+        if path[n - 1] == b'/' { n -= 1; }
+        let prefix = b"/.s.PGSQL.";
+        let mut port = self.get_port();
+        let mut digits = [0u8; 5];
+        let mut count = 0usize;
+        loop {
+            digits[count] = b'0' + (port % 10) as u8;
+            count += 1;
+            port /= 10;
+            if port == 0 { break; }
+        }
+        if n + 10 + count > 107 { return Err(Error::InvalidConfig(n)); }
+        i = 0;
+        while i < 10 { path[n] = prefix[i]; n += 1; i += 1; }
+        while count != 0 { count -= 1; path[n] = digits[count]; n += 1; }
+        Ok(n)
     }
 
     pub async fn connect_unix<const N: usize>(&self, path: &[u8; N]) -> Result<Client, Error> {

@@ -1,4 +1,6 @@
+mod types;
 mod connection;
+mod config;
 use rokio_postgres::{Client, Error};
 
 mod wire;
@@ -88,6 +90,10 @@ async fn reuse(port: u16) -> u8 {
 }
 
 fn main() -> u8 {
+    let code = types::check();
+    if code != 0 { return code; }
+    let code = config::check();
+    if code != 0 { return code; }
     let code = binary_copy::check();
     if code != 0 { return code; }
     let code = wire::check();
@@ -109,6 +115,10 @@ fn main() -> u8 {
         digits += 1;
     }
     if port == 0 { return 0; }
+    let code = types::run(port);
+    if code != 0 { mark(b'A'); return code; }
+    let code = config::live(port);
+    if code != 0 { return code; }
     let code = pipeline::run(port);
     if code != 0 { mark(b'P'); return code; }
     let code = notify::run(port);

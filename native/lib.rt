@@ -114,19 +114,20 @@ fn copy<const N: usize, const M: usize>(input: &[u8; N], out: &mut [u8; M]) -> R
 pub async fn connect<const H: usize, const C: usize, const P: usize>(
     config: &Config, hostname: &[u8; H], ca_file: &[u8; C], password: &[u8; P],
 ) -> Result<Client, Error> {
-    authenticate(config, hostname, ca_file, password, false).await
+    config.with_connect_timeout(authenticate(config, hostname, ca_file, password, config.requires_binding())).await
 }
 
 /// Require SCRAM-SHA-256-PLUS and verified TLS. Reject an unbound offer.
 pub async fn connect_plus<const H: usize, const C: usize, const P: usize>(
     config: &Config, hostname: &[u8; H], ca_file: &[u8; C], password: &[u8; P],
 ) -> Result<Client, Error> {
-    authenticate(config, hostname, ca_file, password, true).await
+    config.with_connect_timeout(authenticate(config, hostname, ca_file, password, true)).await
 }
 
 async fn authenticate<const H: usize, const C: usize, const P: usize>(
     config: &Config, hostname: &[u8; H], ca_file: &[u8; C], password: &[u8; P], require_plus: bool,
 ) -> Result<Client, Error> {
+    if !config.allows_native_tls() { return Err(Error::InvalidConfig(0)); }
     let mut name = [0u8; 256];
     let mut ca = [0u8; 512];
     if let Err(e) = copy(hostname, &mut name) { return Err(e); }

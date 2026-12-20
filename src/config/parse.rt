@@ -1,0 +1,280 @@
+//! PostgreSQL keyword/value strings and single-host connection URIs.
+//! Errors carry byte offsets. No error retains any part of the input.
+use super::{Config, ChannelBinding, SslMode, Error};
+use rokio::net::SocketAddr;
+
+#[total]
+fn space(b: u8) -> bool
+    ensures { result ≡ true ↔ (b ≡ 32) ⊎ ((9 ≤ b) × (b ≤ 13)) }
+{
+    b == 32 || (b >= 9 && b <= 13)
+}
+
+#[total]
+fn hex(b: u8) -> u8
+    ensures { result ≤ 16 }
+    ensures { result < 16 ↔ ((48 ≤ b) × (b ≤ 57)) ⊎ ((65 ≤ b) × (b ≤ 70)) ⊎ ((97 ≤ b) × (b ≤ 102)) }
+{
+    if b >= 48 && b <= 57 { b - 48 }
+    else if b >= 65 && b <= 70 { b - 55 }
+    else if b >= 97 && b <= 102 { b - 87 }
+    else { 16 }
+}
+
+#[derive(Drop)]
+struct Part { data: [u8; 108], len: usize, at: usize }
+
+impl Part {
+    fn new(at: usize) -> Self { Part { data: [0u8; 108], len: 0, at } }
+
+    fn push(&mut self, b: u8, at: usize) -> Result<(), Error> {
+        if b == 0 || self.len >= 108 { return Err(Error::InvalidConfig(at)); }
+        self.data[self.len] = b;
+        self.len += 1;
+        Ok(())
+    }
+
+    fn is<const N: usize>(&self, key: &[u8; N]) -> bool {
+        if N > 108 || self.len != N { return false; }
+        let mut i = 0usize;
+        while i < N {
+            if self.data[i] != key[i] { return false; }
+            i += 1;
+        }
+        true
+    }
+
+    fn number(&self, max: u32) -> Result<u32, Error> {
+        if self.len == 0 || self.len > 108 { return Err(Error::InvalidConfig(self.at)); }
+        let mut i = 0usize;
+        let mut n = 0u32;
+        while i < self.len {
+            let d = hex(self.data[i]) as u32;
+            if d > 9 || d > max || n > (max - d) / 10 { return Err(Error::InvalidConfig(self.at)); }
+            n = n * 10 + d;
+            i += 1;
+        }
+        Ok(n)
+    }
+}
+
+impl Config {
+    pub fn parse<const N: usize>(input: &[u8; N]) -> Result<Self, Error> { Self::parse_prefix(input, N) }
+
+    pub fn parse_prefix<const N: usize>(input: &[u8; N], len: usize) -> Result<Self, Error> {
+        if len > N { return Err(Error::InvalidConfig(N)); }
+        let mut parser = Parser { input, end: len, pos: 0, config: Self::new() };
+        let uri = parser.prefix(b"postgresql://") || parser.prefix(b"postgres://");
+        let result = if uri { parser.uri() } else { parser.keywords() };
+        if let Err(e) = result { return Err(e); }
+        let config = parser.config;
+        if let SslMode::Disable = config.ssl {
+            if config.requires_binding() { return Err(Error::InvalidConfig(len)); }
+        }
+        if config.is_unix() && (config.password.len != 0 || config.requires_tls()) {
+            return Err(Error::InvalidConfig(len));
+        }
+        Ok(config)
+    }
+
+    fn target(&mut self, value: &Part, directory: bool) -> Result<(), Error> {
+        if value.len == 0 { return Err(Error::InvalidConfig(value.at)); }
+        if directory && value.data[0] == b'/' {
+            self.unix = value.data;
+            self.unix_len = value.len;
+            return Ok(());
+        }
+        if directory && value.is(b"localhost") { self.hostaddr([127, 0, 0, 1]); return Ok(()); }
+        self.endpoint = match SocketAddr::parse_ip(&value.data, value.len, self.get_port()) {
+            Ok(a) => a, Err(_) => return Err(Error::InvalidConfig(value.at)),
+        };
+        self.unix_len = 0;
+        Ok(())
+    }
+
+    fn set_port(&mut self, value: &Part) -> Result<(), Error> {
+        match value.number(65535) {
+            Ok(0) => Err(Error::InvalidConfig(value.at)),
+            Ok(n) => {
+                if n > 65535 { return Err(Error::InvalidConfig(value.at)); }
+                self.port(n as u16);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn option(&mut self, key: &Part, v: &Part) -> Result<(), Error> {
+        if key.is(b"port") { return self.set_port(v); }
+        if key.is(b"host") || key.is(b"hostaddr") { return self.target(v, key.is(b"host")); }
+        if key.is(b"connect_timeout") {
+            let seconds = match v.number(2147483647) { Ok(n) => n, Err(e) => return Err(e) };
+            self.connect_timeout(rokio::time::Duration::from_secs(seconds as u64));
+            return Ok(());
+        }
+        if key.is(b"sslmode") {
+            if v.is(b"disable") { self.ssl = SslMode::Disable; }
+            else if v.is(b"require") || v.is(b"verify-full") { self.ssl = SslMode::Require; }
+            else { return Err(Error::InvalidConfig(v.at)); }
+            return Ok(());
+        }
+        if key.is(b"channel_binding") {
+            if v.is(b"prefer") { self.binding = ChannelBinding::Prefer; }
+            else if v.is(b"require") { self.binding = ChannelBinding::Require; }
+            else { return Err(Error::InvalidConfig(v.at)); }
+            return Ok(());
+        }
+        let name = if key.is(b"user") { &mut self.user }
+            else if key.is(b"dbname") { &mut self.dbname }
+            else if key.is(b"application_name") { &mut self.application_name }
+            else if key.is(b"options") { &mut self.options }
+            else if key.is(b"password") { &mut self.password }
+            else { return Err(Error::InvalidConfig(key.at)); };
+        if let Err(_) = name.assign(&v.data, v.len) { return Err(Error::InvalidConfig(v.at)); }
+        Ok(())
+    }
+}
+
+#[derive(Drop)]
+struct Parser<'a, const N: usize> {
+    input: &'a [u8; N], end: usize, pos: usize, config: Config,
+}
+
+impl<'a, const N: usize> Parser<'a, N> {
+    fn prefix<const M: usize>(&mut self, text: &[u8; M]) -> bool {
+        if M > N || M > self.end { return false; }
+        let mut i = 0usize;
+        while i < M {
+            if self.input[i] != text[i] { return false; }
+            i += 1;
+        }
+        self.pos = M;
+        true
+    }
+
+    fn eat(&mut self, b: u8) -> bool {
+        if self.pos < N && self.pos < self.end && self.input[self.pos] == b { self.pos += 1; true } else { false }
+    }
+
+    fn skip_space(&mut self) {
+        while self.pos < N && self.pos < self.end && space(self.input[self.pos]) { self.pos += 1; }
+    }
+
+    fn keywords(&mut self) -> Result<(), Error> {
+        loop {
+            self.skip_space();
+            if self.pos == self.end { return Ok(()); }
+            let mut key = Part::new(self.pos);
+            while self.pos < N && self.pos < self.end && !space(self.input[self.pos]) && self.input[self.pos] != b'=' {
+                if let Err(e) = key.push(self.input[self.pos], self.pos) { return Err(e); }
+                self.pos += 1;
+            }
+            self.skip_space();
+            if !self.eat(b'=') { return Err(Error::InvalidConfig(self.pos)); }
+            self.skip_space();
+            let quoted = self.eat(39);
+            let mut value = Part::new(self.pos);
+            while self.pos < N && self.pos < self.end {
+                let b = self.input[self.pos];
+                if (quoted && b == 39) || (!quoted && space(b)) { break; }
+                if b == 92 {
+                    self.pos += 1;
+                    if self.pos >= N || self.pos >= self.end { return Err(Error::InvalidConfig(self.pos - 1)); }
+                }
+                if let Err(e) = value.push(self.input[self.pos], self.pos) { return Err(e); }
+                self.pos += 1;
+            }
+            if quoted && (!self.eat(39) || (self.pos < N && self.pos < self.end && !space(self.input[self.pos]))) {
+                return Err(Error::InvalidConfig(self.pos));
+            }
+            if let Err(e) = self.config.option(&key, &value) { return Err(e); }
+        }
+    }
+
+    fn find(&self, start: usize, stop: usize, delim: u8) -> usize {
+        let mut i = start;
+        while i < N && i < stop && self.input[i] != delim { i += 1; }
+        i
+    }
+
+    fn decode(&self, start: usize, stop: usize) -> Result<Part, Error> {
+        if stop > N || start > stop { return Err(Error::InvalidConfig(start)); }
+        let mut result = Part::new(start);
+        let mut i = start;
+        while i < stop {
+            let at = i;
+            let mut b = self.input[i];
+            i += 1;
+            if b == b'%' {
+                if stop - i < 2 { return Err(Error::InvalidConfig(at)); }
+                let a = hex(self.input[i]);
+                let c = hex(self.input[i + 1]);
+                if a == 16 || c == 16 { return Err(Error::InvalidConfig(at)); }
+                b = a * 16 + c;
+                i += 2;
+            }
+            if let Err(e) = result.push(b, at) { return Err(e); }
+        }
+        Ok(result)
+    }
+
+    fn authority(&mut self, stop: usize) -> Result<(), Error> {
+        let sep = self.find(self.pos, stop, b'@');
+        if sep < stop {
+            let colon = self.find(self.pos, sep, b':');
+            let user = match self.decode(self.pos, colon) { Ok(v) => v, Err(e) => return Err(e) };
+            if let Err(_) = self.config.user.assign(&user.data, user.len) { return Err(Error::InvalidConfig(user.at)); }
+            if colon < sep {
+                let password = match self.decode(colon + 1, sep) { Ok(v) => v, Err(e) => return Err(e) };
+                if let Err(_) = self.config.password.assign(&password.data, password.len) {
+                    return Err(Error::InvalidConfig(password.at));
+                }
+            }
+            self.pos = sep + 1;
+        }
+        if self.pos == stop { return Ok(()); }
+        let bracket = self.eat(b'[');
+        let end = self.find(self.pos, stop, if bracket { b']' } else { b':' });
+        let host = match self.decode(self.pos, end) { Ok(v) => v, Err(e) => return Err(e) };
+        if let Err(e) = self.config.target(&host, true) { return Err(e); }
+        self.pos = end;
+        if bracket && (!self.eat(b']') || self.config.is_unix() || !self.config.endpoint.is_ipv6()) {
+            return Err(Error::InvalidConfig(self.pos));
+        }
+        if self.pos != stop {
+            if !self.eat(b':') { return Err(Error::InvalidConfig(self.pos)); }
+            let port = match self.decode(self.pos, stop) { Ok(v) => v, Err(e) => return Err(e) };
+            if let Err(e) = self.config.set_port(&port) { return Err(e); }
+            self.pos = stop;
+        }
+        Ok(())
+    }
+
+    fn uri(&mut self) -> Result<(), Error> {
+        let mut i = self.pos;
+        while i < N && i < self.end {
+            let b = self.input[i];
+            if b <= 32 || b == b'#' { return Err(Error::InvalidConfig(i)); }
+            i += 1;
+        }
+        let query = self.find(self.pos, self.end, b'?');
+        let path = self.find(self.pos, query, b'/');
+        if let Err(e) = self.authority(path) { return Err(e); }
+        if path < query && path + 1 < query {
+            let db = match self.decode(path + 1, query) { Ok(v) => v, Err(e) => return Err(e) };
+            if let Err(_) = self.config.dbname.assign(&db.data, db.len) { return Err(Error::InvalidConfig(db.at)); }
+        }
+        self.pos = query;
+        while self.pos < N && self.pos < self.end {
+            self.pos += 1;
+            let stop = self.find(self.pos, self.end, b'&');
+            let mark = self.find(self.pos, stop, b'=');
+            if mark >= stop { return Err(Error::InvalidConfig(mark)); }
+            let key = match self.decode(self.pos, mark) { Ok(v) => v, Err(e) => return Err(e) };
+            let value = match self.decode(mark + 1, stop) { Ok(v) => v, Err(e) => return Err(e) };
+            if let Err(e) = self.config.option(&key, &value) { return Err(e); }
+            self.pos = stop;
+        }
+        Ok(())
+    }
+}

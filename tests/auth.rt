@@ -8,9 +8,9 @@ async fn check() -> u8 {
     if let Err(_) = c.password(b"fixture-only") { return 3; }
     c.hostaddr([192, 0, 2, 1]);
     match c.connect().await { Err(Error::InvalidConfig(0)) => {}, _ => return 4 }
-    c.hostaddr([127, 0, 0, 1]);
-    c.port(54923);
-    if let Err(_) = c.user(b"fixture") { return 5; }
+    let mut c = match Config::parse(b"postgres://fixture:fixture%2Donly@localhost:54923/postgres?connect_timeout=4&sslmode=disable") {
+        Ok(v) => v, Err(_) => return 11,
+    };
     let mut client = match c.connect().await { Ok(v) => v, _ => return 6 };
     match client.query_int4(b"SELECT $1::int4", 42).await { Ok(42) => {}, _ => return 7 }
     if let Err(_) = c.password(b"invalid") { return 8; }

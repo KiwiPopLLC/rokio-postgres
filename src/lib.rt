@@ -29,7 +29,7 @@ pub mod transaction;
 pub mod transaction_builder;
 pub use transaction_builder::{TransactionBuilder, IsolationLevel};
 mod packet;
-pub use config::Config;
+pub use config::{Config, SslMode, ChannelBinding};
 pub use row::{Row, Rows, MaybeRow};
 pub use types::Params;
 pub use wire::Error;
@@ -67,8 +67,18 @@ pub struct Client {
     read_len: usize,
 }
 
-/// Open a numeric IP connection. The client owns and polls the socket directly.
+/// Open a numeric IP or local socket connection.
 pub async fn connect(config: &Config) -> Result<Client, Error> {
+    if config.requires_tls() { return Err(Error::Tls); }
+    if config.is_unix() {
+        let mut path = [0u8; 108];
+        let len = match config.socket_path(&mut path) { Ok(n) => n, Err(e) => return Err(e) };
+        return connect_unix(config, &path, len).await;
+    }
+    config.with_connect_timeout(connect_ip(config)).await
+}
+
+async fn connect_ip(config: &Config) -> Result<Client, Error> {
     if config.password.len != 0 && config.get_hostaddr()[0] != 127 {
         return Err(Error::InvalidConfig(0));
     }
@@ -89,6 +99,11 @@ fn local_target(password_len: usize, first: u8) -> bool
 /// Open a trusted local Unix socket. Require an absolute or abstract path
 /// so a later cancellation cannot follow a change of working directory.
 pub async fn connect_unix<const N: usize>(config: &Config, path: &[u8; N], len: usize) -> Result<Client, Error> {
+    if config.requires_tls() { return Err(Error::Tls); }
+    config.with_connect_timeout(open_unix(config, path, len)).await
+}
+
+async fn open_unix<const N: usize>(config: &Config, path: &[u8; N], len: usize) -> Result<Client, Error> {
     if len == 0 || len > N || !local_target(config.password.len, path[0]) {
         return Err(Error::InvalidConfig(0));
     }

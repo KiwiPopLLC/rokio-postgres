@@ -310,3 +310,22 @@ impl Row {
         }
     }
 }
+
+impl Row {
+    // Array elements already have a checked four-byte length prefix. Expose
+    // one to the usual typed decoder as an anonymous, single-column row.
+    pub(crate) fn element(data: &[u8; 4096], oid: u32) -> Row {
+        Row { bytes: *data, names: [0usize; 16], oids: [oid; 16], fields: [0usize; 16], cols: 1 }
+    }
+
+    // The array decoder validates each length prefix and payload first.
+    pub(crate) fn select_element(&mut self, start: usize)
+        requires { start ≤ 4092 }
+    {
+        self.fields[0] = start;
+    }
+
+    pub fn try_get_by_name<T: types::FromSql, const N: usize>(&self, name: &[u8; N]) -> Result<T, Error> {
+        match self.column_index(name) { Ok(i) => self.try_get(i), Err(e) => Err(e) }
+    }
+}
