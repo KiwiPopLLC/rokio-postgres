@@ -1,0 +1,77 @@
+use rokio_postgres::{Client, Error, MaybeRow, Params, query};
+use rokio_postgres::types::{Text, ToSql};
+
+struct Bad {}
+impl ToSql for Bad {
+    fn to_sql(&self, _: &mut Params) -> Result<(), Error> { Err(Error::InvalidQuery(17)) }
+}
+
+struct Empty {}
+impl ToSql for Empty {
+    fn to_sql(&self, _: &mut Params) -> Result<(), Error> { Ok(()) }
+}
+
+pub fn local() -> u8 {
+    let sql = b"SELECT $1";
+    let q = query(sql).bind(&1i32).bind(&Bad {}).bind(&Empty {});
+    match q.arguments() { Err(Error::InvalidQuery(17)) => {}, _ => return 201 }
+    match query(sql).bind(&Empty {}).arguments() { Err(Error::ParameterCount(1)) => {}, _ => return 202 }
+    let mut q = query(sql);
+    let mut i = 0usize;
+    while i < 16 { q = q.bind(&true); i += 1; }
+    match q.arguments() { Ok(args) => if args.len() != 16 { return 203; }, _ => return 204 }
+    match q.bind(&true).arguments() { Err(Error::Capacity(16)) => 0, _ => 205 }
+}
+
+async fn reads(client: &mut Client) -> u8 {
+    match query(b"SELECT 1").bind(&Bad {}).execute(client).await {
+        Err(Error::InvalidQuery(17)) => {}, _ => return 206,
+    }
+    let text = match Text::<8>::new(b"a'b", 3) { Ok(t) => t, _ => return 207 };
+    let q = query(b"SELECT $1::int4 + length($2::text) AS n").bind(&39i32).bind(&text);
+    let row = match q.fetch_one(client).await { Ok(row) => row, _ => return 208 };
+    match row.try_get_by_name::<i32, 1>(b"n") { Ok(42) => {}, _ => return 209 }
+    match q.fetch_scalar::<i32, Client>(client).await { Ok(42) => {}, _ => return 210 }
+    let empty = query(b"SELECT 1 WHERE false");
+    match empty.fetch_optional(client).await { Ok(MaybeRow::None) => {}, _ => return 211 }
+    match empty.fetch_one(client).await { Err(Error::RowCount(0)) => {}, _ => return 212 }
+    let many = query(b"SELECT generate_series(1, $1)").bind(&200i32);
+    match many.fetch_one(client).await {
+        Ok(row) => match row.int4(0) { Ok(1) => {}, _ => return 213 },
+        _ => return 214,
+    }
+    match query(b"SELECT 10 / (2 - i) FROM generate_series(1, 2) i").fetch_optional(client).await {
+        Err(Error::Database(code)) => if code[0] != b'2' || code[4] != b'2' { return 215; },
+        _ => return 216,
+    }
+    match query(b"SELECT generate_series(1,3)").fetch_all(client).await {
+        Ok(rows) => if rows.len() != 3 { return 217; }, _ => return 218,
+    }
+    0
+}
+
+async fn write(client: &mut Client) -> u8 {
+    let mut tx = match client.transaction().await { Ok(tx) => tx, _ => return 219 };
+    if let Err(_) = query(b"CREATE TEMP TABLE counts(n int4)").execute(&mut tx).await { return 220; }
+    let stmt = match tx.prepare(b"INSERT INTO counts VALUES ($1)").await { Ok(s) => s, _ => return 221 };
+    match query(&stmt).bind(&123i32).execute(&mut tx).await { Ok(1) => {}, _ => return 222 }
+    {
+        let mut nested = match tx.transaction().await { Ok(t) => t, _ => return 223 };
+        match query(&stmt).bind(&2i32).execute(&mut nested).await { Ok(1) => {}, _ => return 224 }
+        if let Err(_) = nested.rollback().await { return 225; }
+    }
+    let rows = match query(b"SELECT n FROM counts").fetch_all(&mut tx).await { Ok(r) => r, _ => return 226 };
+    if rows.len() != 1 { return 227; }
+    match tx.rollback().await { Ok(()) => 0, _ => 228 }
+}
+
+async fn check(port: u16) -> u8 {
+    let mut client = match Client::connect_loopback(port).await { Ok(c) => c, _ => return 229 };
+    let code = reads(&mut client).await;
+    if code != 0 { return code; }
+    write(&mut client).await
+}
+
+pub fn run(port: u16) -> u8 {
+    match rokio::block_on(check(port)) { Ok(code) => code, _ => 230 }
+}

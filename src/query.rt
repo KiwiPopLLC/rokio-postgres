@@ -1,0 +1,99 @@
+//! Bound extended queries. Keep SQL and values separate all the way to Bind.
+use crate::{Client, Error, Exchange, MaybeRow, Params, Row, Rows, RowStream, ToStatement};
+use crate::types::{FromSql, ToSql};
+use core::Option;
+
+#[derive(Drop)]
+pub struct Target<'a> {
+    pub(crate) client: &'a mut Client,
+    pub(crate) depth: usize,
+}
+
+/// The target preserves the active savepoint depth without exposing the client.
+pub trait Executor {
+    fn target(&mut self) -> Target<'_>;
+}
+
+impl Executor for Client {
+    fn target(&mut self) -> Target<'_> { Target { client: self, depth: 0 } }
+}
+
+#[derive(Drop)]
+pub struct Query<'a, S> {
+    sql: &'a S,
+    params: Params,
+    error: Option<Error>,
+}
+
+pub fn query<'a, S: ToStatement>(sql: &'a S) -> Query<'a, S> {
+    Query { sql, params: Params::new(), error: Option::None }
+}
+
+#[total]
+fn appended(before: usize, after: usize) -> bool
+    ensures { result ≡ true ↔ (before < 16) × (after ≡ before + 1) }
+{
+    before < 16 && after == before + 1
+}
+
+impl<'a, S: ToStatement> Query<'a, S> {
+    /// Encode immediately. Defer the first bind failure to the terminal call.
+    pub fn bind<T: ToSql>(mut self, value: &T) -> Self {
+        if let Option::Some(_) = self.error { return self; }
+        let before = self.params.len();
+        match self.params.push(value) {
+            Err(e) => self.error = Option::Some(e),
+            Ok(()) => if !appended(before, self.params.len()) {
+                self.error = Option::Some(Error::ParameterCount(before + 1));
+            },
+        }
+        self
+    }
+
+    pub fn arguments(&self) -> Result<&Params, Error> {
+        match self.error { Option::Some(e) => Err(e), Option::None => Ok(&self.params) }
+    }
+
+    fn queue(&self, client: &mut Client) -> Result<(), Error> {
+        if let Option::Some(e) = self.error { return Err(e); }
+        let encoded = self.sql.bind(&self.params, client);
+        client.queue(encoded)
+    }
+
+    pub async fn fetch_all<E: Executor>(&self, executor: &mut E) -> Result<Rows, Error> {
+        let t = executor.target();
+        if let Err(e) = self.queue(t.client) { return Err(e); }
+        t.client.exchange(Exchange::Query, t.depth).await
+    }
+
+    pub async fn fetch<'c, E: Executor>(&self, executor: &'c mut E) -> Result<RowStream<'c>, Error> {
+        let t = executor.target();
+        if let Err(e) = self.queue(t.client) { return Err(e); }
+        if let Err(e) = t.client.begin_rows(t.depth, false).await { return Err(e); }
+        Ok(RowStream::new(t.client))
+    }
+
+    /// Return the first row. Drain remaining rows and propagate late server errors.
+    pub async fn fetch_optional<E: Executor>(&self, executor: &mut E) -> Result<MaybeRow, Error> {
+        let mut stream = match self.fetch(executor).await { Ok(s) => s, Err(e) => return Err(e) };
+        let first = match stream.next().await { Ok(row) => row, Err(e) => return Err(e) };
+        match stream.finish().await { Ok(_) => Ok(first), Err(e) => Err(e) }
+    }
+
+    pub async fn fetch_one<E: Executor>(&self, executor: &mut E) -> Result<Row, Error> {
+        match self.fetch_optional(executor).await {
+            Ok(MaybeRow::Some(row)) => Ok(row),
+            Ok(MaybeRow::None) => Err(Error::RowCount(0)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Decode column zero of the first row using the requested PostgreSQL type.
+    pub async fn fetch_scalar<T: FromSql, E: Executor>(&self, executor: &mut E) -> Result<T, Error> {
+        match self.fetch_one(executor).await { Ok(row) => row.try_get(0), Err(e) => Err(e) }
+    }
+
+    pub async fn execute<E: Executor>(&self, executor: &mut E) -> Result<u64, Error> {
+        match self.fetch(executor).await { Ok(s) => s.finish().await, Err(e) => Err(e) }
+    }
+}

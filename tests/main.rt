@@ -1,3 +1,4 @@
+mod query;
 mod session;
 mod types;
 mod connection;
@@ -99,6 +100,8 @@ fn main() -> u8 {
     if code != 0 { return code; }
     let code = binary_copy::check();
     if code != 0 { return code; }
+    let code = query::local();
+    if code != 0 { return code; }
     let code = wire::check();
     if code != 0 { return code; }
     // Empty input runs just the wire tests. A decimal port opts into the
@@ -118,6 +121,8 @@ fn main() -> u8 {
         digits += 1;
     }
     if port == 0 { return 0; }
+    let code = query::run(port);
+    if code != 0 { return code; }
     let status = session::run(port);
     if status != 0 { return status; }
     let code = types::run(port);

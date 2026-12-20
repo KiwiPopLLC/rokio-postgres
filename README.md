@@ -22,6 +22,34 @@ async fn example(port: u16) -> Result<i32, Error> {
 }
 ```
 
+## Bound queries
+
+```rattle
+use rokio_postgres::{Client, Error, query};
+
+async fn answer(client: &mut Client) -> Result<i32, Error> {
+    let q = query(b"SELECT $1::int4 + $2::int4 AS answer").bind(&40i32).bind(&2i32);
+    q.fetch_scalar::<i32, Client>(client).await
+}
+```
+
+A query borrows SQL bytes or a prepared statement and owns the binary
+parameters. Pass `&mut client` or `&mut transaction` to the same methods.
+Each `bind` encodes a borrowed `ToSql` value immediately. The first error
+stops later encoding and is reported by `arguments()` or execution before
+any network traffic. The usual 16-parameter and 2,048-byte limits apply.
+
+- `fetch_one` returns the first row, with `RowCount(0)` for empty output.
+  `fetch_optional` returns `MaybeRow`. Both drain extra rows and report late
+  errors. Use `Client::query_one` when exactly one row is required.
+- `fetch_scalar` decodes column zero of the first row. `fetch_all` returns
+  bounded `Rows`. For large results, use `fetch` and drain the `RowStream`
+  with `next` or `finish` before reuse. `execute` returns the affected count.
+- The [tests](tests/query.rt) exercise parameter errors, result draining
+  and nested rollback. Focused AnTT verification of `query-appended`
+  covers the single-parameter count check. Execution still depends on
+  the client, stream and server.
+
 ## Endpoints and authentication
 
 `Config::hostaddr([127, 0, 0, 1])` selects the default address explicitly.
