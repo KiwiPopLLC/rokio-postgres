@@ -26,9 +26,18 @@ pub enum Error {
     Null(usize),
     TransactionAborted,
     InvalidConfig(usize),
+    SessionMismatch,
 }
 
 impl Error {
+    /// Never retry authentication, certificate, database or protocol errors.
+    pub fn retry_host(&self) -> bool {
+        match self {
+            Error::SessionMismatch | Error::Io(_) | Error::Eof(_) => true,
+            _ => false,
+        }
+    }
+
     pub fn is_closed(&self) -> bool {
         match self {
             Error::NotReady => true,

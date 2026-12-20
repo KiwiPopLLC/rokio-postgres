@@ -31,7 +31,7 @@ pub use transaction_builder::{TransactionBuilder, IsolationLevel};
 mod packet;
 pub use session::DbError;
 mod session;
-pub use config::{Config, SslMode, ChannelBinding};
+pub use config::{Config, SslMode, ChannelBinding, TargetSessionAttrs};
 pub use row::{Row, Rows, MaybeRow};
 pub use types::Params;
 pub use wire::Error;
@@ -80,7 +80,16 @@ pub async fn connect(config: &Config) -> Result<Client, Error> {
         let len = match config.socket_path(&mut path) { Ok(n) => n, Err(e) => return Err(e) };
         return connect_unix(config, &path, len).await;
     }
-    config.with_connect_timeout(connect_ip(config)).await
+    let mut i = 0usize;
+    loop {
+        let candidate = match config.for_host(i) { Ok(c) => c, Err(e) => return Err(e) };
+        let attempt = candidate.with_connect_timeout(connect_ip(&candidate)).await;
+        i += 1;
+        match attempt {
+            Err(e) => if i >= config.host_count() || !e.retry_host() { return Err(e); },
+            Ok(c) => return Ok(c),
+        }
+    }
 }
 
 async fn connect_ip(config: &Config) -> Result<Client, Error> {
@@ -154,7 +163,19 @@ async fn startup_response(config: &Config, stream: Transport, allow_local_passwo
         Ok(false) => {
             client.backend = client.decoder.backend;
             client.key = client.decoder.key;
-            Ok(client)
+            let read_only = match config.get_target_session_attrs() {
+                TargetSessionAttrs::Any => return Ok(client),
+                TargetSessionAttrs::ReadOnly => true,
+                TargetSessionAttrs::ReadWrite => false,
+            };
+            let params = Params::new();
+            let row = match client.query_one(b"SELECT current_setting('transaction_read_only') = 'on'", &params).await {
+                Ok(v) => v, Err(e) => return Err(e),
+            };
+            match row.boolean(0) {
+                Ok(v) => if v == read_only { Ok(client) } else { Err(Error::SessionMismatch) },
+                Err(e) => Err(e),
+            }
         }
         Err(e) => Err(e),
     }

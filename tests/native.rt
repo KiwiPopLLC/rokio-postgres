@@ -11,6 +11,12 @@ async fn check() -> u8 {
     let mut config = match Config::parse(b"postgresql://localhost:54921/postgres?sslmode=verify-full&connect_timeout=5") {
         Ok(v) => v, _ => return 15,
     };
+    let unused = match rokio::net::TcpSocket::new_v4() { Ok(s) => s, _ => return 16 };
+    if let Err(_) = unused.bind(0) { return 17; }
+    let port = match unused.local_addr() { Ok(v) => v.port(), _ => return 18 };
+    // A certificate or credential rejection must stop before trying
+    // the second address. Reaching that address would return ECONNREFUSED.
+    if let Err(_) = config.add_endpoint(rokio::net::SocketAddr::new([127, 0, 0, 1], port)) { return 20; }
     match connect(&config, b"mismatch.invalid", b"test-ca.pem", b"fixture-only").await {
         Err(Error::Tls) => {}, _ => return 1,
     }
@@ -21,7 +27,10 @@ async fn check() -> u8 {
     }
     let mut loopback = [0u8; 16];
     loopback[15] = 1;
-    config.hostaddr_v6(loopback, 0);
+    config.hostaddr([127, 0, 0, 1]);
+    config.port(port);
+    if let Err(_) = config.add_endpoint(rokio::net::SocketAddr::new_v6(loopback, 54921, 0)) { return 19; }
+    config.target_session_attrs(rokio_postgres::TargetSessionAttrs::ReadWrite);
     let mut client = match connect_plus(&config, b"localhost", b"test-ca.pem", b"fixture-only").await {
         Ok(c) => c, Err(Error::Tls) => return 3, Err(Error::Scram) => return 4, _ => return 5,
     };

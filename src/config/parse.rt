@@ -1,6 +1,6 @@
-//! PostgreSQL keyword/value strings and single-host connection URIs.
+//! PostgreSQL keyword/value strings and ordered connection URIs.
 //! Errors carry byte offsets. No error retains any part of the input.
-use super::{Config, ChannelBinding, SslMode, Error};
+use super::{Config, TargetSessionAttrs, ChannelBinding, SslMode, Error};
 use rokio::net::SocketAddr;
 
 #[total]
@@ -44,6 +44,21 @@ impl Part {
         true
     }
 
+    fn segment(&self, at: &mut usize) -> Result<Part, Error> {
+        let mut piece = Part::new(self.at);
+        while *at < self.len && *at < 108 {
+            let b = self.data[*at];
+            *at += 1;
+            if b == b',' {
+                if *at == self.len { return Err(Error::InvalidConfig(self.at)); }
+                break;
+            }
+            if let Err(e) = piece.push(b, self.at) { return Err(e); }
+        }
+        if piece.len == 0 { return Err(Error::InvalidConfig(self.at)); }
+        Ok(piece)
+    }
+
     fn number(&self, max: u32) -> Result<u32, Error> {
         if self.len == 0 || self.len > 108 { return Err(Error::InvalidConfig(self.at)); }
         let mut i = 0usize;
@@ -63,10 +78,13 @@ impl Config {
 
     pub fn parse_prefix<const N: usize>(input: &[u8; N], len: usize) -> Result<Self, Error> {
         if len > N { return Err(Error::InvalidConfig(N)); }
-        let mut parser = Parser { input, end: len, pos: 0, config: Self::new() };
+        let mut parser = Parser { input, end: len, pos: 0, ports: Part::new(0), config: Self::new() };
         let uri = parser.prefix(b"postgresql://") || parser.prefix(b"postgres://");
         let result = if uri { parser.uri() } else { parser.keywords() };
         if let Err(e) = result { return Err(e); }
+        if parser.ports.len != 0 {
+            if let Err(e) = parser.config.ports(&parser.ports) { return Err(e); }
+        }
         let config = parser.config;
         if let SslMode::Disable = config.ssl {
             if config.requires_binding() { return Err(Error::InvalidConfig(len)); }
@@ -79,6 +97,7 @@ impl Config {
 
     fn target(&mut self, value: &Part, directory: bool) -> Result<(), Error> {
         if value.len == 0 { return Err(Error::InvalidConfig(value.at)); }
+        self.extra = 0;
         if directory && value.data[0] == b'/' {
             self.unix = value.data;
             self.unix_len = value.len;
@@ -104,9 +123,50 @@ impl Config {
         }
     }
 
+    fn targets(&mut self, v: &Part, directory: bool) -> Result<(), Error> {
+        if directory && v.data[0] == b'/' { return self.target(v, true); }
+        let mut at = 0usize;
+        let first = match v.segment(&mut at) { Ok(p) => p, Err(e) => return Err(e) };
+        if let Err(e) = self.target(&first, directory) { return Err(e); }
+        while at < v.len {
+            let host = match v.segment(&mut at) { Ok(p) => p, Err(e) => return Err(e) };
+            let mut next = Self::new();
+            if let Err(e) = next.target(&host, directory) { return Err(e); }
+            if next.is_unix() { return Err(Error::InvalidConfig(v.at)); }
+            if let Err(_) = self.add_endpoint(next.endpoint.with_port(self.get_port())) {
+                return Err(Error::InvalidConfig(v.at));
+            }
+        }
+        Ok(())
+    }
+
+    fn ports(&mut self, v: &Part) -> Result<(), Error> {
+        let mut at = 0usize;
+        let first = match v.segment(&mut at) { Ok(p) => p, Err(e) => return Err(e) };
+        if let Err(e) = self.set_port(&first) { return Err(e); }
+        if at == v.len { return Ok(()); }
+        let mut i = 0usize;
+        while at < v.len {
+            if i >= 7 || i >= self.extra { return Err(Error::InvalidConfig(v.at)); }
+            let port = match v.segment(&mut at) { Ok(p) => p, Err(e) => return Err(e) };
+            let n = match port.number(65535) { Ok(n) => n, Err(e) => return Err(e) };
+            if n == 0 || n > 65535 { return Err(Error::InvalidConfig(v.at)); }
+            self.alternates[i] = self.alternates[i].with_port(n as u16);
+            i += 1;
+        }
+        if i != self.extra { return Err(Error::InvalidConfig(v.at)); }
+        Ok(())
+    }
+
     fn option(&mut self, key: &Part, v: &Part) -> Result<(), Error> {
-        if key.is(b"port") { return self.set_port(v); }
-        if key.is(b"host") || key.is(b"hostaddr") { return self.target(v, key.is(b"host")); }
+        if key.is(b"target_session_attrs") {
+            self.attrs = if v.is(b"any") { TargetSessionAttrs::Any }
+                else if v.is(b"read-only") { TargetSessionAttrs::ReadOnly }
+                else if v.is(b"read-write") { TargetSessionAttrs::ReadWrite }
+                else { return Err(Error::InvalidConfig(v.at)); };
+            return Ok(());
+        }
+        if key.is(b"host") || key.is(b"hostaddr") { return self.targets(v, key.is(b"host")); }
         if key.is(b"connect_timeout") {
             let seconds = match v.number(2147483647) { Ok(n) => n, Err(e) => return Err(e) };
             self.connect_timeout(rokio::time::Duration::from_secs(seconds as u64));
@@ -137,7 +197,7 @@ impl Config {
 
 #[derive(Drop)]
 struct Parser<'a, const N: usize> {
-    input: &'a [u8; N], end: usize, pos: usize, config: Config,
+    input: &'a [u8; N], end: usize, pos: usize, ports: Part, config: Config,
 }
 
 impl<'a, const N: usize> Parser<'a, N> {
@@ -187,7 +247,10 @@ impl<'a, const N: usize> Parser<'a, N> {
             if quoted && (!self.eat(39) || (self.pos < N && self.pos < self.end && !space(self.input[self.pos]))) {
                 return Err(Error::InvalidConfig(self.pos));
             }
-            if let Err(e) = self.config.option(&key, &value) { return Err(e); }
+            if key.is(b"port") {
+                if value.len == 0 { return Err(Error::InvalidConfig(value.at)); }
+                self.ports = value;
+            } else if let Err(e) = self.config.option(&key, &value) { return Err(e); }
         }
     }
 
@@ -233,21 +296,42 @@ impl<'a, const N: usize> Parser<'a, N> {
             self.pos = sep + 1;
         }
         if self.pos == stop { return Ok(()); }
+        let mut first = true;
+        loop {
+            let end = self.find(self.pos, stop, b',');
+            if self.pos >= end { return Err(Error::InvalidConfig(self.pos)); }
+            let next = match self.uri_host(end) { Ok(c) => c, Err(e) => return Err(e) };
+            if first {
+                self.config.endpoint = next.endpoint;
+                self.config.unix = next.unix;
+                self.config.unix_len = next.unix_len;
+                first = false;
+            } else {
+                if next.is_unix() { return Err(Error::InvalidConfig(end)); }
+                if let Err(_) = self.config.add_endpoint(next.endpoint) { return Err(Error::InvalidConfig(end)); }
+            }
+            if end >= stop { return Ok(()); }
+            self.pos = end + 1;
+        }
+    }
+
+    fn uri_host(&mut self, stop: usize) -> Result<Config, Error> {
+        let mut host_config = Config::new();
         let bracket = self.eat(b'[');
         let end = self.find(self.pos, stop, if bracket { b']' } else { b':' });
         let host = match self.decode(self.pos, end) { Ok(v) => v, Err(e) => return Err(e) };
-        if let Err(e) = self.config.target(&host, true) { return Err(e); }
+        if let Err(e) = host_config.target(&host, true) { return Err(e); }
         self.pos = end;
-        if bracket && (!self.eat(b']') || self.config.is_unix() || !self.config.endpoint.is_ipv6()) {
+        if bracket && (!self.eat(b']') || host_config.is_unix() || !host_config.endpoint.is_ipv6()) {
             return Err(Error::InvalidConfig(self.pos));
         }
         if self.pos != stop {
             if !self.eat(b':') { return Err(Error::InvalidConfig(self.pos)); }
             let port = match self.decode(self.pos, stop) { Ok(v) => v, Err(e) => return Err(e) };
-            if let Err(e) = self.config.set_port(&port) { return Err(e); }
+            if let Err(e) = host_config.set_port(&port) { return Err(e); }
             self.pos = stop;
         }
-        Ok(())
+        Ok(host_config)
     }
 
     fn uri(&mut self) -> Result<(), Error> {
@@ -272,7 +356,10 @@ impl<'a, const N: usize> Parser<'a, N> {
             if mark >= stop { return Err(Error::InvalidConfig(mark)); }
             let key = match self.decode(self.pos, mark) { Ok(v) => v, Err(e) => return Err(e) };
             let value = match self.decode(mark + 1, stop) { Ok(v) => v, Err(e) => return Err(e) };
-            if let Err(e) = self.config.option(&key, &value) { return Err(e); }
+            if key.is(b"port") {
+                if value.len == 0 { return Err(Error::InvalidConfig(value.at)); }
+                self.ports = value;
+            } else if let Err(e) = self.config.option(&key, &value) { return Err(e); }
             self.pos = stop;
         }
         Ok(())
