@@ -62,30 +62,32 @@ pub(crate) fn integer(bytes: &[u8; 4096], i: usize) -> u32
         + (bytes[i + 2] as u32) * 256 + bytes[i + 3] as u32
 }
 
-/// Pull just SQLSTATE out of the tagged, NUL-terminated ErrorResponse fields.
+/// Validate every field, including those after SQLSTATE.
 /// The server's localized human-readable text is never used to classify errors.
 fn sqlstate(bytes: &[u8; 4096], end: usize) -> Result<[u8; 5], Error>
     requires { end ≤ 4096 }
 {
+    let mut code = [0u8; 5];
+    let mut found = false;
     let mut i = 5usize;
     while i < end && bytes[i] != 0 {
         let tag = bytes[i];
         let start = i + 1;
         i = start;
         while i < end && bytes[i] != 0 { i += 1; }
-        if i == end { return Err(Error::Protocol(i)); }
-        if tag == b'C' && i - start == 5 {
-            let mut code = [0u8; 5];
+        if i < start || i >= end { return Err(Error::Protocol(i)); }
+        if tag == b'C' {
+            if found || i - start != 5 { return Err(Error::Protocol(start)); }
+            found = true;
             let mut j = 0usize;
             while j < 5 {
                 code[j] = bytes[start + j];
                 j += 1;
             }
-            return Ok(code);
         }
         i += 1;
     }
-    Err(Error::Protocol(i))
+    if found && i < end && end - i == 1 { Ok(code) } else { Err(Error::Protocol(i)) }
 }
 
 #[derive(Drop)]
@@ -195,6 +197,23 @@ impl Decoder {
         outcome
     }
 
+    // Called after push, before the next frame can overwrite the bytes.
+    pub(crate) fn capture_session(&self, params: &mut crate::session::Parameters,
+        error: &mut crate::DbError, notice: &mut crate::DbError) -> Result<(), Error> {
+        if self.used != 0 { return Ok(()); }
+        let tag = self.frame[0];
+        if tag != b'S' && tag != b'E' && tag != b'N' { return Ok(()); }
+        let size = integer(&self.frame, 1) as usize + 1;
+        if size > 4096 { return Err(Error::Protocol(1)); }
+        if tag == b'S' { return params.update(&self.frame, size); }
+        if tag == b'E' { error.save(&self.frame, size, self.code); }
+        else {
+            let code = match sqlstate(&self.frame, size) { Ok(c) => c, Err(e) => return Err(e) };
+            notice.save(&self.frame, size, code);
+        }
+        Ok(())
+    }
+
     fn frame_complete(&mut self) -> Result<bool, Error> {
         let tag = self.frame[0];
         let size = self.used;
@@ -204,7 +223,14 @@ impl Decoder {
             return Ok(false);
         }
         // NoticeResponse and ParameterStatus may arrive between query messages.
-        if tag == b'N' || tag == b'S' { return Ok(false); }
+        if tag == b'S' {
+            if let Err(e) = crate::session::parameter_end(&self.frame, size) { return Err(e); }
+            return Ok(false);
+        }
+        if tag == b'N' {
+            if let Err(e) = sqlstate(&self.frame, size) { return Err(e); }
+            return Ok(false);
+        }
         if tag == b'E' {
             let state = match sqlstate(&self.frame, size) {
                 Ok(code) => code,

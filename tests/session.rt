@@ -1,0 +1,61 @@
+use core::Option::{Some, None};
+use rokio_postgres::{Client, Error};
+use rokio_postgres::wire::Decoder;
+
+fn bad<const N: usize>(frame: &[u8; N]) -> bool {
+    let mut d = Decoder::query();
+    match d.feed(frame, N) { Err(Error::Protocol(_)) => true, _ => false }
+}
+
+pub fn check() -> u8 {
+    if !bad(b"S\0\0\0\x07x\0y") { return 201; }
+    if !bad(b"S\0\0\0\x09x\0y\0z") { return 202; }
+    if !bad(b"S\0\0\0\x07\0y\0") { return 203; }
+    if !bad(b"E\0\0\0\x0dC22012\0Mx") { return 204; }
+    if !bad(b"N\0\0\0\x0bC00000\0") { return 205; }
+    if !bad(b"E\0\0\0\x13C22012\0C22012\0\0") { return 206; }
+    let mut d = Decoder::startup();
+    match d.feed(b"S\0\0\0\x07a", 6) { Ok(false) => {}, _ => return 207 }
+    match d.feed(b"\0\0", 2) { Ok(false) => 0, _ => 208 }
+}
+
+async fn exercise(port: u16) -> u8 {
+    let mut client = match Client::connect_loopback(port).await { Ok(v) => v, _ => return 209 };
+    let mut out = [0u8; 128];
+    if client.process_id() == 0 { return 210; }
+    match client.parameter(b"server_version", &mut out) {
+        Ok(Some(n)) => if n == 0 { return 211; }, _ => return 212,
+    }
+    match client.parameter(b"unknown_parameter", &mut out) { Ok(None) => {}, _ => return 213 }
+    if let Err(_) = client.batch_execute(b"SET application_name='rattle-test'").await { return 214; }
+    match client.parameter(b"application_name", &mut out) {
+        Ok(Some(11)) => if out[10] != b't' { return 215; }, _ => return 216,
+    }
+    match client.parameter(b"application_name", &mut [0u8; 1]) {
+        Err(Error::Capacity(1)) => {}, _ => return 217,
+    }
+    if let Err(_) = client.batch_execute(b"SET application_name='hi'").await { return 218; }
+    match client.parameter(b"application_name", &mut out) {
+        Ok(Some(2)) => if out[0] != b'h' { return 219; }, _ => return 220,
+    }
+    if let Some(_) = client.last_db_error() { return 221; }
+    if let Err(_) = client.batch_execute(b"DO $$ BEGIN RAISE NOTICE 'seen'; END $$").await { return 222; }
+    let notice = match client.last_notice() { Some(d) => d, None => return 223 };
+    match notice.message(&mut out) { Ok(Some(4)) => if out[0] != b's' { return 224; }, _ => return 225 }
+    match client.batch_execute(b"DO $$ BEGIN RAISE EXCEPTION 'stop' USING HINT = 'retry', DETAIL = 'fixture'; END $$").await {
+        Err(Error::Database(_)) => {}, _ => return 226,
+    }
+    let err = match client.last_db_error() { Some(d) => d, None => return 227 };
+    if err.code()[0] != b'P' { return 228; }
+    match err.hint(&mut out) { Ok(Some(5)) => if out[0] != b'r' { return 229; }, _ => return 230 }
+    match err.detail(&mut out) { Ok(Some(7)) => {}, _ => return 231 }
+    match err.column(&mut out) { Ok(None) => {}, _ => return 232 }
+    match err.message(&mut [0u8; 1]) { Err(Error::Capacity(1)) => {}, _ => return 233 }
+    match client.query_int4(b"SELECT $1::int4", 42).await { Ok(42) => {}, _ => return 234 }
+    match client.last_db_error() { Some(d) => if d.code()[0] != b'P' { return 235; }, _ => return 236 }
+    0
+}
+
+pub fn run(port: u16) -> u8 {
+    match rokio::block_on(rokio::time::timeout(5000, exercise(port))) { Ok(Ok(n)) => n, _ => 237 }
+}

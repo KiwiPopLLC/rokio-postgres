@@ -153,6 +153,25 @@ successful query, invalid credentials and rejection of remote password use.
 - `execute` returns the affected row count from CommandComplete. `batch_execute` runs trusted SQL through the simple-query protocol, discarding results. Never interpolate untrusted values into a batch.
 - `simple_query` retains ordered `RowDescription`, `Row` and `CommandComplete` messages across multiple trusted statements. Use `messages.get(index)`, then `SimpleQueryRow::try_get(column, &mut buffer)` for the exact text bytes.
 
+### Server settings and diagnostics
+
+On an exclusive `Client`, `process_id()` returns the backend ID supplied
+at startup (zero if absent). `parameter(b"server_version", &mut out)`
+copies the current value from the latest server ParameterStatus messages.
+It returns `Ok(Some(len))` on a match, `Ok(None)` for an unknown name,
+or `Err(Error::Capacity(N))` when the output buffer is too small. Only
+settings reported by the server appear here.
+
+`last_db_error()` and `last_notice()` independently borrow the most recent
+diagnostic of each kind. They survive successful queries and change when
+the client reads another matching response. For a pipeline, inspect them
+after draining the responses. Use the SQLSTATE on each returned error
+to classify that operation. A `DbError` exposes `code()` and copies tagged
+fields such as `message`, `detail`, `hint`, `constraint` and `table` into
+caller buffers with the same optional length convention. Use `field(tag,
+&mut out)` for other tags. Treat diagnostic text as sensitive data.
+See [session tests](tests/session.rt).
+
 ### Typed fields and arrays
 
 `Params::push`, `Row::try_get` and `Row::try_get_by_name` accept
@@ -312,13 +331,17 @@ The [encoder](src/packet.rt) sends Parse, Bind, Describe, Execute and Sync for a
 | Collected simple query | 64 messages sharing 4,096 bytes, including all frame headers |
 | COPY | 4,091 payload bytes per frame. The stream can span any number of frames |
 | Notification backlog | 4,096 bytes including frame headers. Overflow makes the connection unavailable |
+| Session settings | 4,096 bytes for all current names, values and terminators. Overflow makes the connection unavailable |
+| Diagnostics | One error and one notice, each up to the frame limit |
 | Row stream | 16 columns and 4,096 bytes for names, field lengths and values per row |
 | Incoming frame | 4,096 bytes including header and tag |
 | Collected extended query result | 16 columns, 64 rows, 4,096 bytes for names, field lengths and values |
 
 These buffers also apply to `execute` when a statement returns rows. A row-count or result-byte overflow drains to ReadyForQuery and returns `Error::Capacity`. A frame or column overflow, cancellation during I/O, EOF, malformed reply or transport failure makes the client unavailable. Drop it and reconnect. Large chains of awaits can exhaust the stack. The tests drive separate operation groups on the same client with `block_on`.
 
-Missing features include automatic pipelining of independent futures and a separate connection driver. No tracing or error-reporting library is required.
+The shared driver batches independent requests that are ready together.
+It cannot accept another batch while reading the current batch's responses.
+No tracing or error-reporting library is required.
 
 ## Tests
 
