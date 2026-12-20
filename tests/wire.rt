@@ -74,6 +74,8 @@ fn failures() -> u8 {
 }
 
 pub fn check() -> u8 {
+    let status = text_stream();
+    if status != 0 { return status; }
     let code = packets();
     if code != 0 { return code; }
     let code = fragmented();
@@ -110,4 +112,25 @@ fn bounds() -> u8 {
         Err(Error::Protocol(5)) => {} _ => return 120,
     }
     0
+}
+
+fn text_stream() -> u8 {
+    use rokio_postgres::SimpleQueryMessage;
+    let mut d = Decoder::text_stream();
+    // Split a zero-column RowDescription across calls.
+    match d.feed(b"T\0\0", 3) { Ok(false) => {}, _ => return 121 }
+    if d.text_ready() { return 122; }
+    match d.feed(b"\0\x06\0\0", 4) { Ok(false) => {}, _ => return 123 }
+    if !d.text_ready() { return 124; }
+    match d.feed(b"D", 1) { Err(Error::NotReady) => {}, _ => return 125 }
+    match d.take_text() { Ok(SimpleQueryMessage::RowDescription(_)) => {}, _ => return 126 }
+    if let Err(_) = d.feed(b"D\0\0\0\x06\0\0", 7) { return 127; }
+    match d.take_text() { Ok(SimpleQueryMessage::Row(_)) => {}, _ => return 128 }
+    match d.feed(b"Z\0\0\0\x05I", 6) { Err(Error::Protocol(0)) => {}, _ => return 129 }
+    let mut d = Decoder::text_stream();
+    match d.feed(b"D\0\0\0\x06\0\0", 7) { Err(Error::Protocol(0)) => {}, _ => return 130 }
+    let mut d = Decoder::text_stream();
+    if let Err(_) = d.feed(b"I\0\0\0\x04", 5) { return 131; }
+    match d.take_text() { Ok(SimpleQueryMessage::CommandComplete(0)) => {}, _ => return 132 }
+    match d.feed(b"Z\0\0\0\x05I", 6) { Ok(true) => 0, _ => 133 }
 }

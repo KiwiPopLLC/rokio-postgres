@@ -10,7 +10,7 @@ pub enum SimpleQueryMessage {
 
 #[derive(Drop)]
 pub struct SimpleQueryRow {
-    row: Row,
+    pub(crate) row: Row,
 }
 
 impl SimpleQueryRow {
@@ -115,5 +115,44 @@ impl SimpleQueryMessages {
             if let Err(e) = rows.complete(&frame, end) { return Err(e); }
         }
         Ok(SimpleQueryMessage::CommandComplete(rows.rows_affected()))
+    }
+}
+
+/// The connection is borrowed until the stream is dropped. Reach the end
+/// or call finish to resynchronize it before issuing another command.
+#[derive(Drop)]
+pub struct SimpleQueryStream<'a> {
+    client: &'a mut crate::Client,
+    done: bool,
+    failed: bool,
+}
+
+impl<'a> SimpleQueryStream<'a> {
+    pub(crate) fn new(client: &'a mut crate::Client) -> Self {
+        SimpleQueryStream { client, done: false, failed: false }
+    }
+
+    pub async fn next(&mut self) -> Result<core::Option<SimpleQueryMessage>, Error> {
+        if self.failed { return Err(Error::NotReady); }
+        if self.done { return Ok(core::Option::None); }
+        match self.client.read_event().await {
+            Ok(false) => { self.done = true; Ok(core::Option::None) }
+            Ok(true) => match self.client.decoder.take_text() {
+                Ok(message) => Ok(core::Option::Some(message)),
+                Err(e) => { self.failed = true; Err(e) }
+            }
+            Err(e) => { self.failed = true; Err(e) }
+        }
+    }
+
+    /// Drain unread messages and report any server error in the suffix.
+    pub async fn finish(mut self) -> Result<(), Error> {
+        loop {
+            match self.next().await {
+                Ok(core::Option::Some(_)) => {}
+                Ok(core::Option::None) => return Ok(()),
+                Err(e) => return Err(e),
+            }
+        }
     }
 }

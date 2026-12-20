@@ -173,6 +173,7 @@ A pipeline does not make a group of statements atomic.
 
 ### Streaming and cancellation
 
+- `simple_query_raw` on a client or transaction streams the same ordered text messages. Await `next()` for `Result<core::Option<SimpleQueryMessage>, Error>`. Each message owns its data. Read to `Ok(None)` or call `finish().await` to discard unread messages and report any later server error. Dropping an unfinished stream leaves the client unavailable. Use trusted SQL only.
 - `query_raw` accepts SQL bytes or a prepared statement and returns a `RowStream`. Await `next()` until `MaybeRow::None`, then inspect `rows_affected()`. Use `finish()` to discard the remaining rows and get the count. Check errors when consuming the stream because PostgreSQL can reject the query after the initial write. Dropping an unfinished stream prevents client reuse. `query_typed_raw` accepts SQL bytes and `Params`. `execute_raw` drains the stream and returns the count.
 - For server-side pagination, use `tx.bind(&statement, &params)` and `tx.query_portal(&portal, max_rows)`. PostgreSQL retains the cursor between calls. Use page sizes from 1 to 64, with a smaller size for wide rows. Zero asks PostgreSQL for all remaining rows. Stop on a short page, then call `tx.close_portal(portal)` or end the transaction. To stream an entire page without collecting it, use `query_portal_raw`.
 - `copy_in` and `copy_out` use one trusted COPY statement and stream raw payloads. For input, await `sink.send(&bytes, len)` for each chunk, then await `sink.finish()` for the row count. `sink.abort()` sends CopyFail and returns PostgreSQL's database error after synchronization. For output, await `stream.next(&mut buffer)` until `CopyChunk::Done(count)`. `CopyChunk::Data(len)` gives the number of bytes written. A short buffer returns `Capacity` and preserves the pending chunk for retry. Dropping either stream before synchronization prevents client reuse.
@@ -236,7 +237,8 @@ The [encoder](src/packet.rt) sends Parse, Bind, Describe, Execute and Sync for a
 | SQL | 1,536 bytes without embedded NULs |
 | Parameters | 16 values sharing 2,048 bytes including four length bytes per value |
 | Savepoints | 15 nested levels. Active names must be distinct and use 1 to 63 ASCII letters, digits or underscores |
-| Simple query result | 64 messages sharing 4,096 bytes, including all frame headers |
+| Streamed simple query | 16 columns and 4,096 bytes for names and field data per row. No total message limit |
+| Collected simple query | 64 messages sharing 4,096 bytes, including all frame headers |
 | COPY | 4,091 payload bytes per frame. The stream can span any number of frames |
 | Notification backlog | 4,096 bytes including frame headers. Overflow makes the connection unavailable |
 | Row stream | 16 columns and 4,096 bytes for names, field lengths and values per row |
@@ -245,9 +247,17 @@ The [encoder](src/packet.rt) sends Parse, Bind, Describe, Execute and Sync for a
 
 These buffers also apply to `execute` when a statement returns rows. A row-count or result-byte overflow drains to ReadyForQuery and returns `Error::Capacity`. A frame or column overflow, cancellation during I/O, EOF, malformed reply or transport failure makes the client unavailable. Drop it and reconnect. Large chains of awaits can exhaust the stack. The tests drive separate operation groups on the same client with `block_on`.
 
-Missing features include automatic pipelining of independent futures, text-protocol streaming and a separate connection driver. No tracing or error-reporting library is required.
+Missing features include automatic pipelining of independent futures and a separate connection driver. No tracing or error-reporting library is required.
 
 ## Tests
+
+[Text streaming tests](tests/text.rt) read 500 rows, switch descriptions
+between statements, drain errors and exercise transaction and drop behavior.
+For transport-free tests, use `wire::Decoder::text_stream()`, feed up to
+one frame at a time, and call `take_text()` whenever `text_ready()` is true
+before feeding additional bytes. The focused theorem and typing checks
+for `wire-valid_text` cover the permitted text tags and description state.
+They leave frame parsing, I/O and connection recovery to separate checks.
 
 The [pipeline tests](tests/pipeline.rt) exercise ordered results, prepared
 parameters, error recovery, transaction rollback, capacity, cancellation

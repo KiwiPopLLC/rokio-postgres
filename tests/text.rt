@@ -47,5 +47,76 @@ pub fn run(port: u16) -> u8 {
     match rokio::block_on(simple(&mut client)) {
         Ok(0) => {} Ok(n) => return n, _ => return 200,
     }
-    match rokio::block_on(typed(&mut client)) { Ok(n) => n, _ => 201 }
+    match rokio::block_on(typed(&mut client)) { Ok(0) => {}, Ok(n) => return n, _ => return 201 }
+    match rokio::block_on(stream_rows(&mut client)) { Ok(0) => {}, Ok(n) => return n, _ => return 229 }
+    match rokio::block_on(stream_finish(&mut client)) { Ok(n) => n, _ => 230 }
+}
+
+async fn stream_rows(client: &mut Client) -> u8 {
+    use core::Option::{Some, None};
+    let mut stream = match client.simple_query_raw(
+        b"SELECT generate_series(1,500) AS n, NULL AS blank; SELECT 'after' AS label"
+    ).await { Ok(v) => v, _ => return 202 };
+    match stream.next().await {
+        Ok(Some(SimpleQueryMessage::RowDescription(r))) => if r.column_count() != 2 { return 203; },
+        _ => return 204,
+    }
+    let mut bytes = [0u8; 5];
+    let mut count = 0usize;
+    loop {
+        match stream.next().await {
+            Ok(Some(SimpleQueryMessage::Row(row))) => {
+                match row.column_index(b"n") { Ok(0) => {}, _ => return 205 }
+                match row.is_null(1) { Ok(true) => {}, _ => return 206 }
+                let n = match row.try_get(0, &mut bytes) { Ok(v) => v, _ => return 207 };
+                let mut i = 0usize;
+                let mut value = 0usize;
+                while i < n { value = value * 10 + (bytes[i] - b'0') as usize; i += 1; }
+                count += 1;
+                if count != value { return 208; }
+            }
+            Ok(Some(SimpleQueryMessage::CommandComplete(500))) => break,
+            _ => return 209,
+        }
+    }
+    if count != 500 { return 210; }
+    match stream.next().await {
+        Ok(Some(SimpleQueryMessage::RowDescription(r))) => if r.column_count() != 1 { return 211; },
+        _ => return 212,
+    }
+    match stream.next().await {
+        Ok(Some(SimpleQueryMessage::Row(row))) => {
+            match row.column_index(b"label") { Ok(0) => {}, _ => return 213 }
+            match row.try_get(0, &mut bytes) { Ok(5) => {}, _ => return 214 }
+        }
+        _ => return 215,
+    }
+    match stream.next().await { Ok(Some(SimpleQueryMessage::CommandComplete(1))) => {}, _ => return 216 }
+    match stream.next().await { Ok(None) => {}, _ => return 217 }
+    match stream.next().await { Ok(None) => 0, _ => 218 }
+}
+
+async fn stream_finish(client: &mut Client) -> u8 {
+    let mut stream = match client.simple_query_raw(b"SELECT 1; SELECT 1/0").await {
+        Ok(v) => v, _ => return 219,
+    };
+    match stream.next().await {
+        Ok(core::Option::Some(SimpleQueryMessage::RowDescription(_))) => {}, _ => return 220,
+    }
+    match stream.finish().await {
+        Err(Error::Database(code)) => {
+            if code[0] != b'2' || code[1] != b'2' || code[2] != b'0' || code[3] != b'1' || code[4] != b'2' { return 221; }
+        }
+        _ => return 222,
+    }
+    let mut tx = match client.transaction().await { Ok(v) => v, _ => return 223 };
+    let stream = match tx.simple_query_raw(b"SELECT generate_series(1,100)").await {
+        Ok(v) => v, _ => return 224,
+    };
+    if let Err(_) = stream.finish().await { return 225; }
+    if let Err(_) = tx.rollback().await { return 226; }
+    {
+        let _unread = match client.simple_query_raw(b"SELECT 2").await { Ok(v) => v, _ => return 227 };
+    }
+    match client.simple_query(b"SELECT 3").await { Err(Error::NotReady) => 0, _ => 228 }
 }

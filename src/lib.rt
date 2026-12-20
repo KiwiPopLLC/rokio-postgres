@@ -13,7 +13,7 @@ pub mod portal;
 pub use cancel_token::CancelToken;
 pub use portal::Portal;
 pub mod simple_query;
-pub use simple_query::{SimpleQueryMessage, SimpleQueryMessages, SimpleQueryRow};
+pub use simple_query::{SimpleQueryMessage, SimpleQueryMessages, SimpleQueryRow, SimpleQueryStream};
 pub mod statement;
 pub use statement::{Statement, ToStatement};
 pub mod row;
@@ -187,6 +187,22 @@ impl Client {
         if let Err(e) = self.queue(Packet::simple(sql)) { return Err(e); }
         if let Err(e) = self.exchange(Exchange::Text, 0).await { return Err(e); }
         Ok(self.decoder.messages.snapshot())
+    }
+
+    /// Stream text-protocol results, including statement boundaries.
+    pub async fn simple_query_raw<const N: usize>(&mut self, sql: &[u8; N])
+        -> Result<SimpleQueryStream<'_>, Error> {
+        self.start_text(sql, 0).await
+    }
+
+    async fn start_text<const N: usize>(&mut self, sql: &[u8; N], depth: usize)
+        -> Result<SimpleQueryStream<'_>, Error> {
+        if let Err(e) = self.queue(Packet::simple(sql)) { return Err(e); }
+        if let Err(e) = self.restore(depth).await { return Err(e); }
+        self.ready = false;
+        self.decoder = Decoder::text_stream();
+        if let Err(e) = self.write_queued().await { return Err(e); }
+        Ok(SimpleQueryStream::new(self))
     }
 
     /// Retain one row at a time until the stream is exhausted or finished.
