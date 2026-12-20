@@ -58,6 +58,43 @@ any network traffic. The usual 16-parameter and 2,048-byte limits apply.
   covers the single-parameter count check. Execution still depends on
   the client, stream and server.
 
+## Typed JSON columns
+
+Use [crates-json](crates-json) with sibling Ravel and Ravel JSON checkouts
+for the optional `rokio_postgres_json` adapter. The core client has no
+codec dependency. Both wrappers support `ToSql`, `FromSql` and `SqlType`.
+
+```rattle
+use ravel::{Serialize, Deserialize};
+use rokio_postgres::{Client, Error, query};
+use rokio_postgres_json::Json;
+
+#[derive(Serialize, Deserialize, Drop)]
+struct Item { id: u32, active: bool }
+
+async fn round_trip(client: &mut Client) -> Result<Json<Item>, Error> {
+    let q = query(b"SELECT $1::jsonb").bind(&Json(Item { id: 7, active: true }));
+    q.fetch_scalar(client).await
+}
+```
+
+`Json<T>` writes JSONB version 1 and reads JSONB or JSON. `JsonText<T>`
+writes and reads JSON. Use `Option<Json<T>>` for SQL NULL and
+`Json<Option<T>>` for a JSON null. A single parameter can carry up to
+2,043 serialized bytes for JSONB or 2,044 for JSON. Parameters share
+the existing 2,048-byte packet budget. Decoding uses dynamic storage
+within the client's row size limit. Serialization occurs before binding
+so a failure leaves other parameters intact.
+
+A schema mismatch returns `JsonData(offset)`, syntax errors return
+`JsonSyntax(offset)` and unknown binary versions return `JsonVersion(byte)`.
+Offsets refer to the JSON payload. PostgreSQL can normalize JSONB text.
+The [adapter tests](tests/json.rt) check exact capacity boundaries offline.
+Pass an absolute Unix socket path on stdin to also run live round trips,
+null handling and rejection tests. The focused `room` theorem covers
+space for the binary version prefix. It does not establish codec or
+database correctness.
+
 ## Bounded connection pools
 
 Share one `PgPool<N>` by reference among tasks on one Rokio driver.

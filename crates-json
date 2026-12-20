@@ -1,0 +1,8 @@
+core ../rattle/rattle/library/core/src/lib.rt
+os ../rokio/bootstrap/os/standard.rt core
+rokio ../rokio/src/lib.rt core os
+rokio_postgres src/lib.rt core rokio
+ravel ../ravel/src/lib.rt core
+ravel_json ../ravel-json/src/lib.rt core ravel
+rokio_postgres_json json/lib.rt core rokio_postgres ravel ravel_json
+app tests/json.rt core os rokio rokio_postgres ravel ravel_json rokio_postgres_json
