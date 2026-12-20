@@ -15,4 +15,4 @@ The default [test manifest](crates) compiled and ran. The executable uses
 - The default connection is unencrypted. OpenSSL, authentication, protocol traces and peer behavior remain outside the proof.
 
 The compiler binary and the behavior of the linked executable are outside the claim.
-See the [preview guide](https://github.com/KiwiPopLLC/raxum/tree/v0.1.0-preview.1/docs) for the suite matrix, reproducible install and examples.
+See the [preview guide](https://github.com/KiwiPopLLC/raxum/tree/main/docs) for the suite matrix, reproducible install and examples.
