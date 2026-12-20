@@ -247,3 +247,9 @@ impl<'a> Transaction<'a> {
         self.execute(sql, params).await
     }
 }
+
+impl<'a> crate::query::Executor for Transaction<'a> {
+    fn target(&mut self) -> crate::query::Target<'_> {
+        crate::query::Target { client: &mut *self.client, depth: self.depth }
+    }
+}

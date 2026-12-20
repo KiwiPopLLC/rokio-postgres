@@ -1,4 +1,6 @@
 //! Single exchanges and ordered pipelines on exclusively borrowed streams.
+pub mod query;
+pub use query::{query, Query, Executor};
 pub mod connection;
 pub use connection::{Connection, SharedClient, ConnectionStats};
 pub mod pipeline;
