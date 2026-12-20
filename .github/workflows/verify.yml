@@ -1,0 +1,11 @@
+name: Rattle preview
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    uses: KiwiPopLLC/rokio/.github/workflows/verify.yml@cee9039ec69b615afc31538409440a3ef14ff511
